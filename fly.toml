@@ -1,0 +1,27 @@
+# Despliegue en Fly.io. Antes de desplegar:
+#   fly launch --copy-config --name mi-musicp3
+#   fly volumes create musicp3_data --size 3
+#   fly secrets set APP_PASSWORD="..." TELEGRAM_BOT_TOKEN="..."
+app = "musicp3"
+primary_region = "mad"
+
+[build]
+
+[env]
+  PORT = "8080"
+  DATA_DIR = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[mounts]]
+  source = "musicp3_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

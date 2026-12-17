@@ -1,0 +1,20 @@
+# Despliegue en Render con disco persistente para los datos.
+# El disco persistente requiere un plan de pago; sin él la biblioteca
+# se perdería en cada redespliegue.
+services:
+  - type: web
+    name: musicp3
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATA_DIR
+        value: /data
+      - key: APP_PASSWORD
+        sync: false # te la pide Render al desplegar
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false # opcional; también puedes conectar el bot desde la app
+    disk:
+      name: musicp3-data
+      mountPath: /data
+      sizeGB: 3

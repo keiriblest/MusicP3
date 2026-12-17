@@ -1,0 +1,18 @@
+services:
+  musicp3:
+    build: .
+    container_name: musicp3
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      # Define estos valores en un archivo .env junto a este compose
+      # (mira .env.example). APP_PASSWORD es obligatoria si expones la
+      # instancia a internet.
+      APP_PASSWORD: ${APP_PASSWORD:?Define APP_PASSWORD en tu .env}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+    volumes:
+      - musicp3-data:/data
+
+volumes:
+  musicp3-data:
