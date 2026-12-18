@@ -41,8 +41,11 @@ function icon(name, cls) {
   return `<svg class="ic ${cls || ""}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICON_PATHS[name] || ICON_PATHS.music}</svg>`;
 }
 
-const ACCENTS = [["Mandarina", "#ff7a29"], ["Lima", "#b8e62e"], ["Ámbar", "#ffb020"], ["Rosa", "#ff5c8a"],
-  ["Rojo", "#ff453a"], ["Violeta", "#a06bff"], ["Azul", "#3a9bff"], ["Turquesa", "#2ee6c8"]];
+/* Clase CSS por color: la CSP (style-src 'self') bloquea el background inline
+   inline, y por eso los colores de Ajustes se veían invisibles. */
+const ACCENTS = [["Mandarina", "#ff7a29", "sw-mandarina"], ["Lima", "#b8e62e", "sw-lima"],
+  ["Ámbar", "#ffb020", "sw-ambar"], ["Rosa", "#ff5c8a", "sw-rosa"], ["Rojo", "#ff453a", "sw-rojo"],
+  ["Violeta", "#a06bff", "sw-violeta"], ["Azul", "#3a9bff", "sw-azul"], ["Turquesa", "#2ee6c8", "sw-turquesa"]];
 const NEG_TTL = 14 * 86400000;
 
 /* ---------- IndexedDB ---------- */
@@ -90,7 +93,7 @@ const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
   settings: { accent: "#ff7a29" }, view: "home", viewArg: null, query: "",
   queue: [], qIndex: -1, shuffle: false, repeat: "off", sleepUntil: 0,
-  downloaded: new Set(), artUrls: new Map(), artistUrls: new Map(),
+  downloaded: new Set(), downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
 };
 const audio = new Audio();
@@ -133,7 +136,8 @@ async function tg(method, params, timeoutMs) {
 }
 async function tgFileUrl(fileId) {
   const f = await tg("getFile", { file_id: fileId });
-  return "https://api.telegram.org/file/bot" + S.token + "/" + f.file_path;
+  const path = String(f.file_path || "").split("/").map(encodeURIComponent).join("/");
+  return "https://api.telegram.org/file/bot" + S.token + "/" + path;
 }
 
 /* Sincroniza novedades del canal. getUpdates consume la cola del bot: por eso
@@ -158,7 +162,7 @@ async function syncTelegram(manual) {
         if (c.kind === "track") {
           known.add(c.track.fileUniqueId);
           const track = { ...c.track, favorite: false, playCount: 0, lastPlayedAt: 0,
-            artwork: c.track.thumbFileId ? "thumb" : null, artworkCheckedAt: 0, albumCheckedAt: 0 };
+            artwork: null, artworkCheckedAt: 0, albumCheckedAt: 0 }; // nunca miniatura: manda la incrustada
           S.tracks.push(track); await putOf("tracks", track); report.added++;
         } else if (c.kind === "duplicate") report.duplicate++;
         else if (c.kind === "tooLarge") report.tooLarge++;
@@ -186,14 +190,14 @@ async function syncTelegram(manual) {
 /* ---------- Portadas: incrustada primero, rápida y sin bloquear ----------
    Orden estricto: 1) foto incrustada en el archivo (solo el principio por
    Range, o la cola en M4A con moov al final); 2) solo si el archivo no trae,
-   iTunes. La miniatura de Telegram es provisional mientras tanto. Una
+   iTunes. La miniatura de Telegram NO se muestra nunca: mientras se extrae
+   la incrustada se ve el marcador de marca. Una
    portada externa jamás sustituye ni bloquea la incrustada, y un fallo de
    red no se cachea como "sin portada": se reintenta con pausa. */
 const ART_HEAD_BYTES = 512 * 1024;
 const ART_MAX_BYTES = 8 * 1024 * 1024;
 const artInFlight = new Map();   // id -> Promise (dedupe)
 const artQueue = new Map();      // id -> {track, priority, force}
-const thumbUrls = new Map();     // id -> url provisional de Telegram
 let artActive = 0;
 const ART_CONCURRENCY = 3;
 
@@ -206,7 +210,9 @@ async function fetchRange(url, opts) {
     const range = o.suffix ? "bytes=-" + o.suffix
       : o.start != null ? "bytes=" + o.start + "-" + (o.start + limit - 1)
       : "bytes=0-" + (limit - 1);
-    const r = await fetch(url, { headers: { Range: range }, signal: ctrl.signal });
+    const r = await fetch(url, o.plain
+      ? { signal: ctrl.signal, cache: "no-store" }
+      : { headers: { Range: range }, signal: ctrl.signal, cache: "no-store" });
     if (!r.ok && r.status !== 206) throw new Error("HTTP " + r.status);
     if (!r.body || !r.body.getReader) {
       const buf = await r.arrayBuffer();
@@ -274,7 +280,14 @@ async function readEmbedded(track) {
     return { state: "missing", format: "none", artwork: null, tags: {} };
   }
   const url = await tgFileUrl(track.fileId);
-  let buf = await fetchRange(url, { limit: ART_HEAD_BYTES });
+  let buf;
+  try { buf = await fetchRange(url, { limit: ART_HEAD_BYTES }); }
+  catch (e) {
+    // Safari puede fallar el fetch con cabecera Range (preflight CORS que
+    // Telegram no contesta): segundo intento GET simple, cortando el stream
+    // al llegar al límite. Sin esto la incrustada nunca aparecía en iPhone.
+    buf = await fetchRange(url, { limit: ART_HEAD_BYTES, plain: true });
+  }
   let parsed = L.parseEmbeddedMetadata(buf);
   if (parsed.state === "incomplete" && parsed.tailWanted && track.size > ART_HEAD_BYTES) {
     // M4A con moov al final: pedir la cola, no la canción entera.
@@ -312,9 +325,9 @@ async function enrichTrackArtwork(track, force) {
       let parsed = null;
       try { parsed = await readEmbedded(track); }
       catch {
-        // Red caída/timeout: no es "sin portada". Reintento con pausa y
-        // miniatura provisional si la hay; no se busca fuera todavía.
-        track.embeddedRetryAt = Date.now() + 10 * 60000;
+        // Red caída/timeout: no es "sin portada". Reintento con pausa;
+        // se queda el marcador, jamás la miniatura de Telegram.
+        track.embeddedRetryAt = Date.now() + 2 * 60000;
         await putOf("tracks", track).catch(() => {});
         hydrateArtwork(document, [track.id]);
         return false;
@@ -333,7 +346,7 @@ async function enrichTrackArtwork(track, force) {
         return true;
       }
       if (parsed.state === "incomplete" || parsed.state === "unknown") {
-        track.embeddedRetryAt = Date.now() + 30 * 60000;
+        track.embeddedRetryAt = Date.now() + 5 * 60000;
         await putOf("tracks", track).catch(() => {});
         hydrateArtwork(document, [track.id]);
         return false;
@@ -387,7 +400,7 @@ function enqueueArtwork(track, priority, force) {
   pumpArtwork();
 }
 function pumpArtwork() {
-  while (artActive < ART_CONCURRENCY && artQueue.size && navigator.onLine) {
+  while (artActive < ART_CONCURRENCY && artQueue.size && navigator.onLine && !explicitDownloadActive) {
     let bestId = null, best = null;
     for (const [id, item] of artQueue) {
       if (!best || item.priority < best.priority) { best = item; bestId = id; }
@@ -543,18 +556,16 @@ async function artUrl(track) {
   if (cached) return cached;
   let url = null;
   const blob = await blobGet("art:" + track.id).catch(() => null);
-  if (blob) url = URL.createObjectURL(blob);            // incrustada (o externa ya guardada)
-  else if (track.artworkUrl) url = track.artworkUrl;    // iTunes, solo si no hay incrustada
-  else if (thumbUrls.has(track.id)) url = thumbUrls.get(track.id);
-  else if (track.thumbFileId && S.token && navigator.onLine) {
-    try { url = await tgFileUrl(track.thumbFileId); thumbUrls.set(track.id, url); } catch { url = null; }
-  }
-  if (url) S.artUrls.set(track.id, url); // un null no se cachea: puede llegar luego
+  if (blob && blob.size) url = URL.createObjectURL(blob); // incrustada guardada
+  else if (track.embeddedState === "missing" && track.artworkUrl) url = track.artworkUrl;
+  // Sin comprobar o con incrustada pendiente: marcador. Nunca miniatura
+  // de Telegram ni externa que pueda tapar la foto del archivo.
+  if (url) S.artUrls.set(track.id, url);
   return url;
 }
 function artImg(track, cls) {
   const cached = S.artUrls.get(track.id);
-  const src = cached || track.artworkUrl || thumbUrls.get(track.id) || "";
+  const src = cached || (track.embeddedState === "missing" ? track.artworkUrl || "" : "");
   const initial = esc((track.title || "M").trim().slice(0, 1).toUpperCase() || "M");
   return `<span class="art ${cls || ""}" data-art-track="${esc(track.id)}" aria-hidden="true">` +
     (src ? `<img src="${esc(src)}" alt="" loading="lazy" decoding="async">` : "") +
@@ -623,46 +634,132 @@ async function loadAndPlay(track) {
     updateMediaSession(track);
     preloadNext(); cacheInBackground(track);
   } catch (e) {
-    if (e.name !== "AbortError") toast("No se pudo reproducir: " + e.message);
+    if (e.name !== "AbortError") toast("No se pudo reproducir. " + L.downloadErrorInfo(e).message);
   }
 }
-async function cacheInBackground(track) {
-  if (S.downloaded.has(track.id) || track.source !== "telegram" || !navigator.onLine) return;
-  try { await downloadTrack(track, true); } catch { /* la caché es oportunista */ }
+/* Descargas: UNA cada vez y deduplicadas. Antes, al reproducir se lanzaba
+   la caché automática de la canción + la precarga de la siguiente + la cola
+   de portadas, y si Keiri tocaba "Descargar" entraba OTRA descarga completa
+   de la misma canción: en iOS Safari ese choque aborta el fetch y sale
+   "Load failed". Ahora todo pasa por la misma puerta, con reintentos,
+   enlace de Telegram renovado en cada intento y error en español. */
+let explicitDownloadActive = false;
+const downloadInFlight = new Map(); // id -> Promise (dedupe total)
+let downloadChain = Promise.resolve();
+function setDownloadState(track, pct, label) {
+  if (pct == null) S.downloading.delete(track.id);
+  else S.downloading.set(track.id, { pct, label: label || "" });
+  document.querySelectorAll("[data-dl-status]").forEach((el) => {
+    if (el.dataset.dlStatus !== track.id) return;
+    el.textContent = pct == null ? "" : (label || ("Descargando " + pct + "%"));
+    el.hidden = pct == null;
+  });
 }
-async function downloadTrack(track, silent) {
+async function fetchAudioBlob(track, onProgress) {
+  // getFile justo antes de cada intento: el enlace caduca y renovarlo es gratis.
+  const url = await tgFileUrl(track.fileId);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 180000);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+    if (!r.ok) { const e = new Error("HTTP " + r.status); e.code = r.status; throw e; }
+    const total = Number(r.headers.get("content-length")) || track.size || 0;
+    const mime = (r.headers.get("content-type") || track.mime || "audio/mpeg").split(";")[0];
+    if (!r.body || !r.body.getReader) {
+      const blob = await r.blob();
+      onProgress(100);
+      return new Blob([blob], { type: track.mime || mime });
+    }
+    const reader = r.body.getReader();
+    const chunks = []; let got = 0, lastPct = -1;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value); got += value.byteLength;
+      if (total) {
+        const pct = Math.min(99, Math.floor(got / total * 100));
+        if (pct !== lastPct) { lastPct = pct; onProgress(pct); }
+      }
+    }
+    const check = L.verifyDownload(got, track.size || total || 0, mime);
+    if (!check.ok) throw new Error(check.reason);
+    onProgress(100);
+    return new Blob(chunks, { type: track.mime || mime });
+  } finally { clearTimeout(timer); }
+}
+async function downloadTrackInner(track, silent) {
   if (S.downloaded.has(track.id)) return true;
   if (track.source !== "telegram" || !track.fileId) return false;
-  const url = await tgFileUrl(track.fileId);
-  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 120000);
-  try {
-    const r = await fetch(url, { signal: ctrl.signal });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const blob = await r.blob();
-    await blobSet("audio:" + track.id, blob);
-    S.downloaded.add(track.id);
-    // Una descarga solo está completa con portada y letra guardadas.
-    await enrichTrackArtwork(track).catch(() => {});
-    const art = await blobGet("art:" + track.id).catch(() => null);
-    if (!art && track.embeddedState === "missing" && track.artworkUrl) {
-      try { const ir = await fetch(track.artworkUrl); if (ir.ok) await blobSet("art:" + track.id, await ir.blob()); } catch {}
+  if (!navigator.onLine) throw new Error("Sin conexión: la descarga espera a que vuelva la red.");
+  setDownloadState(track, 0, "Descargando 0%");
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      const blob = await fetchAudioBlob(track, (pct) =>
+        setDownloadState(track, pct, "Descargando " + pct + "%"));
+      await blobSet("audio:" + track.id, blob);
+      const saved = await blobGet("audio:" + track.id).catch(() => null);
+      if (!saved || saved.size !== blob.size) {
+        const e = new Error("quota: no se pudo guardar en el dispositivo"); throw e;
+      }
+      S.downloaded.add(track.id);
+      // Completa solo con portada incrustada (del blob local, sin red) y letra.
+      setDownloadState(track, 100, "Guardando portada y letra…");
+      await enrichTrackArtwork(track, true).catch(() => {});
+      await getLyrics(track).catch(() => {});
+      setDownloadState(track, null);
+      if (!silent) toast("Descargada con su portada y letra: " + track.title);
+      render();
+      return true;
+    } catch (e) {
+      lastErr = e;
+      const info = L.downloadErrorInfo(e);
+      if (!info.retryable || attempt === 4 || !navigator.onLine) break;
+      setDownloadState(track, 0, "Reintentando (" + (attempt + 1) + "/4)…");
+      await new Promise((r) => setTimeout(r, L.downloadBackoffMs(attempt, e.retryAfter)));
     }
-    await getLyrics(track).catch(() => {});
-    if (!silent) toast("Descargada con portada y letra: " + track.title);
-    render();
-    return true;
-  } finally { clearTimeout(timer); }
+  }
+  setDownloadState(track, null);
+  const info = L.downloadErrorInfo(lastErr);
+  const err = new Error(info.message); err.kind = info.kind;
+  throw err;
+}
+function downloadTrack(track, silent) {
+  if (!track) return Promise.resolve(false);
+  if (downloadInFlight.has(track.id)) return downloadInFlight.get(track.id);
+  const job = downloadChain.then(async () => {
+    const wasExplicit = !silent;
+    if (wasExplicit) explicitDownloadActive = true;
+    try { return await downloadTrackInner(track, silent); }
+    finally {
+      if (wasExplicit) { explicitDownloadActive = false; pumpArtwork(); }
+    }
+  });
+  // La cadena sigue aunque esta falle: una descarga mala no bloquea las demás.
+  downloadChain = job.catch(() => {});
+  downloadInFlight.set(track.id, job);
+  job.catch(() => {}).finally(() => downloadInFlight.delete(track.id));
+  return job;
+}
+async function cacheInBackground(track) {
+  // Oportunista y en la misma cola: jamás compite con una descarga pedida.
+  if (S.downloaded.has(track.id) || track.source !== "telegram" || !navigator.onLine) return;
+  if (explicitDownloadActive || downloadInFlight.size) return;
+  try { await downloadTrack(track, true); } catch { /* la caché es oportunista */ }
 }
 async function downloadMany(ids, label) {
   const list = ids.map(trackById).filter(Boolean).filter((t) => !S.downloaded.has(t.id));
   if (!list.length) { toast("Ya está todo descargado."); return; }
-  let done = 0, failed = 0;
+  let done = 0, failed = 0; let firstError = "";
   toast(`Descargando ${label}: 0/${list.length}…`);
   for (const t of list) {
-    try { await downloadTrack(t, true); done++; } catch { failed++; }
-    if (done % 5 === 0) toast(`Descargando ${label}: ${done}/${list.length}…`);
+    try { await downloadTrack(t, true); done++; }
+    catch (e) { failed++; if (!firstError) firstError = e.message; }
+    toast(`Descargando ${label}: ${done + failed}/${list.length}…`);
   }
-  toast(`Descarga terminada: ${done} canciones${failed ? `, ${failed} fallaron` : ""}.`);
+  toast(failed
+    ? `Descargadas ${done} de ${list.length}. ${failed} fallaron: ${firstError}`
+    : `Descarga terminada: ${done} canciones con portada y letra.`);
   render();
 }
 async function removeDownload(track) {
@@ -673,7 +770,7 @@ function preloadNext() {
   const next = nextIndex(false);
   if (next == null || next === S.qIndex) return;
   const t = trackById(S.queue[next]);
-  if (t && !S.downloaded.has(t.id)) cacheInBackground(t);
+  if (t) enqueueArtwork(t, 1); // precargar audio entero competía con la descarga pedida
 }
 function nextIndex(manual) {
   if (!S.queue.length) return null;
@@ -720,7 +817,7 @@ setInterval(() => {
 
 async function updateMediaSession(track) {
   if (!("mediaSession" in navigator)) return;
-  const art = S.artUrls.get(track.id) || track.artworkUrl || (await artUrl(track).catch(() => null));
+  const art = S.artUrls.get(track.id) || (await artUrl(track).catch(() => null));
   navigator.mediaSession.metadata = new MediaMetadata({
     title: track.title, artist: track.artist, album: track.album || "",
     artwork: art ? [{ src: art, sizes: "1200x1200" }] : [],
@@ -872,6 +969,7 @@ function trackRow(t, queueIds) {
       <span class="meta"><span class="t">${esc(t.title)}</span>
       <span class="s">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</span></span>
       ${downloaded ? `<span class="dl-badge" title="Descargada">${icon("downloaded")}</span>` : ""}
+      <span class="dl-status" data-dl-status="${esc(t.id)}" ${S.downloading.has(t.id) ? "" : "hidden"}>${esc((S.downloading.get(t.id) || {}).label || "")}</span>
       <span class="dur">${t.duration ? L.formatTime(t.duration) : ""}</span>
     </button>
     <button class="iconbtn ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}"
@@ -942,7 +1040,7 @@ function viewLibrary() {
     .sort((a, b) => a.title.localeCompare(b.title));
   return `<div class="wrap"><div class="section"><h2>Biblioteca</h2><span class="muted">${S.tracks.length} canciones</span></div>
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar canción, artista o álbum…" value="${esc(S.query)}" aria-label="Buscar" autocomplete="off"></div>
-    <div class="row" style="margin:14px 0">
+    <div class="row row-my">
       <button class="btn small" data-act="play-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir</span></button>
       <button class="btn small secondary" data-act="shuffle-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("shuffle")}<span>Aleatorio</span></button>
       <button class="btn small secondary" data-act="download-many" data-label="la biblioteca" data-ids="${esc(S.tracks.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar todo</span></button>
@@ -953,7 +1051,7 @@ function viewAlbums() {
     const a = albums().find((x) => x.key === S.viewArg);
     if (a) return `<div class="wrap">${backButton("Álbumes")}
       <div class="section"><h2>${esc(a.name)}</h2><span class="muted">${esc(a.artist)} · ${a.tracks.length} canciones</span></div>
-      <div class="row" style="margin-bottom:12px">
+      <div class="row row-mb">
         <button class="btn small" data-act="play-list" data-ids="${esc(a.tracks.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir en orden</span></button>
         <button class="btn small secondary" data-act="download-many" data-label="el álbum" data-ids="${esc(a.tracks.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar álbum</span></button>
       </div>${trackList(a.tracks)}</div>`;
@@ -986,12 +1084,12 @@ function viewArtists() {
     const plays = [...e.main, ...e.collab].reduce((n, t) => n + (t.playCount || 0), 0);
     return `<div class="wrap">${backButton("Artistas")}
       <div class="card"><div class="artisthead">${artistPhoto(e)}
-        <div><h2 style="font-size:1.8rem">${esc(e.name)}</h2>
+        <div><h2 class="artist-name">${esc(e.name)}</h2>
         <p class="muted">${esc(saved.genre || "")}${saved.genre ? " · " : ""}${e.main.length} canciones · ${e.collab.length} colaboraciones · ${plays} escuchas tuyas</p>
         ${saved.source ? `<p class="small muted">Fuente: ${esc(saved.source)}</p>` : ""}
         ${saved.appleUrl ? `<p class="small"><a href="${esc(saved.appleUrl)}" target="_blank" rel="noopener noreferrer">Ver en Apple Music</a></p>` : ""}
         <div class="row">
-          <label class="btn small secondary" style="margin:0">Subir foto
+          <label class="btn small secondary btn-label">Subir foto
             <input type="file" accept="image/*" data-act-file="artist-photo" data-id="${esc(e.key)}" hidden></label>
           ${saved.manualPhoto ? `<button class="btn small secondary" data-act="artist-photo-remove" data-id="${esc(e.key)}">Quitar foto manual</button>` : ""}
           <button class="btn small secondary" data-act="artist-refresh" data-id="${esc(e.key)}">Volver a buscar</button>
@@ -1007,7 +1105,7 @@ function viewArtists() {
     .sort((a, b) => (b.main.length + b.collab.length) - (a.main.length + a.collab.length));
   return `<div class="wrap"><div class="section"><h2>Artistas</h2><span class="muted">${map.size} contando colaboraciones</span></div>
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar artista…" value="${esc(S.query)}" aria-label="Buscar artista" autocomplete="off"></div>
-    <div class="grid" style="margin-top:16px">${list.map((a) => `<button class="tile" data-act="open-artist" data-id="${esc(a.key)}">
+    <div class="grid grid-mt">${list.map((a) => `<button class="tile" data-act="open-artist" data-id="${esc(a.key)}">
       ${artistPhoto(a)}<span class="t">${esc(a.name)}</span>
       <span class="s">${a.main.length ? a.main.length + " canciones" : "solo en colaboración"}</span></button>`).join("")}</div></div>`;
 }
@@ -1022,7 +1120,7 @@ function viewPlaylists() {
       const list = p.trackIds.map(trackById).filter(Boolean);
       return `<div class="wrap">${backButton("Listas")}
         <div class="section"><h2>${esc(p.name)}</h2><span class="muted">${list.length} canciones</span></div>
-        <div class="row" style="margin-bottom:12px">
+        <div class="row row-mb">
           <button class="btn small" data-act="play-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir</span></button>
           <button class="btn small secondary" data-act="download-many" data-label="la lista" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar</span></button>
           ${own ? `<button class="btn small danger" data-act="playlist-delete" data-id="${esc(own.id)}">Borrar lista</button>` : ""}
@@ -1038,7 +1136,7 @@ function viewPlaylists() {
     ${smart.map((p) => card(p.id, p.name, p.trackIds.length)).join("")}
     ${S.playlists.map((p) => card(p.id, p.name, p.trackIds.length)).join("")}</div>
     <div class="card"><h2>Nueva lista</h2>
-      <div class="row"><input type="text" id="new-playlist" placeholder="Nombre de la lista" style="flex:1;min-width:200px">
+      <div class="row"><input type="text" id="new-playlist" class="flex-input" placeholder="Nombre de la lista">
       <button class="btn" data-act="playlist-create">Crear</button></div>
       <p class="muted small">Añade canciones desde el menú de opciones de cada canción.</p></div></div>`;
 }
@@ -1056,7 +1154,7 @@ function viewSettings() {
       <div class="stat"><div class="n">${downloadedCount}</div><div class="l">descargadas</div></div>
       <div class="stat"><div class="n">${plays}</div><div class="l">escuchas</div></div>
     </div>
-    ${topArtist && topArtist.plays ? `<p class="muted">Tu artista más escuchado: <strong style="color:var(--text)">${esc(topArtist.name)}</strong></p>` : ""}
+    ${topArtist && topArtist.plays ? `<p class="muted">Tu artista más escuchado: <strong class="text-strong">${esc(topArtist.name)}</strong></p>` : ""}
     <div class="card"><h2>Tu bot de Telegram</h2>
       ${S.token ? `<p>Conectado como <strong>@${esc(S.bot?.username || "tu bot")}</strong>. El token vive solo en este dispositivo.</p>
       <div class="row"><button class="btn" data-act="sync">Sincronizar ahora</button>
@@ -1067,23 +1165,31 @@ function viewSettings() {
       <p><button class="btn" data-act="connect">Conectar y sincronizar</button></p>`}
       <p class="muted small">Un bot por dispositivo: si dos aparatos sincronizan con el mismo bot, se roban las canciones nuevas. Crea un bot para cada uno y hazlos administradores del mismo canal.</p>
     </div>
-    <div class="card"><h2>Apariencia</h2><p class="muted small">Fondo negro siempre; el color de los detalles lo eliges tú.</p>
-      <div class="swatches">${ACCENTS.map(([name, hex]) =>
-        `<button class="swatch ${S.settings.accent === hex ? "active" : ""}" style="background:${hex}"
-          data-act="accent" data-id="${hex}" aria-label="${name}" title="${name}"></button>`).join("")}
-        <input type="color" id="accent-custom" value="${esc(S.settings.accent)}" aria-label="Color personalizado"
-          style="width:44px;height:44px;border:0;background:none;padding:0">
-      </div></div>
+    <div class="card"><h2>Apariencia</h2><p class="muted small">Fondo negro siempre; el color de los detalles lo eliges tú. Toca un color:</p>
+      <div class="swatches">${ACCENTS.map(([name, hex, cls]) =>
+        `<button class="swatch ${cls} ${S.settings.accent === hex ? "active" : ""}"
+          data-act="accent" data-id="${hex}" aria-label="Color ${name}" aria-pressed="${S.settings.accent === hex}">
+          <span class="swatch-dot" aria-hidden="true">${S.settings.accent === hex ? "✓" : ""}</span>
+          <span class="swatch-name">${name}</span></button>`).join("")}
+        <label class="swatch sw-custom ${ACCENTS.some((a) => a[1] === S.settings.accent) ? "" : "active"}">
+          <input type="color" id="accent-custom" value="${esc(S.settings.accent)}" aria-label="Color personalizado">
+          <span class="swatch-name">Otro color</span></label>
+      </div>
+      <div class="accent-preview"><button class="btn small" type="button">Botón de ejemplo</button>
+        <span class="accent-preview-text">Texto de detalle</span>
+        <span class="muted small">y texto secundario sobre negro</span></div></div>
     <div class="card"><h2>Portadas, artistas y letras</h2>
-      <p class="muted small">Portada incrustada primero; iTunes solo si el archivo no trae. Artistas desde Apple Music/iTunes, sin Wikipedia. Letras de LRCLIB, guardadas al descargar.</p>
-      <div class="row"><button class="btn secondary" data-act="enrich">Revisar ahora</button>
-      <button class="btn secondary" data-act="demo">Cargar demo</button></div></div>
+      <p class="muted small">La portada es la foto incrustada en tu archivo, siempre. Nunca la miniatura de Telegram; iTunes solo si el archivo no trae foto. Artistas desde Apple Music/iTunes, sin Wikipedia. Letras de LRCLIB, guardadas al descargar.</p>
+      <div class="row"><button class="btn secondary" data-act="artwork-reprocess">Rehacer portadas desde los archivos</button>
+      <button class="btn secondary" data-act="enrich">Revisar artistas</button>
+      <button class="btn secondary" data-act="demo">Cargar demo</button></div>
+      <p class="muted small" id="artwork-progress" aria-live="polite"></p></div>
     <div class="card"><h2>Copia de seguridad</h2>
       <p class="muted small">Exporta biblioteca, favoritas, listas y ajustes. <strong>El token no va incluido</strong> salvo que lo pidas expresamente.</p>
       <label class="small"><input type="checkbox" id="export-token"> Incluir también el token (trátalo como una contraseña)</label>
-      <div class="row" style="margin-top:12px">
+      <div class="row row-mt">
         <button class="btn secondary" data-act="export">Exportar copia</button>
-        <label class="btn secondary" style="margin:0">Importar copia
+        <label class="btn secondary btn-label">Importar copia
           <input type="file" accept="application/json" data-act-file="import" hidden></label>
       </div></div>
     <div class="card"><h2>Borrar datos locales</h2>
@@ -1107,9 +1213,9 @@ function viewOnboarding() {
       <p><button class="btn" data-act="connect">Conectar y cargar mi música</button></p>
       <div class="warn small">El token es como la contraseña de tu bot: pégalo <strong>solo en la página oficial
       de MusicP3</strong> y nunca lo compartas. El código es abierto: cualquiera puede comprobar que no sale de tu dispositivo.</div>
-      <p class="row" style="margin-top:14px">
+      <p class="row row-mt">
         <button class="btn secondary" data-act="demo">Probar con la demo</button>
-        <label class="btn secondary" style="margin:0">Importar una copia
+        <label class="btn secondary btn-label">Importar una copia
           <input type="file" accept="application/json" data-act-file="import" hidden></label>
       </p>
     </div>
@@ -1143,7 +1249,11 @@ function playerView() {
   let body = "";
   if (playerTab === "lyrics") {
     body = lyricLines.length
-      ? `<div class="lyrics">${lyricLines.map((l, i) => `<div class="line" data-lyric="${i}">${esc(l.text || "·")}</div>`).join("")}</div>`
+      ? `<div class="lyrics">${lyricLines.map((l, i) => l.t >= 0
+          ? `<button type="button" class="line line-btn" data-act="lyric-seek" data-id="${i}" data-lyric="${i}"
+              aria-label="Ir a ${L.formatTime(l.t)}: ${esc(l.text || "instrumental")}"><span class="line-time">${L.formatTime(l.t)}</span><span>${esc(l.text || "·")}</span></button>`
+          : `<div class="line">${esc(l.text || "·")}</div>`).join("")}</div>
+        <p class="muted small lyrics-hint">Toca una línea para saltar a ese momento.</p>`
       : `<div class="lyrics"><p class="muted" id="lyrics-status">Buscando la letra…</p>
          <button class="btn small secondary" data-act="lyrics-retry">Reintentar</button></div>`;
   } else if (playerTab === "queue") {
@@ -1213,13 +1323,37 @@ async function loadLyricsForPlayer(force) {
     ? "Sin letra para esta canción (se reintentará en dos semanas)."
     : "Sin conexión y sin letra guardada para esta canción.";
 }
-function highlightLyric() {
+let lyricManualUntil = 0, lyricActiveShown = -2;
+function seekToLyric(index) {
+  const target = L.lyricSeekTarget(lyricLines, index, audio.duration || (current() || {}).duration);
+  if (target == null) return;
+  const wasPaused = audio.paused;
+  audio.currentTime = target;
+  lyricManualUntil = Date.now() + 6000; // el auto-scroll no pelea con tu toque
+  lyricActiveShown = -2;
+  const seek = $("#seek"); if (seek) seek.value = target;
+  const cur = $("#t-cur"); if (cur) cur.textContent = L.formatTime(target);
+  highlightLyric(true);
+  if ("mediaSession" in navigator && navigator.mediaSession.setPositionState) {
+    try { navigator.mediaSession.setPositionState({
+      duration: audio.duration || target, position: target, playbackRate: audio.playbackRate || 1 }); } catch {}
+  }
+  if (!wasPaused && audio.paused) audio.play().catch(() => {});
+  saveSession();
+}
+function highlightLyric(force) {
   if (!playerOpen || playerTab !== "lyrics" || !lyricLines.length) return;
-  let active = -1;
-  lyricLines.forEach((l, i) => { if (l.t >= 0 && audio.currentTime >= l.t) active = i; });
+  const active = L.activeLyricIndex(lyricLines, audio.currentTime);
   document.querySelectorAll("[data-lyric]").forEach((el) => {
-    el.classList.toggle("active", Number(el.dataset.lyric) === active);
+    const on = Number(el.dataset.lyric) === active;
+    el.classList.toggle("active", on);
+    if (on) el.setAttribute("aria-current", "true"); else el.removeAttribute("aria-current");
   });
+  if ((force || active !== lyricActiveShown) && active >= 0 && Date.now() > lyricManualUntil) {
+    const el = document.querySelector('[data-lyric="' + active + '"]');
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  lyricActiveShown = active;
 }
 
 function menuView() {
@@ -1236,7 +1370,9 @@ function menuView() {
     ${item("fav", t.favorite ? "heartFill" : "heart", t.favorite ? "Quitar de favoritas" : "Añadir a favoritas")}
     ${S.downloaded.has(t.id)
       ? item("download-remove", "downloaded", "Eliminar descarga")
-      : item("download", "download", "Descargar para sin conexión")}
+      : S.downloading.has(t.id)
+        ? item("download", "download", esc(S.downloading.get(t.id).label || "Descargando…"))
+        : item("download", "download", "Descargar para sin conexión")}
     ${item("artwork-redo", "image", "Rehacer portada desde el archivo")}
     ${artists.map((a) => `<button class="item" data-act="open-artist" data-id="${esc(L.normalize(a))}">${icon("artists")}<span>Ver a ${esc(a)}</span></button>`).join("")}
     ${S.playlists.map((p) => `<button class="item" data-act="playlist-add" data-id="${esc(p.id)}" data-track="${esc(t.id)}">${icon("playlists")}<span>Añadir a «${esc(p.name)}»</span></button>`).join("")}
@@ -1396,7 +1532,8 @@ document.addEventListener("click", async (ev) => {
     case "connect": connect(); break;
     case "demo": loadDemo(); break;
     case "sync": syncTelegram(true); break;
-    case "enrich": toast("Revisando portadas (incrustada primero) y artistas…"); enrichAll({ forceRetry: true }); break;
+    case "enrich": toast("Revisando artistas…"); enrichAll({ forceRetry: true }); break;
+    case "artwork-reprocess": reprocessAllArtwork(); break;
     case "disconnect":
       if (confirm("¿Desconectar el bot? La biblioteca y las descargas se quedan en este dispositivo.")) {
         S.token = null; S.bot = null; await kvDel("token"); await kvDel("bot");
@@ -1435,6 +1572,7 @@ document.addEventListener("click", async (ev) => {
     case "close-player": goBack({ player: false }); break;
     case "player-tab": playerTab = id; render(); break;
     case "lyrics-retry": loadLyricsForPlayer(true); break;
+    case "lyric-seek": seekToLyric(Number(id)); break;
     case "fav": {
       stop(); const t = trackById(id); if (!t) break;
       t.favorite = !t.favorite; await putOf("tracks", t);
@@ -1456,7 +1594,7 @@ document.addEventListener("click", async (ev) => {
       if (i !== S.qIndex) { S.queue.splice(i, 1); if (i < S.qIndex) S.qIndex--; }
       saveSession(); render(); break; }
     case "download": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
-      if (t) downloadTrack(t).catch((e) => toast("No se pudo descargar: " + e.message)); break; }
+      if (t) { toast("Descargando «" + t.title + "»…"); downloadTrack(t).catch((e) => toast(e.message)); } break; }
     case "download-remove": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 }); if (t) removeDownload(t); break; }
     case "download-many": downloadMany((el.dataset.ids || "").split(",").filter(Boolean), el.dataset.label || "las canciones"); break;
     case "artwork-redo": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
@@ -1549,6 +1687,41 @@ window.addEventListener("online", () => { S.online = true; toast("Conexión recu
 window.addEventListener("offline", () => { S.online = false; toast("Sin conexión: suena lo descargado."); render(); });
 document.addEventListener("visibilitychange", () => { if (document.hidden) saveSession(); });
 
+/* Rehace la portada de todo lo que no sea incrustada confirmada, forzando
+   la re-extracción desde el archivo, con progreso y conteos. */
+let reprocessingArt = false;
+async function reprocessAllArtwork() {
+  if (reprocessingArt) { toast("Ya se están rehaciendo las portadas…"); return; }
+  const pending = S.tracks.filter((t) => t.source === "telegram" && t.artwork !== "embedded");
+  if (!pending.length) { toast("Todas tus portadas ya son la foto incrustada del archivo."); return; }
+  if (!navigator.onLine) { toast("Sin conexión: las portadas se rehacen cuando vuelva la red."); return; }
+  reprocessingArt = true;
+  let done = 0, embedded = 0, missing = 0, failed = 0;
+  const say = () => {
+    const el = $("#artwork-progress");
+    const msg = `Portadas: ${done}/${pending.length} revisadas · ${embedded} incrustadas · ${missing} sin foto en el archivo${failed ? " · " + failed + " fallaron (se reintentan solas)" : ""}`;
+    if (el) el.textContent = msg;
+    return msg;
+  };
+  toast("Rehaciendo portadas desde tus archivos: 0/" + pending.length + "…");
+  // De 2 en 2: rápido sin ahogar iOS ni competir con una descarga pedida.
+  for (let i = 0; i < pending.length; i += 2) {
+    while (explicitDownloadActive) await new Promise((r) => setTimeout(r, 600));
+    await Promise.all(pending.slice(i, i + 2).map(async (t) => {
+      t.embeddedRetryAt = 0; t.artworkRetryAt = 0;
+      await enrichTrackArtwork(t, true).catch(() => {});
+      done++;
+      if (t.artwork === "embedded") embedded++;
+      else if (t.embeddedState === "missing") missing++;
+      else failed++;
+    }));
+    if (done % 10 < 2 || done === pending.length) toast(say());
+  }
+  reprocessingArt = false;
+  toast(say() + ".");
+  render();
+}
+
 /* ---------- Arranque ---------- */
 (async function boot() {
   try {
@@ -1566,6 +1739,17 @@ document.addEventListener("visibilitychange", () => { if (document.hidden) saveS
       S.qIndex = Math.min(session.qIndex || 0, S.queue.length - 1);
       S.shuffle = !!session.shuffle; S.repeat = session.repeat || "off";
     }
+    // Migración v3: lo que se pintaba con miniatura de Telegram o iTunes sin
+    // haber comprobado el archivo se reprocesa solo para sacar la incrustada.
+    let migrated = false;
+    for (const t of S.tracks) {
+      if (t.artwork === "thumb" || (t.artwork === "itunes" && t.embeddedState !== "missing")) {
+        if (t.artwork === "thumb") t.artwork = null;
+        t.embeddedRetryAt = 0; t.artworkRetryAt = 0; migrated = true;
+        putOf("tracks", t).catch(() => {});
+      }
+    }
+    if (migrated) setTimeout(() => enrichAll(), 800);
     applyAccent();
     const initialRoute = routeFromHash();
     if (initialRoute) {

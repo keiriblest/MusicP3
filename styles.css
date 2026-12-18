@@ -317,3 +317,46 @@ progress{width:100%;height:10px;accent-color:var(--accent)}
   .player .vinyl{animation:none}
   .tile{transition:none}
 }
+
+/* Arreglo v3: clases que sustituyen estilos inline (la CSP los bloqueaba) */
+.row-my{margin:14px 0}.row-mb{margin-bottom:12px}.row-mt{margin-top:12px}
+.grid-mt{margin-top:16px}.flex-input{flex:1;min-width:200px}
+.artist-name{font-size:1.8rem}.text-strong{color:var(--text)}
+.btn-label{margin:0}.noscript-msg{padding:2rem;font-family:system-ui}
+.dl-status{color:var(--accent);font-size:.82rem;font-weight:750;white-space:nowrap;flex:0 0 auto}
+
+/* Colores de detalles: se ven, con nombre, sobre negro */
+.swatches{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px}
+.swatch{display:flex;align-items:center;gap:10px;min-height:56px;width:auto;height:auto;
+  border-radius:16px;border:2px solid var(--line);background:var(--surface2);
+  color:var(--text);padding:8px 12px;text-align:left;font-weight:750}
+.swatch-dot{width:34px;height:34px;min-width:34px;border-radius:50%;
+  border:2px solid rgba(255,255,255,.55);display:flex;align-items:center;justify-content:center;
+  color:#111;font-weight:900;font-size:1rem;box-shadow:0 2px 10px rgba(0,0,0,.5)}
+.swatch.active{border-color:#fff;background:var(--surface3)}
+.swatch-name{white-space:nowrap}
+.sw-mandarina .swatch-dot{background:#ff7a29}.sw-lima .swatch-dot{background:#b8e62e}
+.sw-ambar .swatch-dot{background:#ffb020}.sw-rosa .swatch-dot{background:#ff5c8a}
+.sw-rojo .swatch-dot{background:#ff453a}.sw-violeta .swatch-dot{background:#a06bff}
+.sw-azul .swatch-dot{background:#3a9bff}.sw-turquesa .swatch-dot{background:#2ee6c8}
+.sw-custom{cursor:pointer}
+.sw-custom input[type=color]{width:34px;height:34px;min-width:34px;border:2px solid rgba(255,255,255,.55);
+  border-radius:50%;background:none;padding:0;cursor:pointer}
+.accent-preview{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:16px;
+  border:1px dashed var(--line);border-radius:14px;padding:12px 14px;background:#050505}
+.accent-preview-text{color:var(--accent);font-weight:850}
+
+/* Letras tocables: cada línea sincronizada salta a su momento */
+.lyrics{text-align:left;line-height:1.45}
+.lyrics .line{display:block;width:100%;padding:10px 12px;border-radius:12px;min-height:44px}
+.lyrics .line-btn{background:none;border:0;color:var(--muted);font:inherit;font-size:1.08rem;
+  text-align:left;cursor:pointer;display:flex;gap:12px;align-items:baseline}
+.lyrics .line-time{color:var(--muted);font-size:.8rem;font-variant-numeric:tabular-nums;flex:0 0 auto;opacity:.75}
+.lyrics .line-btn:active{background:rgba(255,255,255,.09)}
+.lyrics .line.active{background:rgba(255,255,255,.07);color:var(--accent)}
+.lyrics .line.active .line-time{color:var(--accent);opacity:1}
+.lyrics-hint{text-align:center;margin-top:8px}
+@media (hover:hover) and (pointer:fine){
+  .lyrics .line-btn:hover{background:rgba(255,255,255,.06);color:var(--text)}
+  .swatch:hover{border-color:#555}
+}

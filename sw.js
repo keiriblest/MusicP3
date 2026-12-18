@@ -2,7 +2,7 @@
    Nunca cachea peticiones a Telegram/iTunes/LRCLIB: el token jamás pasa por aquí.
    Con red, la app se sirve fresca (los arreglos llegan al recargar); sin red,
    se sirve la copia guardada. */
-const CACHE = "musicp3-pages-v2";
+const CACHE = "musicp3-pages-v3";
 const SHELL = ["./", "index.html", "styles.css", "logic.js", "app.js",
   "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
 self.addEventListener("install", (e) => {

@@ -408,7 +408,69 @@
   }
 
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute };
+  /* Descargas: qué merece reintento y cómo se le cuenta a la persona.
+     Safari resume casi todo fallo de red como TypeError "Load failed":
+     eso nunca debe llegar crudo a la pantalla. */
+  function downloadErrorInfo(err) {
+    const msg = String((err && err.message) || err || "");
+    const name = String((err && err.name) || "");
+    const code = err && err.code;
+    if (code === 401 || /unauthorized/i.test(msg))
+      return { kind: "token", retryable: false,
+        message: "Telegram rechaza el token de tu bot. Revísalo en Ajustes o crea uno nuevo con @BotFather." };
+    if (code === 429 || /too many requests/i.test(msg))
+      return { kind: "rate", retryable: true,
+        message: "Telegram pide ir más despacio. Espera un minuto y vuelve a intentarlo." };
+    if (code === 400 && /file is too big|too big/i.test(msg))
+      return { kind: "too-big", retryable: false,
+        message: "Ese archivo pasa de 20 MB y el bot no puede bajarlo. Reenvíalo en MP3/AAC más ligero." };
+    if (/quota|storage|indexeddb|database/i.test(name + " " + msg))
+      return { kind: "storage", retryable: false,
+        message: "No cabe en este dispositivo o el navegador bloqueó el guardado. Libera espacio y reinténtalo." };
+    if (name === "AbortError" || /abort|timed? ?out/i.test(msg))
+      return { kind: "timeout", retryable: true,
+        message: "La descarga tardó demasiado y se cortó. Con mejor conexión debería entrar." };
+    if (/HTTP 5\d\d/.test(msg))
+      return { kind: "server", retryable: true,
+        message: "Telegram falló un momento en su servidor. Reinténtalo en unos segundos." };
+    if (/HTTP 4\d\d/.test(msg))
+      return { kind: "expired", retryable: true,
+        message: "El enlace de Telegram caducó. Se pide uno nuevo y se reintenta." };
+    if (/incompleta|tamaño|bytes/i.test(msg))
+      return { kind: "incomplete", retryable: true,
+        message: "La canción llegó incompleta. Se reintenta desde cero." };
+    // TypeError "Load failed" (Safari) / "Failed to fetch" (Chrome): red/CORS.
+    return { kind: "network", retryable: true,
+      message: "La conexión se cortó bajando la canción. Revisa tu red y reinténtalo; no se ha guardado nada a medias." };
+  }
+  function downloadBackoffMs(attempt, retryAfterSec) {
+    if (retryAfterSec) return Math.min(60000, Math.max(1000, retryAfterSec * 1000));
+    return Math.min(12000, 900 * Math.pow(2, Math.max(0, attempt - 1)));
+  }
+  /* Verifica que lo bajado es la canción entera antes de marcarla descargada. */
+  function verifyDownload(size, expectedSize, mime) {
+    if (!size || size < 1024) return { ok: false, reason: "incompleta: llegó casi vacía" };
+    if (expectedSize && size !== expectedSize)
+      return { ok: false, reason: "incompleta: " + size + " de " + expectedSize + " bytes" };
+    if (mime && !/^(audio\/|application\/octet-stream|video\/mp4)/i.test(mime))
+      return { ok: false, reason: "incompleta: Telegram devolvió " + mime };
+    return { ok: true };
+  }
+  /* Salto de letra: solo líneas con marca de tiempo; clampa a la duración. */
+  function lyricSeekTarget(lines, index, duration) {
+    const line = lines && lines[index];
+    if (!line || !(line.t >= 0)) return null;
+    let t = line.t;
+    if (duration && isFinite(duration) && duration > 0) t = Math.min(t, Math.max(0, duration - 0.25));
+    return Math.max(0, t);
+  }
+  function activeLyricIndex(lines, time) {
+    let active = -1;
+    (lines || []).forEach((l, i) => { if (l.t >= 0 && time >= l.t) active = i; });
+    return active;
+  }
+
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, lyricSeekTarget, activeLyricIndex };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
