@@ -505,3 +505,32 @@ body.player-open .bulk-bar{bottom:calc(14px + env(safe-area-inset-bottom))}
 @media (min-width:1024px){
   .bulk-bar{left:auto;right:28px;width:min(560px,calc(100vw - 300px))}
 }
+
+
+/* Arreglo 21: descubrir y conseguir canciones */
+.nav button{font-size:.68rem;gap:2px;padding:6px 2px}
+.nav button .ic{width:21px;height:21px}
+.discover-search{display:grid;grid-template-columns:minmax(0,1fr) 128px auto;gap:10px;align-items:start}
+.discover-search .searchbox{margin:0}.discover-search select{margin:0;min-height:48px}
+.catalog-list{display:flex;flex-direction:column;gap:10px;margin-top:12px}
+.catalog-card{display:flex;gap:12px;align-items:flex-start;background:var(--surface2);
+  border:1px solid var(--line);border-radius:16px;padding:12px;min-width:0}
+.catalog-art{width:76px;height:76px;flex:0 0 76px;border-radius:12px;object-fit:cover;background:var(--surface)}
+.catalog-art-ph{display:flex;align-items:center;justify-content:center;color:var(--muted)}
+.catalog-art-ph .ic{width:30px;height:30px}
+.catalog-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.catalog-main .t{font-weight:850;overflow-wrap:anywhere}
+.catalog-main .s{color:var(--muted);font-size:.9rem;overflow-wrap:anywhere}
+.catalog-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.catalog-kind,.catalog-new{flex:0 0 auto;border:1px solid var(--line);border-radius:999px;
+  padding:2px 8px;font-size:.72rem;font-weight:800;color:var(--muted)}
+.catalog-new{color:var(--on-accent);background:var(--accent);border-color:transparent}
+.catalog-actions{margin-top:8px}.catalog-note{margin:6px 0 0}
+.section-tight{margin-top:0}
+@media (max-width:640px){
+  .discover-search{grid-template-columns:minmax(0,1fr) 116px}
+  .discover-search .btn{grid-column:1/-1}
+  .catalog-card{padding:10px}.catalog-art{width:62px;height:62px;flex-basis:62px}
+  .catalog-actions .btn{flex:1 1 auto;justify-content:center}
+}
+@media (min-width:1024px){.nav button{font-size:.82rem}.nav button .ic{width:23px;height:23px}}

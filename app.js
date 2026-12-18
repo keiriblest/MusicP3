@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.20.0";
-const SW_VERSION = "v21";
+const APP_VERSION = "1.21.0";
+const SW_VERSION = "v22";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -40,6 +40,7 @@ const ICON_PATHS = {
   music: '<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>',
   up: '<path d="m6 14 6-6 6 6"/>',
   down: '<path d="m6 10 6 6 6-6"/>',
+  discover: '<circle cx="12" cy="12" r="8.5"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>',
   share: '<circle cx="6" cy="12" r="2.5"/><circle cx="17" cy="5.5" r="2.5"/><circle cx="17" cy="18.5" r="2.5"/><path d="m8.3 10.8 6.4-4M8.3 13.2l6.4 4"/>',
 };
 function icon(name, cls) {
@@ -96,7 +97,7 @@ const blobDel = (k) => tx("blobs", "readwrite", (s) => s.delete(k));
 /* ---------- Estado ---------- */
 const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
-  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500, librarySort: "title" }, view: "home", viewArg: null, query: "",
+  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayDiscovery: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500, librarySort: "title" }, view: "home", viewArg: null, query: "",
   queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0, sleepAtTrackEnd: false, bulkDownload: null, lastForegroundSyncAttempt: 0,
   downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
@@ -108,6 +109,10 @@ const S = {
   pendingDownloadIds: [], pendingLocalIds: [],
   localUpload: { items: [], preparing: false, saving: false, done: 0, total: 0, summary: "" },
   sendingLocalIds: new Set(),
+  wishlist: [], seenReleaseKeys: [], releaseCache: [], lastReleaseCheck: 0,
+  discover: { query: "", kind: "track", results: [], searching: false,
+    searched: false, status: "", link: "", linkBusy: false, linkStatus: "",
+    releaseStatus: "" },
   repair: { running:false, cancelled:false, done:0, total:0, label:"", summary:"" },
 };
 const IS_IOS = L.isIOSPlatform({ userAgent: navigator.userAgent, platform: navigator.platform,
@@ -318,6 +323,7 @@ async function syncTelegram(manual, opts) {
         ? ` Se alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades por sincronización: pulsa Sincronizar otra vez para seguir recogiendo.`
         : "");
     if (!(opts && opts.quietNoNew && !report.added && !report.limitReached)) toast(msg);
+    await reconcileWishlistNow("sincronizar tu canal");
     renderMainView(); enrichAll();
   } catch (e) {
     refreshTrackIndex();
@@ -970,7 +976,7 @@ async function fetchAppleArtistMetadata(entry, saved, force) {
       S.settings.relayVersion = 1;
       S.settings.relayMetadata = false;
       S.settings.relayCapabilities = ["telegram-file", "range"];
-      S.settings.relayStatus = "ok · Relay v1 probado para descargas. Actualízalo a v2 para foto y biografía de Apple Music.";
+      S.settings.relayStatus = "ok · Relay v1 probado para descargas. Actualízalo a v3 para artistas Apple y Descubrir.";
       await kvSet("settings", S.settings).catch(() => {});
       return saved;
     }
@@ -2241,7 +2247,7 @@ async function testRelay(rawUrl) {
     if (ranged.status !== 206 || cr !== "bytes 0-3/4")
       throw new Error("El relay responde, pero Range/CORS no quedó legible (HTTP " + ranged.status + "). Actualiza el código del worker.");
     return { proxy, health: true, range: true, contentRange: cr,
-      version: info.version, metadata: info.metadata,
+      version: info.version, metadata: info.metadata, discovery: info.discovery,
       capabilities: info.capabilities };
   } finally { clearTimeout(timer); }
 }
@@ -2266,12 +2272,15 @@ async function ensureRelayCapabilities(force) {
       const checked = await testRelay(proxy);
       S.settings.relayVersion = checked.version;
       S.settings.relayMetadata = checked.metadata;
+      S.settings.relayDiscovery = checked.discovery;
       S.settings.relayCapabilities = checked.capabilities;
       S.settings.relayCheckedAt = Date.now();
       relayCapabilityCheckedAt = Date.now();
-      S.settings.relayStatus = checked.metadata
-        ? "ok · Relay v2 probado: descargas fiables y artistas Apple Music activos."
-        : "ok · Relay v1 probado para descargas. Actualízalo a v2 para foto y biografía de Apple Music.";
+      S.settings.relayStatus = checked.discovery
+        ? "ok · Relay v3 probado: descargas, artistas Apple y Descubrir activos."
+        : checked.metadata
+          ? "ok · Relay v2 probado: descargas y artistas Apple. Actualízalo a v3 para Descubrir completo."
+          : "ok · Relay v1 probado para descargas. Actualízalo a v3 para artistas Apple y Descubrir.";
       await kvSet("settings", S.settings).catch(() => {});
       return checked.metadata;
     } catch {
@@ -3328,7 +3337,7 @@ window.addEventListener("popstate", (ev) => {
 });
 function routeFromHash() {
   const parts = (location.hash || "").replace(/^#\//, "").split("/");
-  const views = ["home", "library", "albums", "artists", "playlists", "settings"];
+  const views = ["home", "library", "albums", "artists", "playlists", "discover", "settings"];
   if (parts[0] === "reproductor") return { view: "home", arg: null, player: true, menu: null, query: "", scroll: 0 };
   if (views.includes(parts[0])) {
     return { view: parts[0], arg: parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : null,
@@ -3878,6 +3887,7 @@ async function saveLocalUploads() {
     updateLocalUploadDom();
   }
   up.saving = false;
+  await reconcileWishlistNow("subir tu archivo");
   up.summary = savedTracks.length + " guardada(s) en este dispositivo" +
     (sent ? "; " + sent + " enlazada(s) con Telegram" : "") +
     (sendFailed ? "; " + sendFailed + " envío(s) fallaron y quedan locales" : "") +
@@ -3993,6 +4003,396 @@ async function sendLocalTrackToTelegram(track, opts) {
   }
 }
 
+
+/* ---------- Paquete E: descubrir y conseguir canciones ----------
+   Legalidad y privacidad: solo catálogo, portadas, enlaces y previews
+   oficiales de unos 30 s. Nunca se descarga una canción completa de
+   Spotify/Apple/YouTube/Deezer ni se usan bots de terceros. Una pendiente
+   se consigue cuando entra por tu canal o cuando subes tu archivo. El token
+   de Telegram no viaja a ningún endpoint de metadatos. */
+const catalogRegistry = new Map();
+const previewAudio = new Audio();
+previewAudio.preload = "none";
+let previewKey = "";
+let releasesChecking = false;
+function registerCatalog(item) {
+  const clean = L.sanitizeCatalogItem(item);
+  if (clean) catalogRegistry.set(clean.key, clean);
+  return clean;
+}
+async function persistDiscovery() {
+  S.wishlist = L.sanitizeWishlist(S.wishlist);
+  S.seenReleaseKeys = [...new Set((S.seenReleaseKeys || []).map(String))].slice(-2000);
+  S.releaseCache = L.mergeReleases([S.releaseCache || []],
+    { seenKeys: S.seenReleaseKeys }).items;
+  await Promise.all([
+    kvSet("wishlist", S.wishlist).catch(() => {}),
+    kvSet("seenReleaseKeys", S.seenReleaseKeys).catch(() => {}),
+    kvSet("releaseCache", S.releaseCache).catch(() => {}),
+    kvSet("lastReleaseCheck", S.lastReleaseCheck || 0).catch(() => {}),
+  ]);
+}
+async function reconcileWishlistNow(source, notify) {
+  const result = L.reconcileWishlist(S.wishlist, S.tracks);
+  if (!result.matched.length) return result;
+  S.wishlist = result.list;
+  await persistDiscovery();
+  if (notify !== false) {
+    const names = result.matched.slice(0, 3)
+      .map(({ item }) => "«" + item.title + "» de " + item.artist).join(", ");
+    toast("Pendiente conseguida" + (source ? " por " + source : "") + ": " + names +
+      (result.matched.length > 3 ? " y " + (result.matched.length - 3) + " más" : "") +
+      ". Ya está en tu biblioteca y salió de Pendientes.");
+  }
+  return result;
+}
+function catalogDateLabel(item) {
+  const at = L.releaseTimestamp(item);
+  return at ? new Date(at).toLocaleDateString("es-ES",
+    { day: "numeric", month: "short", year: "numeric" }) : "";
+}
+function catalogCard(raw, opts) {
+  const item = registerCatalog(raw);
+  if (!item) return "";
+  const o = opts || {};
+  const inLibrary = L.catalogInLibrary(item, S.tracks);
+  const wished = (S.wishlist || []).some((x) => x.key === item.key);
+  const localMatch = inLibrary && inLibrary.source === "local" ? inLibrary : null;
+  const isPreviewing = previewKey === item.key && !previewAudio.paused;
+  const meta = [item.artist, item.album && item.album !== item.title ? item.album : "",
+    item.duration ? L.formatTime(item.duration) : "", catalogDateLabel(item),
+    item.genre || ""].filter(Boolean).join(" · ");
+  return `<article class="catalog-card" data-catalog-key="${esc(item.key)}">
+    ${item.artworkUrl ? `<img class="catalog-art" src="${esc(item.artworkUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+      : `<span class="catalog-art catalog-art-ph" aria-hidden="true">${icon("music")}</span>`}
+    <div class="catalog-main">
+      <div class="catalog-head"><span class="t">${esc(item.title)}</span>
+        <span class="catalog-kind">${item.kind === "album" ? "Álbum" : "Canción"}</span>
+        ${o.release && item.isNew ? `<span class="catalog-new">Nuevo</span>` : ""}</div>
+      <span class="s">${esc(meta)}</span>
+      <span class="s">${esc(item.source)}${inLibrary ? " · Ya está en tu biblioteca" : wished ? " · En Pendientes" : ""}</span>
+      <div class="row catalog-actions">
+        ${item.previewUrl ? `<button class="btn small secondary" data-act="catalog-preview" data-id="${esc(item.key)}"
+          aria-label="${isPreviewing ? "Parar" : "Escuchar"} preview oficial de ${esc(item.title)}">
+          ${icon(isPreviewing ? "pause" : "play")}<span>${isPreviewing ? "Parar preview" : "Preview 30 s"}</span></button>` : ""}
+        ${inLibrary ? `<button class="btn small" data-act="play" data-id="${esc(inLibrary.id)}">${icon("play")}<span>Escuchar en MusicP3</span></button>`
+          : wished && !o.wishlist ? `<button class="btn small secondary" data-act="nav" data-id="discover">Ver en Pendientes</button>`
+          : !o.wishlist ? `<button class="btn small" data-act="catalog-wish" data-id="${esc(item.key)}">${icon("plus")}<span>Añadir a Pendientes</span></button>` : ""}
+        ${(item.links || []).map((link) => `<a class="btn small secondary" href="${esc(link.url)}"
+          target="_blank" rel="noopener noreferrer">Abrir en ${esc(link.label)}</a>`).join("")}
+        ${o.wishlist ? `<button class="btn small secondary" data-act="catalog-remove" data-id="${esc(item.key)}">${icon("trash")}<span>Quitar</span></button>
+          ${localMatch ? `<button class="btn small" data-act="local-send-telegram" data-id="${esc(localMatch.id)}">${icon("share")}<span>Enviar archivo local a mi canal</span></button>`
+            : `<label class="btn small secondary btn-label">${icon("plus")}<span>Buscar/subir mi archivo</span>
+                <input type="file" accept="${LOCAL_AUDIO_ACCEPT}" data-act-file="local-audio" multiple hidden></label>
+              <button class="btn small secondary" data-act="sync">${icon("sync")}<span>Sincronizar canal</span></button>`}` : ""}
+      </div>
+      ${o.wishlist && !localMatch ? `<p class="muted small catalog-note">Para enviarla a Telegram primero tiene que entrar el archivo: súbelo desde Archivos o reenvíalo a tu canal y sincroniza. MusicP3 no la descarga de la plataforma.</p>` : ""}
+    </div>
+  </article>`;
+}
+function releasesHtml(limit) {
+  const items = L.mergeReleases([S.releaseCache || []],
+    { seenKeys: S.seenReleaseKeys, limit: limit || 8 }).items;
+  const when = S.lastReleaseCheck ? new Date(S.lastReleaseCheck).toLocaleString("es-ES",
+    { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "todavía no";
+  return `<div class="card" id="artist-releases"><div class="section section-tight">
+      <h2>Novedades de mis artistas</h2>
+      <button class="btn small secondary" data-act="releases-check" ${releasesChecking ? "disabled" : ""}>
+        ${icon("sync")}<span>${releasesChecking ? "Comprobando…" : "Comprobar"}</span></button></div>
+    <p class="muted small">Lanzamientos recientes de artistas de tu biblioteca en Deezer y Apple Music. Última comprobación: ${esc(when)}. Solo previews oficiales y enlaces; nada se descarga de la plataforma.</p>
+    ${S.discover.releaseStatus ? `<p class="muted small" aria-live="polite">${esc(S.discover.releaseStatus)}</p>` : ""}
+    ${items.length ? `<div class="catalog-list">${items.map((item) =>
+      catalogCard(item, { release: true })).join("")}</div>`
+      : `<p class="muted">Aún no hay novedades guardadas. Pulsa «Comprobar» con conexión${L.validProxyUrl(S.settings.proxyUrl) && !S.settings.relayDiscovery ? " y actualiza tu relay a v3 para Apple Music" : ""}.</p>`}
+  </div>`;
+}
+function viewDiscover() {
+  const d = S.discover;
+  const pending = L.sanitizeWishlist(S.wishlist);
+  return `<div class="wrap"><div class="section"><h2>Descubrir</h2>
+      <span class="muted">${pending.length} pendiente(s)</span></div>
+    <div class="card"><h2>Buscar canciones y álbumes</h2>
+      <p class="muted small">Catálogo de Deezer y Apple Music${S.settings.relayDiscovery ? " vía tu relay v3" : ""}.
+      Puedes escuchar la preview oficial de unos 30 segundos y guardar lo que quieras en Pendientes.
+      MusicP3 no descarga canciones completas de Spotify, Apple, YouTube o Deezer.</p>
+      ${L.validProxyUrl(S.settings.proxyUrl) && !S.settings.relayDiscovery
+        ? `<p class="warn small">Tu relay aún no es v3: Deezer funciona ya; para Apple Music, enlaces y novedades completas copia el código v3 en Ajustes y vuelve a desplegar tu Worker.</p>` : ""}
+      <div class="discover-search">
+        <div class="searchbox">${icon("search")}<input type="search" id="catalog-query"
+          placeholder="Canción, álbum o artista…" value="${esc(d.query)}" aria-label="Buscar en catálogo" autocomplete="off"></div>
+        <select id="catalog-kind" aria-label="Tipo de búsqueda">
+          <option value="track" ${d.kind === "track" ? "selected" : ""}>Canciones</option>
+          <option value="album" ${d.kind === "album" ? "selected" : ""}>Álbumes</option>
+        </select>
+        <button class="btn" data-act="catalog-search" ${d.searching ? "disabled" : ""}>${icon("search")}<span>${d.searching ? "Buscando…" : "Buscar"}</span></button>
+      </div>
+      <p class="muted small" id="catalog-status" aria-live="polite">${esc(d.status || "")}</p>
+      ${d.results.length ? `<div class="catalog-list">${d.results.map((item) => catalogCard(item)).join("")}</div>`
+        : d.searched && !d.searching ? `<p class="muted">Sin resultados para esa búsqueda.</p>` : ""}
+    </div>
+    <div class="card"><h2>Pegar un enlace</h2>
+      <p class="muted small">Spotify, YouTube o Apple Music. Se leen solo título, artista y portada con oEmbed oficial o tu relay v3, sin enviar tu token. El enlace crea una pendiente; no descarga la canción.</p>
+      <label for="catalog-link">Enlace de la canción o álbum</label>
+      <input type="url" id="catalog-link" placeholder="https://open.spotify.com/track/…" value="${esc(d.link)}" autocomplete="off">
+      <div class="row row-mt"><button class="btn" data-act="catalog-link-add" ${d.linkBusy ? "disabled" : ""}>
+        ${icon("plus")}<span>${d.linkBusy ? "Leyendo enlace…" : "Añadir enlace a Pendientes"}</span></button></div>
+      <p class="muted small" aria-live="polite">${esc(d.linkStatus || "")}</p>
+    </div>
+    <div class="card" id="wishlist"><h2>Pendientes / deseadas</h2>
+      <p class="muted small">Cuando una coincida por título, artista y duración al sincronizar tu canal o subir tu archivo, saldrá de aquí sola y te avisaré.</p>
+      ${pending.length ? `<div class="catalog-list">${pending.map((item) =>
+        catalogCard(item, { wishlist: true })).join("")}</div>`
+        : `<p class="muted">No tienes pendientes. Busca una canción o pega un enlace para empezar.</p>`}
+    </div>
+    ${localUploadHtml()}
+    ${releasesHtml(12)}
+  </div>`;
+}
+async function fetchJsonNoToken(url, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs || 18000);
+  try {
+    const response = await fetch(url, { signal: ctrl.signal, credentials: "omit",
+      referrerPolicy: "no-referrer", cache: "no-store" });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data || data.ok !== true)
+      throw new Error("HTTP " + response.status);
+    return data;
+  } finally { clearTimeout(timer); }
+}
+async function ensureDiscoveryRelay() {
+  const proxy = L.validProxyUrl(S.settings.proxyUrl);
+  if (!proxy || !navigator.onLine) return false;
+  if (S.settings.relayDiscovery && Number(S.settings.relayVersion || 0) >= 3) return true;
+  try {
+    const checked = await testRelay(proxy);
+    S.settings.relayVersion = checked.version;
+    S.settings.relayMetadata = checked.metadata;
+      S.settings.relayDiscovery = checked.discovery;
+    S.settings.relayCapabilities = checked.capabilities;
+    S.settings.relayCheckedAt = Date.now();
+    S.settings.relayStatus = checked.discovery
+      ? "ok · Relay v3 probado: descargas, artistas Apple y Descubrir activos."
+      : checked.metadata
+        ? "ok · Relay v2 probado. Actualízalo a v3 para buscar en Apple, enlaces y novedades."
+        : "ok · Relay v1 probado para descargas. Actualízalo a v3 para artistas y Descubrir.";
+    await kvSet("settings", S.settings).catch(() => {});
+    return !!checked.discovery;
+  } catch { return !!S.settings.relayDiscovery; }
+}
+async function searchCatalog() {
+  const input = $("#catalog-query"), kindEl = $("#catalog-kind");
+  const query = ((input && input.value) || S.discover.query || "").trim();
+  const kind = kindEl && kindEl.value === "album" ? "album" : "track";
+  S.discover.query = query; S.discover.kind = kind;
+  if (query.length < 2) { toast("Escribe al menos dos letras para buscar."); return; }
+  if (!navigator.onLine) { toast("Sin conexión: el catálogo se busca cuando vuelva la red."); return; }
+  S.discover.searching = true; S.discover.searched = true;
+  S.discover.status = "Buscando en Deezer y Apple Music…";
+  renderMainView();
+  const groups = [], notes = [];
+  try {
+    const deezer = await deezerSearch(kind, query).catch((e) => {
+      notes.push("Deezer no respondió"); return null;
+    });
+    if (deezer) groups.push(L.deezerCatalogItems(deezer, kind));
+    const discovery = await ensureDiscoveryRelay();
+    const appleUrl = discovery ? L.relayCatalogUrl(S.settings.proxyUrl, query, kind) : null;
+    if (appleUrl) {
+      const apple = await fetchJsonNoToken(appleUrl).catch(() => {
+        notes.push("Apple Music no respondió"); return null;
+      });
+      if (apple) groups.push(L.appleCatalogItems(apple, kind));
+    } else if (L.validProxyUrl(S.settings.proxyUrl)) notes.push("Apple Music espera tu relay v3");
+    else notes.push("sin relay solo se busca Deezer");
+    S.discover.results = L.mergeCatalogItems(groups).slice(0, 40);
+    S.discover.results.forEach(registerCatalog);
+    S.discover.status = S.discover.results.length + " resultado(s)" +
+      (notes.length ? " · " + notes.join(" · ") : "") +
+      ". Preview oficial de 30 s cuando la plataforma la ofrece.";
+  } catch (e) {
+    S.discover.results = [];
+    S.discover.status = "No se pudo buscar: " + e.message;
+  } finally {
+    S.discover.searching = false;
+    if (S.view === "discover" && !playerOpen) renderMainView();
+  }
+}
+async function addCatalogToWishlist(key) {
+  const item = catalogRegistry.get(key) ||
+    (S.discover.results || []).find((x) => x.key === key) ||
+    (S.releaseCache || []).find((x) => x.key === key);
+  if (!item) { toast("Ese resultado ya no está; vuelve a buscarlo."); return; }
+  const inLibrary = L.catalogInLibrary(item, S.tracks);
+  if (inLibrary) { toast("«" + item.title + "» ya está en tu biblioteca."); return; }
+  const result = L.addWishlistItem(S.wishlist, item);
+  S.wishlist = result.list;
+  await persistDiscovery();
+  toast(result.added ? "Añadida a Pendientes: «" + item.title + "» de " + item.artist + "."
+    : "Ya estaba en Pendientes: «" + item.title + "».");
+  renderMainView();
+}
+async function addCatalogLink() {
+  const input = $("#catalog-link");
+  const value = ((input && input.value) || S.discover.link || "").trim();
+  S.discover.link = value;
+  const parsed = L.parsePlatformLink(value);
+  if (!parsed) {
+    S.discover.linkStatus = "Ese enlace no parece de Spotify, YouTube o Apple Music.";
+    toast(S.discover.linkStatus); renderMainView(); return;
+  }
+  S.discover.linkBusy = true; S.discover.linkStatus = "Leyendo título, artista y portada…";
+  renderMainView();
+  let item = null, note = "";
+  try {
+    const discovery = navigator.onLine ? await ensureDiscoveryRelay() : false;
+    const url = discovery ? L.relayLinkUrl(S.settings.proxyUrl, parsed.url) : null;
+    if (url) {
+      const data = await fetchJsonNoToken(url).catch(() => null);
+      item = L.sanitizeLinkMetadata(data, parsed);
+      if (!item) note = "La plataforma no devolvió metadatos completos; queda guardado el enlace para revisar.";
+    } else {
+      note = L.validProxyUrl(S.settings.proxyUrl)
+        ? "Actualiza tu relay a v3 para leer título y portada; de momento queda el enlace en Pendientes."
+        : "Sin relay v3 queda el enlace en Pendientes; con tu relay se leerán título, artista y portada.";
+    }
+    if (!item) item = L.catalogItemFromLink(parsed, {
+      title: "Pendiente de " + parsed.provider, artist: "Artista por confirmar",
+    });
+    if (!item) throw new Error("No se pudo crear la pendiente.");
+    const inLibrary = L.catalogInLibrary(item, S.tracks);
+    if (inLibrary) {
+      S.discover.linkStatus = "«" + item.title + "» ya está en tu biblioteca.";
+      toast(S.discover.linkStatus);
+    } else {
+      const result = L.addWishlistItem(S.wishlist, { ...item, origin: "link" });
+      S.wishlist = result.list;
+      await persistDiscovery();
+      S.discover.link = "";
+      S.discover.linkStatus = (result.added ? "Pendiente creada: " : "Ya estaba en Pendientes: ") +
+        "«" + item.title + "» de " + item.artist + "." + (note ? " " + note : "");
+      toast(S.discover.linkStatus);
+    }
+  } catch (e) {
+    S.discover.linkStatus = "No se pudo leer el enlace: " + e.message;
+    toast(S.discover.linkStatus);
+  } finally {
+    S.discover.linkBusy = false;
+    if (S.view === "discover" && !playerOpen) renderMainView();
+  }
+}
+function stopPreview() {
+  previewAudio.pause();
+  previewAudio.removeAttribute("src");
+  previewKey = "";
+}
+async function toggleCatalogPreview(key) {
+  const item = catalogRegistry.get(key) ||
+    (S.discover.results || []).find((x) => x.key === key) ||
+    (S.wishlist || []).find((x) => x.key === key) ||
+    (S.releaseCache || []).find((x) => x.key === key);
+  if (!item || !item.previewUrl) { toast("Esa canción no ofrece preview oficial."); return; }
+  if (previewKey === key && !previewAudio.paused) {
+    stopPreview(); renderMainView(); return;
+  }
+  if (!audio.paused) audio.pause();
+  previewKey = key;
+  previewAudio.src = item.previewUrl;
+  previewAudio.currentTime = 0;
+  try {
+    await previewAudio.play();
+    toast("Preview oficial de 30 s: «" + item.title + "». No se guarda como descarga.");
+  } catch {
+    stopPreview();
+    toast("La plataforma no dejó reproducir la preview ahora.");
+  }
+  renderMainView();
+}
+previewAudio.addEventListener("ended", () => {
+  previewKey = "";
+  if (["discover", "home", "settings"].includes(S.view) && !playerOpen) renderMainView();
+});
+async function deezerArtistReleases(entry) {
+  const search = await jsonp(L.deezerArtistSearchUrl(entry.name), 15000);
+  const hit = L.deezerArtistCandidates(search, entry.name)
+    .find((x) => L.normalize(x.name) === L.normalize(entry.name));
+  if (!hit || !hit.id) return [];
+  const data = await jsonp("https://api.deezer.com/artist/" +
+    encodeURIComponent(hit.id) + "/albums?limit=30", 15000);
+  return L.deezerCatalogItems(data, "album")
+    .map((item) => ({ ...item, artist: entry.name }));
+}
+async function checkArtistReleases(manual) {
+  if (releasesChecking) return;
+  if (!navigator.onLine) {
+    if (manual) toast("Sin conexión: las novedades se comprueban cuando vuelva la red.");
+    return;
+  }
+  const entries = [...artistKeys().values()]
+    .filter((entry) => entry.main.length)
+    .sort((a, b) => b.main.length - a.main.length ||
+      b.main.reduce((n, t) => n + (t.playCount || 0), 0) -
+      a.main.reduce((n, t) => n + (t.playCount || 0), 0))
+    .slice(0, 24);
+  if (!entries.length) {
+    if (manual) toast("Añade música primero: las novedades salen de tus artistas.");
+    return;
+  }
+  releasesChecking = true;
+  S.discover.releaseStatus = "Comprobando lanzamientos de " + entries.length + " artista(s)…";
+  if (["home", "discover", "settings"].includes(S.view) && !playerOpen) renderMainView();
+  const firstCheck = !S.lastReleaseCheck && !(S.seenReleaseKeys || []).length;
+  const groups = [S.releaseCache || []];
+  let failures = 0;
+  try {
+    const discovery = await ensureDiscoveryRelay();
+    for (let i = 0; i < entries.length; i += 4) {
+      const batch = entries.slice(i, i + 4);
+      const settled = await Promise.all(batch.map(async (entry) => {
+        const found = [];
+        const deezer = await deezerArtistReleases(entry).catch(() => null);
+        if (deezer) found.push(deezer); else failures++;
+        if (discovery) {
+          const saved = S.artists.get(entry.key) || {};
+          const url = L.relayReleasesUrl(S.settings.proxyUrl, entry.name,
+            saved.appleArtistId || saved.artistId || "");
+          const apple = url ? await fetchJsonNoToken(url).catch(() => null) : null;
+          if (apple) found.push(L.appleCatalogItems(apple, "album"));
+          else failures++;
+        }
+        return found;
+      }));
+      settled.flat().forEach((group) => groups.push(group));
+    }
+    const merged = L.mergeReleases(groups, { seenKeys: S.seenReleaseKeys, limit: 60 });
+    S.releaseCache = merged.items;
+    S.seenReleaseKeys = merged.seenKeys;
+    S.lastReleaseCheck = Date.now();
+    await persistDiscovery();
+    const fresh = firstCheck ? [] : merged.newItems;
+    S.discover.releaseStatus = merged.items.length + " lanzamiento(s) recientes guardados" +
+      (fresh.length ? "; " + fresh.length + " nuevo(s) desde la última comprobación." : ".") +
+      (failures ? " Algunas fuentes no respondieron y se reintentarán." : "") +
+      (!discovery && L.validProxyUrl(S.settings.proxyUrl)
+        ? " Apple Music espera tu relay v3." : "");
+    if (fresh.length) toast("Novedades de tus artistas: " + fresh.slice(0, 3)
+      .map((x) => "«" + x.title + "» de " + x.artist).join(", ") +
+      (fresh.length > 3 ? " y " + (fresh.length - 3) + " más" : "") + ".");
+    else if (manual) toast(S.discover.releaseStatus);
+  } catch (e) {
+    S.discover.releaseStatus = "No se pudieron comprobar las novedades: " + e.message;
+    if (manual) toast(S.discover.releaseStatus);
+  } finally {
+    releasesChecking = false;
+    if (["home", "discover", "settings"].includes(S.view) && !playerOpen) renderMainView();
+  }
+}
+function maybeCheckReleasesOnOpen() {
+  if (!navigator.onLine || releasesChecking || !S.tracks.length) return;
+  if (S.lastReleaseCheck && Date.now() - S.lastReleaseCheck < 6 * 3600000) return;
+  checkArtistReleases(false).catch(() => {});
+}
+
 /* ---------- Vistas ---------- */
 function trackRow(t, queueKey, playlistId, index, total, opts) {
   const isCur = current() && tid(current()) === tid(t);
@@ -4086,6 +4486,12 @@ function viewHome() {
     ${!S.online ? `<p class="pill">Sin conexión · suena lo descargado</p>` : ""}
     ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa Sincronizar otra vez para seguir.</p>` : ""}
     ${cur ? `<div class="card"><h2>Seguir escuchando</h2>${trackRow(cur, registerViewQueue(S.queue))}</div>` : ""}
+    ${releasesHtml(6)}
+    ${S.wishlist.length ? `<div class="card"><h2>Pendientes / deseadas</h2>
+      <p class="muted small">${S.wishlist.length} canción(es) o álbum(es) esperando entrar por tu canal o desde Archivos.</p>
+      <div class="catalog-list">${S.wishlist.slice(0, 4).map((item) =>
+        catalogCard(item, { wishlist: true })).join("")}</div>
+      <div class="row row-mt"><button class="btn secondary" data-act="nav" data-id="discover">Abrir Descubrir</button></div></div>` : ""}
     ${mix.length ? `<div class="card"><h2>Mix del día</h2>
       <p class="muted small">${mix.length} canciones de tu biblioteca, distintas cada día.</p>
       <div class="row"><button class="btn" data-act="play-list" data-queue-key="${mixQueueKey}">${icon("play")}<span>Reproducir mix</span></button>
@@ -4211,7 +4617,7 @@ function viewArtists() {
           ${saved.manualPhoto ? `<button class="btn small secondary" data-act="artist-photo-remove" data-id="${esc(e.key)}">Quitar foto manual</button>` : ""}
           <button class="btn small secondary" data-act="artist-refresh" data-id="${esc(e.key)}">Volver a buscar</button>
         </div></div></div>
-      ${saved.bio ? `<p class="bio">${esc(saved.bio)}</p>` : `<p class="muted small">Sin biografía todavía. Con tu relay v2 se busca en Apple Music; si Apple no la tiene, queda Deezer. La foto que subas a mano manda siempre.</p>`}
+      ${saved.bio ? `<p class="bio">${esc(saved.bio)}</p>` : `<p class="muted small">Sin biografía todavía. Con tu relay v2/v3 se busca en Apple Music; si Apple no la tiene, queda Deezer. La foto que subas a mano manda siempre.</p>`}
       </div>
       ${summary.topTracks.length ? `<div class="section"><h2>Más escuchadas</h2></div>${trackList(summary.topTracks)}` : ""}
       ${summary.albums.length ? `<div class="section"><h2>Álbumes</h2></div>
@@ -4381,22 +4787,22 @@ function viewSettings() {
       ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa «Sincronizar ahora» otra vez para seguir.</p>` : ""}
     </div>
     <div class="card"><h2>Tu relay propio: descargas y artistas (gratis)</h2>
-      <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión: no es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible verificada por bytes, portada incrustada real y, con el relay <strong>v2</strong>, género, biografía y foto oficial de Apple Music. Tu token solo va a Telegram y a tu worker en la ruta de archivos; el endpoint de artistas <strong>no recibe token</strong>, solo nombre y canciones para cruzar identidad. Nunca uses el relay de otra persona.</p>
+      <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión: no es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible verificada por bytes, portada incrustada real y, con el relay <strong>v2/v3</strong>, género, biografía y foto oficial de Apple Music; con <strong>v3</strong>, además, catálogo Apple, enlaces y novedades. Tu token solo va a Telegram y a tu worker en la ruta de archivos; el endpoint de artistas <strong>no recibe token</strong>, solo nombre y canciones para cruzar identidad. Nunca uses el relay de otra persona.</p>
       <p class="muted small">${L.validProxyUrl(S.settings.proxyUrl)
         ? (S.settings.relayMetadata
-          ? "Relay v2 detectado: descargas fiables y artistas Apple Music activos."
+          ? "Relay v2/v3 detectado: descargas fiables y artistas Apple Music activos."
           : Number(S.settings.relayVersion || 0) === 1
-            ? "Relay v1 detectado: descargas sí; para artistas Apple Music actualiza el código a v2."
+            ? "Relay v1 detectado: descargas sí; para artistas Apple Music y Descubrir actualiza el código a v3."
             : "Relay guardado sin comprobar versión: pulsa «Probar y guardar relay».")
         : "Sin relay guardado."}</p>
       <ol class="guide">
-        <li>Toca <strong>«Copiar código del relay v2»</strong>.</li>
+        <li>Toca <strong>«Copiar código del relay v3»</strong>.</li>
         <li>Abre <a href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">dash.cloudflare.com</a> y entra en tu cuenta gratuita.</li>
         <li>Si ya tienes relay: <strong>Workers &amp; Pages → musicp3-relay → Edit code</strong>. Si no: <strong>Create → Worker</strong>, nombre <code>musicp3-relay</code> y <strong>Deploy</strong>, luego <strong>Edit code</strong>.</li>
-        <li>Selecciona todo el código viejo, bórralo, pega el código v2 y pulsa <strong>Deploy</strong>. Si Deploy sale en gris, añade una línea en blanco al final para activarlo.</li>
-        <li>Vuelve aquí, deja tu dirección <code>https://musicp3-relay.tu-cuenta.workers.dev</code> y pulsa <strong>«Probar y guardar relay»</strong>. Debe decir relay v2.</li>
+        <li>Selecciona todo el código viejo, bórralo, pega el código v3 y pulsa <strong>Deploy</strong>. Si Deploy sale en gris, añade una línea en blanco al final para activarlo.</li>
+        <li>Vuelve aquí, deja tu dirección <code>https://musicp3-relay.tu-cuenta.workers.dev</code> y pulsa <strong>«Probar y guardar relay»</strong>. Debe decir relay v3.</li>
       </ol>
-      <div class="row"><button class="btn" data-act="relay-copy">Copiar código del relay v2</button>
+      <div class="row"><button class="btn" data-act="relay-copy">Copiar código del relay v3</button>
       <a class="btn secondary" href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">Abrir Cloudflare</a></div>
       <label for="proxy-input">URL de tu relay (workers.dev)</label>
       <input type="url" id="proxy-input" autocomplete="off" placeholder="https://musicp3-relay.tu-cuenta.workers.dev" value="${esc(S.settings.proxyUrl || "")}">
@@ -4406,6 +4812,13 @@ function viewSettings() {
       <p class="${(S.relayTestOnlyStatus || S.settings.relayStatus || "").startsWith("ok") ? "ok" : "muted"} small" id="relay-status" aria-live="polite">${esc(S.relayTestOnlyStatus || S.settings.relayStatus ||
         (L.validProxyUrl(S.settings.proxyUrl) ? "Relay guardado. «Solo probar» comprueba la dirección escrita sin cambiar el relay guardado." :
         "Sin relay: descarga opaca de Safari, intento no fiable; artistas con foto Deezer."))}</p></div>
+    <div class="card"><h2>Descubrir y conseguir canciones</h2>
+      <p class="muted small">Busca en Deezer y Apple Music, escucha previews oficiales de 30 segundos, pega enlaces de Spotify, YouTube o Apple Music y guarda Pendientes. Al sincronizar o subir tu archivo coincidente, la pendiente se enlaza sola. No se descarga música completa de plataformas ni se usan bots de terceros.</p>
+      <p class="muted small">${S.wishlist.length} pendiente(s) · ${S.releaseCache.length} novedad(es) guardada(s) · última comprobación ${S.lastReleaseCheck ? new Date(S.lastReleaseCheck).toLocaleString("es-ES") : "todavía no"}.</p>
+      <div class="row"><button class="btn" data-act="nav" data-id="discover">Abrir Descubrir</button>
+      <button class="btn secondary" data-act="releases-check" ${releasesChecking ? "disabled" : ""}>${releasesChecking ? "Comprobando…" : "Comprobar novedades"}</button></div>
+      ${releasesHtml(4)}
+    </div>
     <div class="card"><h2>Apariencia</h2><p class="muted small">Fondo negro siempre; el color de los detalles lo eliges tú. Toca un color:</p>
       <div class="swatches">${ACCENTS.map(([name, hex, cls]) =>
         `<button class="swatch ${cls} ${S.settings.accent === hex ? "active" : ""}"
@@ -4440,7 +4853,7 @@ function viewSettings() {
       <p class="muted small">Solo borra descargas de Telegram. No borra biblioteca, listas, letras, portadas ni canciones solo en este dispositivo. Las de Telegram podrás descargarlas otra vez.</p>
     </div>
     <div class="card"><h2>Portadas, artistas y letras</h2>
-      <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes. Nunca la miniatura de Telegram. Artistas: foto oficial, género y biografía de Apple Music vía tu relay v2, cruzando tus canciones para no poner homónimos; Deezer queda de respaldo y la foto manual manda siempre. Si Apple bloquea o cambia su página, la ficha degrada a Deezer sin borrar lo guardado. MusicHoarders solo manual desde el menú de la canción. Letras de LRCLIB.</p>
+      <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes. Nunca la miniatura de Telegram. Artistas: foto oficial, género y biografía de Apple Music vía tu relay v2/v3, cruzando tus canciones para no poner homónimos; Deezer queda de respaldo y la foto manual manda siempre. Si Apple bloquea o cambia su página, la ficha degrada a Deezer sin borrar lo guardado. MusicHoarders solo manual desde el menú de la canción. Letras de LRCLIB.</p>
       ${(() => { const a = L.artworkStats(S.tracks); return `<div class="stats">
         <div class="stat"><div class="n">${a.embedded}</div><div class="l">incrustadas</div></div>
         <div class="stat"><div class="n">${a.deezer}</div><div class="l">Deezer</div></div>
@@ -4460,7 +4873,7 @@ function viewSettings() {
         "Artistas: " + (S.artistPhotoStats.apple || 0) + " Apple Music · " +
         S.artistPhotoStats.deezer + " Deezer · " + S.artistPhotoStats.manual +
         " manuales · " + S.artistPhotoStats.missing + " sin foto exacta de " + S.artistPhotoStats.total + "." :
-        "Foto y ficha de artista: Apple Music oficial vía tu relay v2; Deezer de respaldo si Apple no tiene foto o tu relay es v1. Guardadas sin conexión; la manual manda."}</p>
+        "Foto y ficha de artista: Apple Music oficial vía tu relay v2/v3; Deezer de respaldo si Apple no tiene foto o tu relay es v1. Guardadas sin conexión; la manual manda."}</p>
       <details class="diag-details"><summary>Diagnóstico de portadas</summary>
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></details></div>
@@ -4540,7 +4953,7 @@ function viewOnboarding() {
       <p class="muted">Es opcional para escuchar, pero recomendado si quieres descargar para sin conexión, sobre todo en iPhone.
       Se crea gratis en tu cuenta de Cloudflare y solo tú debes usarlo: tu token pasará por tu relay y Telegram al descargar, nunca por el de otra persona. Para artistas, el relay no recibe token.</p>
       <div class="row">
-        <button class="btn secondary" data-act="relay-copy">Copiar código del relay v2</button>
+        <button class="btn secondary" data-act="relay-copy">Copiar código del relay v3</button>
         <a class="btn secondary" href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">Abrir Cloudflare</a>
       </div>
       <p class="muted small">Puedes hacerlo ahora o después de conectar: la guía completa queda en Ajustes → «Tu relay propio: descargas y artistas».</p>
@@ -4836,9 +5249,10 @@ function render(opts) {
     app.innerHTML = viewOnboarding(); bind(); return;
   }
   const views = { home: viewHome, library: viewLibrary, albums: viewAlbums,
-    artists: viewArtists, playlists: viewPlaylists, settings: viewSettings };
+    artists: viewArtists, playlists: viewPlaylists, discover: viewDiscover, settings: viewSettings };
   const nav = [["home", "home", "Inicio"], ["library", "library", "Biblioteca"], ["albums", "albums", "Álbumes"],
-    ["artists", "artists", "Artistas"], ["playlists", "playlists", "Listas"], ["settings", "settings", "Ajustes"]];
+    ["artists", "artists", "Artistas"], ["playlists", "playlists", "Listas"],
+    ["discover", "discover", "Descubrir"], ["settings", "settings", "Ajustes"]];
   document.body.classList.add("app-ready");
   document.body.classList.toggle("player-open", playerOpen);
   document.body.classList.toggle("menu-open", !!menuTrackId);
@@ -4876,10 +5290,12 @@ function renderMainView() {
   if (document.activeElement && document.activeElement.id === "search") {
     renderSearchResults(); return;
   }
+  if (document.activeElement && ["catalog-query", "catalog-link"].includes(document.activeElement.id) &&
+      S.view === "discover" && !S.discover.searching && !S.discover.linkBusy) return;
   const main = $("#main-view");
   if (!main) { render(); return; }
   const views = { home: viewHome, library: viewLibrary, albums: viewAlbums,
-    artists: viewArtists, playlists: viewPlaylists, settings: viewSettings };
+    artists: viewArtists, playlists: viewPlaylists, discover: viewDiscover, settings: viewSettings };
   main.innerHTML = (views[S.view] || viewHome)();
   bind(main);
   hydrateArtwork(main); hydrateArtistPhotos(main);
@@ -5022,7 +5438,9 @@ async function exportBackup() {
   const data = L.buildExport({ tracks: S.tracks, playlists: S.playlists,
     artists: [...S.artists.values()], settings: S.settings, token: S.token,
     session: sessionSnapshot(), lyrics: await allLyricsForBackup(),
-    downloadedIds: [...S.downloaded] }, includeToken);
+    downloadedIds: [...S.downloaded], wishlist: S.wishlist,
+    seenReleaseKeys: S.seenReleaseKeys, releaseCache: S.releaseCache,
+    lastReleaseCheck: S.lastReleaseCheck }, includeToken);
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -5055,7 +5473,9 @@ async function importBackup(file) {
       tracks: S.tracks, playlists: S.playlists,
       artists: [...S.artists.values()], settings: S.settings,
       session: sessionSnapshot(), lyrics: await allLyricsForBackup(),
-      downloadedIds: [...S.downloaded],
+      downloadedIds: [...S.downloaded], wishlist: S.wishlist,
+      seenReleaseKeys: S.seenReleaseKeys, releaseCache: S.releaseCache,
+      lastReleaseCheck: S.lastReleaseCheck,
     }, data);
     S.tracks = merged.tracks; S.playlists = merged.playlists;
     S.artists = new Map(merged.artists.map((a) => [a.key, a]));
@@ -5067,7 +5487,7 @@ async function importBackup(file) {
       S.settings.proxyUrl = data.settings.proxyUrl;
       S.settings.relayStatus = "Relay importado: pulsa «Probar y guardar relay» para comprobarlo antes de descargar.";
       S.settings.relayCheckedAt = 0; S.settings.relayVersion = 0;
-      S.settings.relayMetadata = false; S.settings.relayCapabilities = [];
+      S.settings.relayMetadata = false; S.settings.relayDiscovery = false; S.settings.relayCapabilities = [];
     }
     await Promise.all([
       ...S.tracks.map((t) => putOf("tracks", t).catch(() => {})),
@@ -5077,6 +5497,14 @@ async function importBackup(file) {
         st.put({ synced: row.synced, plain: row.plain,
           missing: row.missing, at: row.at }, row.trackId)).catch(() => {})),
     ]);
+    S.wishlist = merged.wishlist || [];
+    S.seenReleaseKeys = merged.seenReleaseKeys || [];
+    S.releaseCache = merged.releaseCache || [];
+    S.lastReleaseCheck = merged.lastReleaseCheck || 0;
+    await persistDiscovery();
+    if (merged.matchedWishlist && merged.matchedWishlist.length)
+      toast("Pendiente(s) ya en tu biblioteca tras importar: " +
+        merged.matchedWishlist.map(({ item }) => "«" + item.title + "»").join(", ") + ".");
     S.pendingDownloadIds = [...new Set([...(S.pendingDownloadIds || []),
       ...merged.pendingDownloadIds].map(tid))]
       .filter((id) => trackById(id) && trackById(id).source !== "local" &&
@@ -5209,6 +5637,27 @@ function bind(root) {
       renderMainView();
     });
   }
+  const catalogQuery = find("#catalog-query");
+  if (catalogQuery && !catalogQuery.dataset.boundCatalog) {
+    catalogQuery.dataset.boundCatalog = "1";
+    catalogQuery.addEventListener("input", () => { S.discover.query = catalogQuery.value; });
+    catalogQuery.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); searchCatalog(); }
+    });
+  }
+  const catalogKind = find("#catalog-kind");
+  if (catalogKind && !catalogKind.dataset.boundCatalogKind) {
+    catalogKind.dataset.boundCatalogKind = "1";
+    catalogKind.addEventListener("change", () => { S.discover.kind = catalogKind.value; });
+  }
+  const catalogLink = find("#catalog-link");
+  if (catalogLink && !catalogLink.dataset.boundCatalogLink) {
+    catalogLink.dataset.boundCatalogLink = "1";
+    catalogLink.addEventListener("input", () => { S.discover.link = catalogLink.value; });
+    catalogLink.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); addCatalogLink(); }
+    });
+  }
   scope.querySelectorAll("[data-local-field]").forEach((input) => {
     if (input.dataset.boundLocalField) return;
     input.dataset.boundLocalField = "1";
@@ -5321,6 +5770,16 @@ document.addEventListener("click", async (ev) => {
         renderMainView(); if (playerOpen) renderPlayerSlot();
       } catch (e) { toast(e.message); renderMenuSlot(); }
       break; }
+    case "catalog-search": searchCatalog(); break;
+    case "catalog-link-add": addCatalogLink(); break;
+    case "catalog-wish": addCatalogToWishlist(id); break;
+    case "catalog-remove":
+      S.wishlist = L.removeWishlistItem(S.wishlist, id);
+      await persistDiscovery();
+      toast("Pendiente quitada.");
+      renderMainView(); break;
+    case "catalog-preview": toggleCatalogPreview(id); break;
+    case "releases-check": checkArtistReleases(true); break;
     case "repair-all": repairAllLibrary(); break;
     case "repair-cancel":
       S.repair.cancelled = true;
@@ -5355,7 +5814,7 @@ document.addEventListener("click", async (ev) => {
     case "artwork-external": searchExternalArtworkAll(); break;
     case "relay-copy": {
       const code = L.relayWorkerCode();
-      try { await navigator.clipboard.writeText(code); toast("Código del relay v2 copiado. Pégalo en tu Worker de Cloudflare y pulsa Deploy."); }
+      try { await navigator.clipboard.writeText(code); toast("Código del relay v3 copiado. Pégalo en tu Worker de Cloudflare y pulsa Deploy."); }
       catch {
         const ta = document.createElement("textarea"); ta.value = code;
         document.body.appendChild(ta); ta.select();
@@ -5375,24 +5834,31 @@ document.addEventListener("click", async (ev) => {
           S.settings.proxyUrl = checked.proxy;
           S.settings.relayVersion = checked.version;
           S.settings.relayMetadata = checked.metadata;
+      S.settings.relayDiscovery = checked.discovery;
           S.settings.relayCapabilities = checked.capabilities;
-          S.settings.relayStatus = checked.metadata
-            ? "ok · Relay v2 probado: descargas fiables y artistas Apple Music activos."
-            : "ok · Relay v1 probado para descargas. Actualízalo a v2 para foto y biografía de Apple Music.";
+          S.settings.relayStatus = checked.discovery
+            ? "ok · Relay v3 probado: descargas, artistas Apple y Descubrir activos."
+            : checked.metadata
+              ? "ok · Relay v2 probado: descargas y artistas Apple. Actualízalo a v3 para Descubrir completo."
+              : "ok · Relay v1 probado para descargas. Actualízalo a v3 para artistas Apple y Descubrir.";
           S.settings.relayCheckedAt = Date.now();
           await kvSet("settings", S.settings);
-          toast(checked.metadata
-            ? "Relay v2 probado y guardado. Buscando artistas Apple y pasando descargas opacas a legibles…"
-            : "Relay v1 probado y guardado para descargas. Actualízalo a v2 para artistas Apple.");
+          toast(checked.discovery
+            ? "Relay v3 probado y guardado. Descubrir completo activo; buscando artistas Apple y pasando descargas opacas a legibles…"
+            : checked.metadata
+              ? "Relay v2 probado y guardado. Actualízalo a v3 para Descubrir completo; buscando artistas Apple y pasando descargas opacas a legibles…"
+              : "Relay v1 probado y guardado para descargas. Actualízalo a v3 para artistas Apple y Descubrir.");
           renderMainView();
           retryEmbeddedAfterRelay();
           migrateOpaqueToReadable("relay-guardado");
           if (checked.metadata) enrichAll();
         } else {
           // «Solo probar» no guarda ni marca como probado el relay guardado.
-          S.relayTestOnlyStatus = checked.metadata
-            ? "ok · Prueba correcta, pero no guardada: relay v2 correcto; pulsa «Probar y guardar relay» para usar esta dirección."
-            : "ok · Prueba correcta, pero no guardada: relay v1 para descargas y sin artistas Apple. Actualiza a v2 y pulsa «Probar y guardar relay».";
+          S.relayTestOnlyStatus = checked.discovery
+            ? "ok · Prueba correcta, pero no guardada: relay v3 correcto; pulsa «Probar y guardar relay» para usar esta dirección."
+            : checked.metadata
+              ? "ok · Prueba correcta, pero no guardada: relay v2 correcto, sin Descubrir completo; pulsa «Probar y guardar relay» para usar esta dirección."
+              : "ok · Prueba correcta, pero no guardada: relay v1 para descargas y sin artistas Apple. Actualiza a v3 y pulsa «Probar y guardar relay».";
           toast("Prueba OK, sin guardar. Pulsa «Probar y guardar relay» para activarla."); renderMainView();
         }
       } catch (e) {
@@ -5407,7 +5873,7 @@ document.addEventListener("click", async (ev) => {
       break; }
     case "proxy-clear":
       S.settings.proxyUrl = ""; S.settings.relayStatus = ""; S.settings.relayCheckedAt = 0;
-      S.settings.relayVersion = 0; S.settings.relayMetadata = false;
+      S.settings.relayVersion = 0; S.settings.relayMetadata = false; S.settings.relayDiscovery = false;
       S.settings.relayCapabilities = []; S.relayTestOnlyStatus = "";
       await kvSet("settings", S.settings);
       toast("Relay quitado: la descarga opaca de Safari no es fiable."); renderMainView(); break;
@@ -5756,7 +6222,7 @@ function maybeSyncOnForeground() {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) saveSession();
-  else maybeSyncOnForeground();
+  else { maybeSyncOnForeground(); maybeCheckReleasesOnOpen(); }
 });
 window.addEventListener("focus", maybeSyncOnForeground);
 window.addEventListener("pagehide", () => { saveSession(); });
@@ -5835,9 +6301,14 @@ async function searchExternalArtworkAll() {
 /* ---------- Arranque ---------- */
 (async function boot() {
   try {
-    const [token, bot, offset, offsetByBot, settings, lastSync, session, diagnostic, artDiagnostic, playbackDiagnostic, pendingDownloadIds, pendingLocalIds] = await Promise.all([
-      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("offsetByBot"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"), kvGet("lastArtworkDiagnostic"), kvGet("lastPlaybackDiagnostic"), kvGet("pendingDownloadIds"), kvGet("pendingLocalIds"),
+    const [token, bot, offset, offsetByBot, settings, lastSync, session, diagnostic, artDiagnostic, playbackDiagnostic, pendingDownloadIds, pendingLocalIds, wishlist, seenReleaseKeys, releaseCache, lastReleaseCheck] = await Promise.all([
+      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("offsetByBot"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"), kvGet("lastArtworkDiagnostic"), kvGet("lastPlaybackDiagnostic"), kvGet("pendingDownloadIds"), kvGet("pendingLocalIds"), kvGet("wishlist"), kvGet("seenReleaseKeys"), kvGet("releaseCache"), kvGet("lastReleaseCheck"),
     ]);
+    S.wishlist = L.sanitizeWishlist(wishlist);
+    S.seenReleaseKeys = Array.isArray(seenReleaseKeys) ? seenReleaseKeys.map(String) : [];
+    S.releaseCache = L.mergeReleases([releaseCache || []],
+      { seenKeys: S.seenReleaseKeys }).items;
+    S.lastReleaseCheck = Number(lastReleaseCheck) || 0;
     S.pendingDownloadIds = Array.isArray(pendingDownloadIds)
       ? pendingDownloadIds.map(tid).filter(Boolean) : [];
     S.pendingLocalIds = Array.isArray(pendingLocalIds)
@@ -5860,6 +6331,7 @@ async function searchExternalArtworkAll() {
       trackIds: (pl.trackIds || []).map(tid) }));
     S.artists = new Map(artists.map((a) => [a.key, a]));
     refreshTrackIndex();
+    await reconcileWishlistNow("tu biblioteca guardada");
     S.pendingDownloadIds = S.pendingDownloadIds.filter((id) =>
       trackById(id) && trackById(id).source !== "local");
     S.pendingLocalIds = S.pendingLocalIds.filter((id) =>
@@ -5918,6 +6390,7 @@ async function searchExternalArtworkAll() {
       updateDownloadBadges();
       if (S.token && navigator.onLine) await syncTelegram(false).catch(() => {});
       else enrichAll();
+      maybeCheckReleasesOnOpen();
     };
     if (window.requestIdleCallback) requestIdleCallback(() => background(), { timeout: 1200 });
     else setTimeout(background, 0);

@@ -1,4 +1,4 @@
-/* MusicP3 Pages service worker v21.
+/* MusicP3 Pages service worker v22.
    - App shell: red primero, copia guardada sin red.
    - Audio offline OPACO: Telegram no deja leer los bytes del archivo desde
      el navegador (CORS), aunque el <audio> sí lo reproduce en streaming.
@@ -7,7 +7,7 @@
      same-origin. La ruta ?musicp3_verify=1 responde SOLO desde caché o
      404, nunca desde red: verificar online prueba de verdad el offline.
      Claves viejas (otra ruta/index.html) se migran a la canónica. */
-const CACHE = "musicp3-pages-v21";
+const CACHE = "musicp3-pages-v22";
 const OFFLINE_CACHE = "musicp3-offline-audio-v1";
 const SHELL = ["./", "index.html", "styles.css", "logic.js", "app.js",
   "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];

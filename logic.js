@@ -425,11 +425,17 @@
         .map((t) => normalizeId(t.id)).filter(Boolean))],
       pendingLocalIds: [...new Set(tracks.filter((t) => t && t.source === "local")
         .map((t) => normalizeId(t.id)).filter(Boolean))],
+      wishlist: sanitizeWishlist(state && state.wishlist),
+      seenReleaseKeys: [...new Set(((state && state.seenReleaseKeys) || [])
+        .map((x) => cleanString(x, 300)).filter(Boolean))].slice(-2000),
+      releaseCache: mergeReleases([state && state.releaseCache || []],
+        { seenKeys: state && state.seenReleaseKeys }).items,
+      lastReleaseCheck: cleanNumber(state && state.lastReleaseCheck, 0),
     };
     if (includeToken && state && state.token) out.token = state.token;
     return out;
   }
-  const IMPORT_LIMITS = { tracks: 10000, playlists: 1000, artists: 5000, playlistTracks: 10000, lyrics: 10000, downloadedIds: 10000, localTrackIds: 10000, pendingLocalIds: 10000 };
+  const IMPORT_LIMITS = { tracks: 10000, playlists: 1000, artists: 5000, playlistTracks: 10000, lyrics: 10000, downloadedIds: 10000, localTrackIds: 10000, pendingLocalIds: 10000, wishlist: 1000, seenReleaseKeys: 2000, releaseCache: 200 };
   function cleanString(value, max) {
     return typeof value === "string" ? value.slice(0, max || 500) : "";
   }
@@ -551,7 +557,13 @@
         (data.pendingLocalIds != null && (!Array.isArray(data.pendingLocalIds) ||
           data.pendingLocalIds.length > IMPORT_LIMITS.pendingLocalIds)) ||
         (data.session != null && (typeof data.session !== "object" ||
-          Array.isArray(data.session)))) {
+          Array.isArray(data.session))) ||
+        (data.wishlist != null && (!Array.isArray(data.wishlist) ||
+          data.wishlist.length > IMPORT_LIMITS.wishlist)) ||
+        (data.seenReleaseKeys != null && (!Array.isArray(data.seenReleaseKeys) ||
+          data.seenReleaseKeys.length > IMPORT_LIMITS.seenReleaseKeys)) ||
+        (data.releaseCache != null && (!Array.isArray(data.releaseCache) ||
+          data.releaseCache.length > IMPORT_LIMITS.releaseCache))) {
       throw new Error("El archivo no es una copia válida de MusicP3.");
     }
     const tracks = [], seenTracks = new Set();
@@ -610,6 +622,12 @@
       pendingLocalIds: [...new Set([...(data.pendingLocalIds || []),
         ...tracks.filter((t) => t.source === "local").map((t) => t.id)]
         .map((x) => normalizeId(x).slice(0, 200)).filter(Boolean))],
+      wishlist: sanitizeWishlist(data.wishlist),
+      seenReleaseKeys: [...new Set((data.seenReleaseKeys || [])
+        .map((x) => cleanString(x, 300)).filter(Boolean))].slice(-2000),
+      releaseCache: mergeReleases([data.releaseCache || []],
+        { seenKeys: data.seenReleaseKeys }).items,
+      lastReleaseCheck: cleanNumber(data.lastReleaseCheck, 0),
       importMeta: {
         hasProxy: !!proxyUrl, proxyUrl: proxyUrl || "",
         hasToken: !!token, skippedTracks,
@@ -728,11 +746,24 @@
     const session = currentSession.queue.length ? currentSession : importedSession;
     stats.sessionImported = !currentSession.queue.length && !!importedSession.queue.length;
     const currentDownloaded = new Set((cur.downloadedIds || []).map(normalizeId));
+    let wishlist = sanitizeWishlist(cur.wishlist);
+    for (const item of sanitizeWishlist(inc.wishlist))
+      wishlist = addWishlistItem(wishlist, item, item.addedAt).list;
+    const reconciledWishlist = reconcileWishlist(wishlist, tracks);
+    const seenReleaseKeys = [...new Set([...(cur.seenReleaseKeys || []),
+      ...(inc.seenReleaseKeys || [])].map((x) => cleanString(x, 300)).filter(Boolean))]
+      .slice(-2000);
+    const releaseCache = mergeReleases(
+      [cur.releaseCache || [], inc.releaseCache || []], { seenKeys: seenReleaseKeys }).items;
     return {
       tracks, playlists: [...playlistsById.values()],
       artists: [...artistsByKey.values()], lyrics: [...lyricsById.values()],
       settings: { ...(cur.settings || {}), ...(inc.settings || {}) },
-      session, stats,
+      session, stats, wishlist: reconciledWishlist.list,
+      matchedWishlist: reconciledWishlist.matched,
+      seenReleaseKeys, releaseCache,
+      lastReleaseCheck: Math.max(cleanNumber(cur.lastReleaseCheck, 0),
+        cleanNumber(inc.lastReleaseCheck, 0)),
       pendingDownloadIds: [...new Set((inc.downloadedIds || []).map(normalizeId)
         .filter((id) => id && tracksById.has(id) && !currentDownloaded.has(id) &&
           tracksById.get(id).source !== "local"))],
@@ -1421,7 +1452,7 @@
       "&limit=10&output=jsonp" + (callback ? "&callback=" + encodeURIComponent(callback) : "");
   }
 
-  /* ---------- Artistas Apple Music vía relay propio v2 ----------
+  /* ---------- Artistas Apple Music vía relay propio v2/v3 ----------
      El endpoint de metadatos nunca recibe el token: solo nombre y unas
      canciones/álbumes de la biblioteca para cruzar identidad y evitar
      homónimos. La respuesta se sanea antes de guardarla. */
@@ -1436,6 +1467,8 @@
       range: !!(data && data.range),
       metadata: version >= 2 && !!data && (data.metadata === true ||
         capabilities.includes("artist-metadata")),
+      discovery: version >= 3 && !!data && (data.discovery === true ||
+        capabilities.includes("catalog-search")),
       capabilities,
     };
   }
@@ -1567,16 +1600,18 @@
     // EXACTAMENTE docs/worker.js (test de igualdad byte a byte).
     // String.raw + worker sin regex ni barras invertidas: copiar/pegar
     // en Cloudflare no puede perder escapes ni dar SyntaxError.
-    return String.raw`/* MusicP3 — relay propio v2 (Cloudflare Worker gratuito).
+    return String.raw`/* MusicP3 — relay propio v3 (Cloudflare Worker gratuito).
  *
  * Descargas: Telegram no deja leer los bytes del archivo desde el
  * navegador (CORS). Con TU worker, la descarga es legible, verificable por
  * bytes, queda como blob offline y la portada incrustada se extrae de verdad.
  *
- * Artistas: el endpoint de metadatos consulta solo iTunes y Apple Music
- * desde tu worker, sin recibir ni enviar tu token de Telegram. Así la app
- * puede traer género, biografía y foto oficial de Apple Music en iPhone,
- * donde el navegador no puede leer esa página directamente.
+ * Artistas y descubrimiento: los endpoints de metadatos consultan solo
+ * iTunes, Apple Music y oEmbed oficial de Spotify/YouTube desde tu worker,
+ * sin recibir ni enviar tu token de Telegram. Así la app puede traer
+ * género, biografía y foto oficial de Apple Music, buscar canciones con
+ * preview oficial de 30 segundos, leer enlaces y ver novedades. Nunca
+ * descarga canciones completas de esas plataformas.
  *
  * Seguridad: despliega esto en TU cuenta de Cloudflare y pega tu URL
  * https://….workers.dev en Ajustes de MusicP3. Tu token solo viaja a
@@ -1589,8 +1624,8 @@
  * O a mano: dash.cloudflare.com → Workers & Pages → tu worker → Edit code →
  * borra todo, pega este código, Deploy y prueba el relay en MusicP3.
  */
-const RELAY_VERSION = 2;
-const RELAY_CAPABILITIES = ["telegram-file", "range", "artist-metadata"];
+const RELAY_VERSION = 3;
+const RELAY_CAPABILITIES = ["telegram-file", "range", "artist-metadata", "catalog-search", "link-metadata", "artist-releases"];
 const METADATA_RATE_LIMIT = 60;
 const METADATA_RATE_WINDOW_MS = 60000;
 const metadataRate = new Map();
@@ -1898,7 +1933,7 @@ function metadataRateAllowed(request) {
 }
 async function fetchWithTimeout(url, init) {
   const target = new URL(url);
-  const allowed = ["itunes.apple.com", "music.apple.com"];
+  const allowed = ["itunes.apple.com", "music.apple.com", "open.spotify.com", "www.youtube.com"];
   if (target.protocol !== "https:" || !allowed.includes(target.hostname))
     throw new Error("Destino no permitido");
   const controller = new AbortController();
@@ -1918,7 +1953,7 @@ async function fetchWithTimeout(url, init) {
 }
 async function fetchJson(url) {
   const response = await fetchWithTimeout(url);
-  if (!response.ok) throw new Error("Apple/iTunes HTTP " + response.status);
+  if (!response.ok) throw new Error("Metadatos HTTP " + response.status);
   return response.json();
 }
 function itunesSearchUrl(term, entity, country, limit) {
@@ -2112,6 +2147,213 @@ async function artistMetadata(request, url, ctx) {
   return response;
 }
 
+function rejectExtraParams(url, allowed) {
+  for (const key of url.searchParams.keys()) {
+    if (!allowed.includes(key)) return key;
+  }
+  return "";
+}
+function appleCatalogItem(row, kind) {
+  if (!row) return null;
+  const isAlbum = kind === "album" || row.wrapperType === "collection" || !!row.collectionType;
+  const id = isAlbum ? row.collectionId : row.trackId;
+  const title = cleanText(isAlbum ? row.collectionName : row.trackName, 300);
+  const artist = cleanText(row.artistName, 300);
+  if (!id || !title || !artist) return null;
+  let artwork = cleanText(row.artworkUrl100 || "", 1000);
+  artwork = artwork.split("100x100").join("600x600");
+  return {
+    id: "apple:" + (isAlbum ? "album" : "track") + ":" + id,
+    kind: isAlbum ? "album" : "track",
+    source: "Apple Music",
+    externalId: String(id),
+    title: title,
+    artist: artist,
+    album: cleanText(row.collectionName || "", 300),
+    duration: row.trackTimeMillis ? Math.round(row.trackTimeMillis / 1000) : 0,
+    releaseDate: cleanText(row.releaseDate || "", 40),
+    genre: cleanText(row.primaryGenreName || "", 120),
+    artworkUrl: artwork,
+    previewUrl: isAlbum ? "" : cleanText(row.previewUrl || "", 1000),
+    platformUrl: cleanText(isAlbum ? row.collectionViewUrl : row.trackViewUrl, 1000),
+    platform: "Apple Music",
+  };
+}
+async function cachedMetadata(request, url, ctx, producer, maxAge) {
+  const canonical = new URL(url.origin + url.pathname);
+  const keys = [...url.searchParams.keys()].sort();
+  for (const key of keys) canonical.searchParams.set(key, url.searchParams.get(key));
+  const cache = typeof caches !== "undefined" && caches.default ? caches.default : null;
+  if (cache) {
+    const hit = await cache.match(canonical.href).catch(() => null);
+    if (hit) return hit;
+  }
+  const body = await producer();
+  const response = jsonResponse(body, 200, {
+    "Cache-Control": "public, max-age=" + (maxAge || 3600),
+  });
+  if (cache) {
+    const put = cache.put(canonical.href, response.clone()).catch(() => {});
+    if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put;
+  }
+  return response;
+}
+async function catalogMetadata(request, url, ctx) {
+  if (request.method !== "GET")
+    return jsonResponse({ ok: false, error: "method-not-allowed" }, 405);
+  const extra = rejectExtraParams(url, ["q", "kind", "country"]);
+  if (extra) return jsonResponse({ ok: false, error: "parameter-not-allowed", parameter: extra }, 400);
+  const q = cleanText(url.searchParams.get("q"), 160);
+  const kind = url.searchParams.get("kind") === "album" ? "album" : "track";
+  const country = validCountry(url.searchParams.get("country") || "es");
+  if (q.length < 2 || !country)
+    return jsonResponse({ ok: false, error: "q-country-required" }, 400);
+  if (!metadataRateAllowed(request))
+    return jsonResponse({ ok: false, error: "rate-limited" }, 429, { "Retry-After": "60" });
+  try {
+    return await cachedMetadata(request, url, ctx, async () => {
+      const data = await fetchJson(itunesSearchUrl(q,
+        kind === "album" ? "album" : "song", country, 25));
+      const items = ((data && data.results) || [])
+        .map((row) => appleCatalogItem(row, kind)).filter(Boolean);
+      return { ok: true, source: "Apple Music", kind: kind, items: items };
+    }, 21600);
+  } catch (error) {
+    return jsonResponse({ ok: false, error: "catalog-lookup-failed",
+      detail: cleanText(error && error.message, 160) }, 502);
+  }
+}
+function parsePlatformLinkWorker(value) {
+  let url;
+  try { url = new URL(String(value || "").trim()); } catch { return null; }
+  if (url.protocol !== "https:") return null;
+  const host = url.hostname.toLowerCase();
+  const parts = url.pathname.split("/").filter(Boolean);
+  if (host === "open.spotify.com") {
+    const clean = parts[0] && parts[0].startsWith("intl-") ? parts.slice(1) : parts;
+    const kind = clean[0];
+    if (!["track", "album", "artist", "playlist"].includes(kind) || !clean[1]) return null;
+    return { provider: "Spotify", kind: kind === "track" ? "track" : "album",
+      externalId: clean[1], url: "https://open.spotify.com/" + kind + "/" + clean[1] };
+  }
+  if (["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) {
+    const videoId = url.searchParams.get("v") || "";
+    const listId = url.searchParams.get("list") || "";
+    if (videoId) return { provider: "YouTube", kind: "track", externalId: videoId,
+      url: "https://www.youtube.com/watch?v=" + encodeURIComponent(videoId) };
+    if (listId) return { provider: "YouTube", kind: "album", externalId: listId,
+      url: "https://www.youtube.com/playlist?list=" + encodeURIComponent(listId) };
+    return null;
+  }
+  if (host === "youtu.be" && parts[0]) {
+    return { provider: "YouTube", kind: "track", externalId: parts[0],
+      url: "https://www.youtube.com/watch?v=" + encodeURIComponent(parts[0]) };
+  }
+  if (host === "music.apple.com") {
+    const songId = url.searchParams.get("i") || "";
+    const hasKind = parts.includes("album") || parts.includes("artist") ||
+      parts.includes("playlist");
+    const id = songId || parts[parts.length - 1] || "";
+    if (!id || !hasKind) return null;
+    const clean = new URL(url.href);
+    clean.hash = "";
+    for (const key of [...clean.searchParams.keys()])
+      if (key !== "i") clean.searchParams.delete(key);
+    return { provider: "Apple Music", kind: songId ? "track" : "album",
+      externalId: id, url: clean.href };
+  }
+  return null;
+}
+async function linkMetadata(request, url, ctx) {
+  if (request.method !== "GET")
+    return jsonResponse({ ok: false, error: "method-not-allowed" }, 405);
+  const extra = rejectExtraParams(url, ["url"]);
+  if (extra) return jsonResponse({ ok: false, error: "parameter-not-allowed", parameter: extra }, 400);
+  const parsed = parsePlatformLinkWorker(url.searchParams.get("url") || "");
+  if (!parsed) return jsonResponse({ ok: false, error: "unsupported-link" }, 400);
+  if (!metadataRateAllowed(request))
+    return jsonResponse({ ok: false, error: "rate-limited" }, 429, { "Retry-After": "60" });
+  try {
+    return await cachedMetadata(request, url, ctx, async () => {
+      let title = "", author = "", thumbnailUrl = "", album = "";
+      if (parsed.provider === "Spotify") {
+        const data = await fetchJson("https://open.spotify.com/oembed?url=" +
+          encodeURIComponent(parsed.url));
+        title = cleanText(data && data.title, 300);
+        author = cleanText(data && (data.author_name || data.author), 300);
+        thumbnailUrl = cleanText(data && data.thumbnail_url, 1000);
+      } else if (parsed.provider === "YouTube") {
+        const data = await fetchJson("https://www.youtube.com/oembed?format=json&url=" +
+          encodeURIComponent(parsed.url));
+        title = cleanText(data && data.title, 300);
+        author = cleanText(data && data.author_name, 300);
+        thumbnailUrl = cleanText(data && data.thumbnail_url, 1000);
+      } else {
+        const response = await fetchWithTimeout(parsed.url);
+        if (!response.ok) throw new Error("Apple Music HTTP " + response.status);
+        const html = await response.text();
+        title = cleanText(metaContent(html, "og:title"), 300);
+        author = cleanText(metaContent(html, "og:description"), 300);
+        thumbnailUrl = cleanText(metaContent(html, "og:image"), 1000);
+        const byAt = title.toLowerCase().lastIndexOf(" by ");
+        if (byAt > 0) {
+          author = cleanText(title.slice(byAt + 4), 300);
+          title = cleanText(title.slice(0, byAt), 300);
+        }
+        const dashParts = title.split(" - ");
+        if (dashParts.length > 1) {
+          album = cleanText(dashParts.slice(1).join(" - "), 300);
+          title = cleanText(dashParts[0], 300);
+        }
+      }
+      if (!title) throw new Error("La plataforma no devolvió título");
+      return { ok: true, provider: parsed.provider, kind: parsed.kind,
+        externalId: parsed.externalId, url: parsed.url,
+        item: { title: title, author: author, artist: author, album: album,
+          thumbnailUrl: thumbnailUrl } };
+    }, 86400);
+  } catch (error) {
+    return jsonResponse({ ok: false, error: "link-lookup-failed",
+      detail: cleanText(error && error.message, 160) }, 502);
+  }
+}
+async function releasesMetadata(request, url, ctx) {
+  if (request.method !== "GET")
+    return jsonResponse({ ok: false, error: "method-not-allowed" }, 405);
+  const extra = rejectExtraParams(url, ["artist", "id", "country"]);
+  if (extra) return jsonResponse({ ok: false, error: "parameter-not-allowed", parameter: extra }, 400);
+  const artist = cleanText(url.searchParams.get("artist"), 120);
+  const wantedId = cleanText(url.searchParams.get("id") || "", 40);
+  const country = validCountry(url.searchParams.get("country") || "es");
+  if (!artist || !country || (wantedId && !isDigits(wantedId)))
+    return jsonResponse({ ok: false, error: "artist-country-required" }, 400);
+  if (!metadataRateAllowed(request))
+    return jsonResponse({ ok: false, error: "rate-limited" }, 429, { "Retry-After": "60" });
+  try {
+    return await cachedMetadata(request, url, ctx, async () => {
+      let artistId = wantedId;
+      if (!artistId) {
+        const search = await fetchJson(itunesSearchUrl(artist, "musicArtist", country, 10));
+        const hit = ((search && search.results) || []).find((row) =>
+          row && row.artistId && normalizeText(row.artistName) === normalizeText(artist));
+        artistId = hit ? String(hit.artistId) : "";
+      }
+      if (!artistId) return { ok: true, source: "Apple Music", artist: artist, items: [] };
+      const data = await fetchJson(itunesLookupUrl(artistId, "album", country, 100));
+      const items = ((data && data.results) || [])
+        .filter((row) => row && row.wrapperType === "collection")
+        .map((row) => appleCatalogItem(row, "album")).filter(Boolean)
+        .sort((a, b) => String(b.releaseDate).localeCompare(String(a.releaseDate)))
+        .slice(0, 30);
+      return { ok: true, source: "Apple Music", artist: artist,
+        artistId: artistId, items: items };
+    }, 21600);
+  } catch (error) {
+    return jsonResponse({ ok: false, error: "releases-lookup-failed",
+      detail: cleanText(error && error.message, 160) }, 502);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -2120,6 +2362,12 @@ export default {
       return new Response(null, { status: 204, headers: cors });
     if (url.pathname === "/__musicp3_artist")
       return artistMetadata(request, url, ctx);
+    if (url.pathname === "/__musicp3_catalog")
+      return catalogMetadata(request, url, ctx);
+    if (url.pathname === "/__musicp3_link")
+      return linkMetadata(request, url, ctx);
+    if (url.pathname === "/__musicp3_releases")
+      return releasesMetadata(request, url, ctx);
     if (request.method !== "GET" && request.method !== "HEAD")
       return new Response("Método no permitido", { status: 405, headers: cors });
     if (url.pathname === "/__musicp3_health") {
@@ -2135,6 +2383,7 @@ export default {
         version: RELAY_VERSION,
         range: true,
         metadata: true,
+        discovery: true,
         capabilities: RELAY_CAPABILITIES,
       }, 200, { "Accept-Ranges": "bytes" });
     }
@@ -2156,7 +2405,7 @@ export default {
       [...filePath].every((c) => isWord(c) || c === "." || c === "~" ||
         c === "%" || c === "/");
     if (!validRoute)
-      return new Response("MusicP3 relay v2: solo /file/bot… y metadatos de artista", {
+      return new Response("MusicP3 relay v3: solo /file/bot… y metadatos públicos", {
         status: 404, headers: cors });
     const headers = {};
     for (const h of ["Range", "If-Range"]) {
@@ -3179,6 +3428,316 @@ export default {
     return !last || at - last >= FOREGROUND_SYNC_MS;
   }
 
+
+  /* ---------- Descubrir y conseguir canciones (paquete E) ----------
+     Solo metadatos y previews oficiales de 30 s. Nunca se descarga una
+     canción completa de Spotify/Apple/YouTube/Deezer: conseguirla significa
+     que aparezca en el canal propio o que Keiri suba su archivo. */
+  const CATALOG_ARTWORK_HOSTS = ["dzcdn.net", "mzstatic.com", "scdn.co", "ytimg.com"];
+  const CATALOG_PREVIEW_HOSTS = ["dzcdn.net", "mzstatic.com", "itunes.apple.com"];
+  const CATALOG_PLATFORM_HOSTS = ["deezer.com", "music.apple.com", "open.spotify.com",
+    "youtube.com", "youtu.be"];
+  function catalogKey(item) {
+    const x = item || {};
+    return [x.kind === "album" ? "album" : "track",
+      normalize(cleanLyricsTitle(x.title || "")),
+      normalize(primaryArtist(x.artist || ""))].join("|");
+  }
+  function sanitizeCatalogLinks(raw, fallbackUrl, fallbackLabel) {
+    const out = [], seen = new Set();
+    const rows = Array.isArray(raw) ? raw : [];
+    for (const row of rows) {
+      const url = cleanHttpsUrl(row && row.url, CATALOG_PLATFORM_HOSTS);
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      out.push({ label: cleanString(row && row.label, 40).trim() || "Abrir", url });
+      if (out.length >= 4) break;
+    }
+    const fallback = cleanHttpsUrl(fallbackUrl, CATALOG_PLATFORM_HOSTS);
+    if (fallback && !seen.has(fallback) && out.length < 4)
+      out.push({ label: cleanString(fallbackLabel, 40).trim() || "Abrir", url: fallback });
+    return out;
+  }
+  function sanitizeCatalogItem(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const title = cleanString(raw.title, 300).trim();
+    const artist = cleanString(raw.artist, 300).trim();
+    if (!title || !artist) return null;
+    const kind = raw.kind === "album" ? "album" : "track";
+    const source = cleanString(raw.source, 40).trim() || "Catálogo";
+    const externalId = cleanString(String(raw.externalId == null ? "" : raw.externalId), 100).trim();
+    const platformUrl = cleanHttpsUrl(raw.platformUrl, CATALOG_PLATFORM_HOSTS) || "";
+    const links = sanitizeCatalogLinks(raw.links, platformUrl, raw.platform || source);
+    const item = {
+      id: cleanString(raw.id, 240).trim() ||
+        (source.toLowerCase() + ":" + kind + ":" + (externalId || slug(title + "-" + artist))),
+      kind, source, externalId, title, artist,
+      album: cleanString(raw.album, 300).trim(),
+      duration: cleanNumber(raw.duration, 0, 86400),
+      releaseDate: cleanString(raw.releaseDate, 40).trim(),
+      genre: cleanString(raw.genre, 120).trim(),
+      artworkUrl: cleanHttpsUrl(raw.artworkUrl, CATALOG_ARTWORK_HOSTS) || "",
+      previewUrl: cleanHttpsUrl(raw.previewUrl, CATALOG_PREVIEW_HOSTS) || "",
+      platformUrl: links.length ? links[0].url : platformUrl,
+      platform: cleanString(raw.platform, 40).trim() || source,
+      links,
+      origin: cleanString(raw.origin, 40).trim(),
+      addedAt: cleanNumber(raw.addedAt, 0),
+    };
+    item.key = catalogKey(item);
+    return item;
+  }
+  function deezerCatalogItems(data, kind) {
+    const rows = data && Array.isArray(data.data) ? data.data : [];
+    return rows.map((row) => {
+      if (!row || !row.id || !row.title) return null;
+      const artist = row.artist && row.artist.name;
+      if (kind === "album") return sanitizeCatalogItem({
+        id: "deezer:album:" + row.id, kind: "album", source: "Deezer",
+        externalId: row.id, title: row.title, artist,
+        album: row.title, duration: 0, releaseDate: row.release_date || "",
+        genre: row.genres && row.genres.data && row.genres.data[0] &&
+          row.genres.data[0].name || "",
+        artworkUrl: row.cover_xl || row.cover_big || row.cover_medium || "",
+        previewUrl: "", platformUrl: row.link || "https://www.deezer.com/album/" + row.id,
+        platform: "Deezer",
+      });
+      return sanitizeCatalogItem({
+        id: "deezer:track:" + row.id, kind: "track", source: "Deezer",
+        externalId: row.id, title: row.title, artist,
+        album: row.album && row.album.title || "",
+        duration: row.duration || 0,
+        releaseDate: row.release_date || row.album && row.album.release_date || "",
+        artworkUrl: row.album && (row.album.cover_xl || row.album.cover_big ||
+          row.album.cover_medium) || "",
+        previewUrl: row.preview || "",
+        platformUrl: row.link || "https://www.deezer.com/track/" + row.id,
+        platform: "Deezer",
+      });
+    }).filter(Boolean);
+  }
+  function appleCatalogItems(data, kind) {
+    const rows = data && Array.isArray(data.results) ? data.results :
+      Array.isArray(data) ? data : data && Array.isArray(data.items) ? data.items : [];
+    return rows.map((row) => {
+      if (!row) return null;
+      if (row.title && row.artist && row.source) return sanitizeCatalogItem(row);
+      const isAlbum = kind === "album" || row.wrapperType === "collection" ||
+        row.collectionType;
+      const artwork = String(row.artworkUrl100 || row.artworkUrl || "")
+        .replace("100x100", "600x600");
+      return sanitizeCatalogItem({
+        id: "apple:" + (isAlbum ? "album" : "track") + ":" +
+          (isAlbum ? row.collectionId : row.trackId),
+        kind: isAlbum ? "album" : "track", source: "Apple Music",
+        externalId: isAlbum ? row.collectionId : row.trackId,
+        title: isAlbum ? row.collectionName : row.trackName,
+        artist: row.artistName,
+        album: row.collectionName || "",
+        duration: row.trackTimeMillis ? Math.round(row.trackTimeMillis / 1000) : 0,
+        releaseDate: row.releaseDate || "", genre: row.primaryGenreName || "",
+        artworkUrl: artwork, previewUrl: isAlbum ? "" : row.previewUrl || "",
+        platformUrl: isAlbum ? row.collectionViewUrl : row.trackViewUrl,
+        platform: "Apple Music",
+      });
+    }).filter(Boolean);
+  }
+  function mergeCatalogItems(groups) {
+    const byKey = new Map();
+    for (const group of groups || []) {
+      for (const raw of group || []) {
+        const item = sanitizeCatalogItem(raw);
+        if (!item) continue;
+        const old = byKey.get(item.key);
+        if (!old) { byKey.set(item.key, item); continue; }
+        for (const field of ["album", "releaseDate", "genre", "artworkUrl", "previewUrl"])
+          if (!old[field] && item[field]) old[field] = item[field];
+        if (!old.duration && item.duration) old.duration = item.duration;
+        old.links = sanitizeCatalogLinks([...(old.links || []), ...(item.links || [])]);
+        if (!old.platformUrl && old.links.length) old.platformUrl = old.links[0].url;
+        if (!old.source.includes(item.source)) old.source += " + " + item.source;
+      }
+    }
+    return [...byKey.values()];
+  }
+  function catalogArtistOverlap(a, b) {
+    const left = new Set(parseArtists(a).map(normalize));
+    return parseArtists(b).some((name) => left.has(normalize(name)));
+  }
+  function catalogMatchesTrack(item, track) {
+    const x = sanitizeCatalogItem(item), t = track || {};
+    if (!x || !t.title || !t.artist) return false;
+    if (!catalogArtistOverlap(x.artist, t.artist)) return false;
+    if (x.kind === "album") {
+      const wanted = normalize(cleanLyricsAlbum(x.title));
+      return !!wanted && wanted === normalize(cleanLyricsAlbum(t.album || ""));
+    }
+    if (normalize(cleanLyricsTitle(x.title)) !==
+        normalize(cleanLyricsTitle(t.title))) return false;
+    const a = Number(x.duration) || 0, b = Number(t.duration) || 0;
+    return !a || !b || Math.abs(a - b) <= 5;
+  }
+  function catalogInLibrary(item, tracks) {
+    return (tracks || []).find((track) => catalogMatchesTrack(item, track)) || null;
+  }
+  function sanitizeWishlist(raw) {
+    const out = [], seen = new Set();
+    for (const row of Array.isArray(raw) ? raw : []) {
+      const item = sanitizeCatalogItem(row);
+      if (!item || seen.has(item.key)) continue;
+      seen.add(item.key);
+      out.push({ ...item, addedAt: item.addedAt || Date.now() });
+      if (out.length >= 1000) break;
+    }
+    return out.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+  }
+  function addWishlistItem(list, item, now) {
+    const clean = sanitizeCatalogItem(item);
+    const current = sanitizeWishlist(list);
+    if (!clean) return { list: current, added: false, item: null };
+    const old = current.find((x) => x.key === clean.key);
+    if (old) {
+      const merged = mergeCatalogItems([[old], [clean]])[0];
+      merged.addedAt = old.addedAt || now || Date.now();
+      return { list: sanitizeWishlist(current.map((x) => x.key === clean.key ? merged : x)),
+        added: false, item: merged };
+    }
+    clean.addedAt = now || Date.now();
+    return { list: sanitizeWishlist([clean, ...current]), added: true, item: clean };
+  }
+  function removeWishlistItem(list, key) {
+    return sanitizeWishlist(list).filter((x) => x.key !== key && x.id !== key);
+  }
+  function reconcileWishlist(list, tracks) {
+    const kept = [], matched = [];
+    for (const item of sanitizeWishlist(list)) {
+      const track = catalogInLibrary(item, tracks);
+      if (track) matched.push({ item, track });
+      else kept.push(item);
+    }
+    return { list: kept, matched };
+  }
+  function parsePlatformLink(value) {
+    let url;
+    try { url = new URL(String(value || "").trim()); } catch { return null; }
+    if (url.protocol !== "https:") return null;
+    const host = url.hostname.toLowerCase();
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (host === "open.spotify.com") {
+      const clean = parts[0] && parts[0].startsWith("intl-") ? parts.slice(1) : parts;
+      const kind = clean[0];
+      if (!["track", "album", "artist", "playlist"].includes(kind) || !clean[1]) return null;
+      return { provider: "Spotify", kind: kind === "track" ? "track" : "album",
+        externalId: clean[1], url: "https://open.spotify.com/" + kind + "/" + clean[1] };
+    }
+    if (["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) {
+      const videoId = url.searchParams.get("v") || "";
+      const listId = url.searchParams.get("list") || "";
+      if (videoId) return { provider: "YouTube", kind: "track", externalId: videoId,
+        url: "https://www.youtube.com/watch?v=" + encodeURIComponent(videoId) };
+      if (listId) return { provider: "YouTube", kind: "album", externalId: listId,
+        url: "https://www.youtube.com/playlist?list=" + encodeURIComponent(listId) };
+      return null;
+    }
+    if (host === "youtu.be" && parts[0]) {
+      return { provider: "YouTube", kind: "track", externalId: parts[0],
+        url: "https://www.youtube.com/watch?v=" + encodeURIComponent(parts[0]) };
+    }
+    if (host === "music.apple.com") {
+      const songId = url.searchParams.get("i") || "";
+      const albumAt = parts.indexOf("album");
+      const artistAt = parts.indexOf("artist");
+      const playlistAt = parts.indexOf("playlist");
+      const id = songId || parts[parts.length - 1] || "";
+      if (!id || (albumAt < 0 && artistAt < 0 && playlistAt < 0)) return null;
+      const clean = new URL(url.href); clean.hash = "";
+      for (const key of [...clean.searchParams.keys()])
+        if (key !== "i") clean.searchParams.delete(key);
+      return { provider: "Apple Music", kind: songId ? "track" : "album",
+        externalId: id, url: clean.href };
+    }
+    return null;
+  }
+  function inferLinkTitleArtist(title, author) {
+    const cleanTitle = cleanString(title, 300).trim();
+    const cleanAuthor = cleanString(author, 300).trim()
+      .replace(/\s*-\s*Topic$/i, "").trim();
+    const split = cleanTitle.split(/\s+[-–—]\s+/);
+    if (split.length >= 2) {
+      const left = split[0].trim(), right = split.slice(1).join(" - ").trim();
+      if (cleanAuthor && normalize(left) !== normalize(cleanAuthor) &&
+          normalize(right).includes(normalize(cleanAuthor)))
+        return { title: left, artist: cleanAuthor };
+      return { title: right, artist: left };
+    }
+    return { title: cleanTitle, artist: cleanAuthor || "Artista por confirmar" };
+  }
+  function catalogItemFromLink(link, meta) {
+    const parsed = typeof link === "string" ? parsePlatformLink(link) : link;
+    if (!parsed) return null;
+    const data = meta || {};
+    const inferred = inferLinkTitleArtist(data.title || parsed.externalId,
+      data.author || data.artist || "");
+    return sanitizeCatalogItem({
+      id: parsed.provider.toLowerCase().replace(/[^a-z]+/g, "-") + ":" +
+        parsed.kind + ":" + parsed.externalId,
+      kind: parsed.kind, source: parsed.provider, externalId: parsed.externalId,
+      title: cleanString(data.songTitle || inferred.title, 300),
+      artist: cleanString(data.artist || inferred.artist, 300),
+      album: cleanString(data.album, 300),
+      duration: data.duration || 0, releaseDate: data.releaseDate || "",
+      artworkUrl: data.thumbnailUrl || data.artworkUrl || "",
+      previewUrl: data.previewUrl || "",
+      platformUrl: parsed.url, platform: parsed.provider, origin: "link",
+    });
+  }
+  function sanitizeLinkMetadata(data, parsed) {
+    if (!data || data.ok !== true || !parsed) return null;
+    return catalogItemFromLink(parsed, data.item || data);
+  }
+  function releaseTimestamp(item) {
+    const raw = String(item && item.releaseDate || "").trim();
+    if (!raw) return 0;
+    const time = Date.parse(raw.length === 4 ? raw + "-01-01" : raw);
+    return Number.isFinite(time) ? time : 0;
+  }
+  function mergeReleases(groups, options) {
+    const opts = options || {}, now = Number(opts.now) || Date.now();
+    const maxAge = Number(opts.maxAgeMs) || 540 * 86400000;
+    const seen = new Set((opts.seenKeys || []).map(String));
+    const items = mergeCatalogItems(groups)
+      .filter((item) => item.kind === "album")
+      .map((item) => ({ ...item, releaseAt: releaseTimestamp(item),
+        isNew: !seen.has(item.key) }))
+      .filter((item) => item.releaseAt &&
+        item.releaseAt >= now - maxAge && item.releaseAt <= now + 45 * 86400000)
+      .sort((a, b) => b.releaseAt - a.releaseAt || a.artist.localeCompare(b.artist));
+    return {
+      items: items.slice(0, Number(opts.limit) || 60),
+      newItems: items.filter((item) => item.isNew),
+      seenKeys: [...new Set([...seen, ...items.map((item) => item.key)])].slice(-2000),
+    };
+  }
+  function relayCatalogUrl(proxy, query, kind) {
+    const base = validProxyUrl(proxy), q = cleanString(query, 160).trim();
+    if (!base || q.length < 2) return null;
+    const params = new URLSearchParams({ q, kind: kind === "album" ? "album" : "track",
+      country: "es" });
+    return base + "/__musicp3_catalog?" + params.toString();
+  }
+  function relayLinkUrl(proxy, link) {
+    const base = validProxyUrl(proxy), parsed = parsePlatformLink(link);
+    if (!base || !parsed) return null;
+    return base + "/__musicp3_link?url=" + encodeURIComponent(parsed.url);
+  }
+  function relayReleasesUrl(proxy, artist, appleId) {
+    const base = validProxyUrl(proxy), name = cleanString(artist, 120).trim();
+    if (!base || !name) return null;
+    const params = new URLSearchParams({ artist: name, country: "es" });
+    if (/^\d+$/.test(String(appleId || ""))) params.set("id", String(appleId));
+    return base + "/__musicp3_releases?" + params.toString();
+  }
+
   const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
     advanceShuffle, previousShuffle, streamRetryDecision, opaquePlaybackErrorAction,
     imageFailureAction, AUTO_CACHE_LIMITS_MB, sanitizeAutoCacheSettings,
@@ -3200,7 +3759,13 @@ export default {
     filterAlbumsForSearch, filterPlaylistsForSearch, mosaicTracks,
     planBulkDownload, bulkDownloadProgress, bulkDownloadSummary,
     sanitizeSleepMinutes, sleepTimerDecision, FOREGROUND_SYNC_MS,
-    shouldSyncOnForeground };
+    shouldSyncOnForeground,
+    catalogKey, sanitizeCatalogItem, deezerCatalogItems, appleCatalogItems,
+    mergeCatalogItems, catalogMatchesTrack, catalogInLibrary, sanitizeWishlist,
+    addWishlistItem, removeWishlistItem, reconcileWishlist, parsePlatformLink,
+    inferLinkTitleArtist, catalogItemFromLink, sanitizeLinkMetadata,
+    releaseTimestamp, mergeReleases, relayCatalogUrl, relayLinkUrl,
+    relayReleasesUrl };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
