@@ -93,7 +93,7 @@ const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
   settings: { accent: "#ff7a29", proxyUrl: "" }, view: "home", viewArg: null, query: "",
   queue: [], qIndex: -1, shuffle: false, repeat: "off", sleepUntil: 0,
-  downloaded: new Set(), downloadedOpaque: new Set(), downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
+  downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   lastDownloadDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null,
   syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
 };
@@ -141,8 +141,9 @@ async function tgFileInfo(fileId) {
   const f = await tg("getFile", { file_id: fileId });
   const path = String(f.file_path || "").split("/").map(encodeURIComponent).join("/");
   const proxy = L.validProxyUrl(S.settings && S.settings.proxyUrl);
-  return { url: (proxy || "https://api.telegram.org") + "/file/bot" + S.token + "/" + path,
-    size: Number(f.file_size) || 0, path: f.file_path || "" };
+  const directUrl = "https://api.telegram.org/file/bot" + S.token + "/" + path;
+  return { url: proxy ? proxy + "/file/bot" + S.token + "/" + path : directUrl,
+    directUrl, size: Number(f.file_size) || 0, path: f.file_path || "" };
 }
 async function tgFileUrl(fileId) { return (await tgFileInfo(fileId)).url; }
 
@@ -843,45 +844,265 @@ function swMessage(message, timeoutMs) {
     target.postMessage(message, [channel.port2]);
   });
 }
-async function cacheOpaqueAudio(track, url) {
+async function loadOpaqueVerified() {
+  const saved = await kvGet("opaqueVerified").catch(() => null);
+  S.opaqueVerified = saved && typeof saved === "object" ? saved : {};
+  return S.opaqueVerified;
+}
+async function saveOpaqueVerified() {
+  await kvSet("opaqueVerified", S.opaqueVerified || {}).catch(() => {});
+}
+async function opaqueCachePresent(id) {
+  if (!("caches" in window)) return false;
+  try {
+    const cache = await caches.open(L.OFFLINE_AUDIO_CACHE);
+    const keys = await cache.keys();
+    return keys.some((req) => L.offlineAudioIdFromUrl(req.url) === String(id));
+  } catch { return false; }
+}
+/* Verificación real de una copia local/opaca: cargar la ruta con un audio
+   temporal (metadata + canplay) y exigir duración finita cercana. Existir
+   en Cache API no basta: una respuesta truncada también "existe". */
+function verifyAudioSource(src, expectedDuration, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const probe = new Audio();
+    let settled = false, metadata = false, canplay = false;
+    const expected = Number(expectedDuration) || 0;
+    const finish = (err) => {
+      if (settled) return; settled = true;
+      clearTimeout(timer);
+      const duration = Number(probe.duration) || 0;
+      try { probe.pause(); probe.removeAttribute("src"); probe.load(); } catch {}
+      if (err) {
+        err.opaqueDuration = isFinite(duration) ? Math.round(duration * 10) / 10 : String(duration || "");
+        err.expectedDuration = expected || "";
+        reject(err);
+      } else resolve({ duration, expectedDuration: expected });
+    };
+    const check = () => {
+      if (!metadata || !canplay) return;
+      const verdict = L.opaqueDurationCheck(probe.duration, expected);
+      if (verdict.ok) finish(null);
+      else {
+        const err = new Error("verificación-opaca: " + verdict.reason);
+        err.stage = "verificación-opaca"; finish(err);
+      }
+    };
+    const timer = setTimeout(() => {
+      const err = new Error("verificación-opaca: timeout esperando metadata/canplay");
+      err.stage = "verificación-opaca"; finish(err);
+    }, timeoutMs || 25000);
+    probe.preload = "auto"; probe.muted = true; probe.playsInline = true;
+    probe.addEventListener("loadedmetadata", () => {
+      metadata = true;
+      if (!isFinite(probe.duration)) {
+        // Algunos MP3 anuncian Infinity hasta buscar: se fuerza una vez.
+        try { probe.currentTime = expected > 0 ? Math.max(0, expected - 1) : 1e7; } catch {}
+        setTimeout(check, 3000);
+      }
+      check();
+    });
+    probe.addEventListener("durationchange", check);
+    probe.addEventListener("canplay", () => { canplay = true; check(); });
+    probe.addEventListener("error", () => {
+      const err = new Error("verificación-opaca: el navegador no pudo cargar la copia guardada");
+      err.stage = "verificación-opaca"; finish(err);
+    });
+    probe.src = src;
+    try { probe.load(); } catch (e) { finish(e); }
+  });
+}
+async function verifyOpaqueAudio(track) {
+  await ensureServiceWorker();
+  const present = await opaqueCachePresent(track.id);
+  if (!present) {
+    const err = new Error("verificación-opaca: no está en la caché opaca");
+    err.stage = "verificación-opaca"; err.cachePresent = false;
+    err.expectedDuration = track.duration || "";
+    throw err;
+  }
+  try {
+    const checked = await verifyAudioSource(offlineAudioUrl(track.id), track.duration);
+    return { ...checked, cachePresent: true };
+  } catch (e) {
+    e.cachePresent = true;
+    if (e.expectedDuration == null) e.expectedDuration = track.duration || "";
+    throw e;
+  }
+}
+async function cacheOpaqueAudio(track, url, stage) {
   // Telegram no permite leer bytes (CORS): respuesta opaca no-cors a Cache
-  // API, clave interna sin token. No se puede verificar tamaño ni trocear.
+  // API, clave interna sin token. Arreglo 6: se borra cualquier copia vieja,
+  // se refrescan las claves y NO se marca descargada hasta verificar con un
+  // audio temporal que la ruta interna carga con la duración esperada.
+  await deleteOpaqueAudio(track.id);
+  let via = "service-worker";
   try {
     const res = await swMessage({ type: "CACHE_OPAQUE_AUDIO", id: track.id, url });
     if (!res || !res.ok) throw new Error((res && res.error) || "opaque-cache: fallo");
-    return "service-worker";
   } catch (e) {
     if (!("caches" in window)) throw e;
     const res = await fetch(url, { mode: "no-cors", credentials: "omit",
       cache: "no-store", referrerPolicy: "no-referrer" });
     const cache = await caches.open(L.OFFLINE_AUDIO_CACHE);
     await cache.put(offlineAudioUrl(track.id), res);
-    if (!(await cache.match(offlineAudioUrl(track.id))))
-      throw new Error("opaque-cache: no quedó guardada");
-    return "cache-api";
+    via = "cache-api";
+  }
+  S.opaqueCached.add(track.id);
+  if (stage) { stage.name = "verificación-opaca"; stage.method = "opaque-cache"; }
+  setDownloadState(track, 0, "Verificando copia sin conexión…");
+  try {
+    const checked = await verifyOpaqueAudio(track);
+    await loadOpaqueVerified();
+    S.opaqueVerified[track.id] = { duration: checked.duration,
+      expectedDuration: track.duration || 0, at: Date.now() };
+    await saveOpaqueVerified();
+    if (stage) {
+      stage.opaqueDuration = Math.round(checked.duration * 10) / 10;
+      stage.expectedDuration = track.duration || "";
+      stage.cachePresent = true;
+    }
+    return { via, ...checked };
+  } catch (e) {
+    await deleteOpaqueAudio(track.id);
+    if (stage) {
+      stage.name = "verificación-opaca"; stage.method = "opaque-cache";
+      stage.opaqueDuration = e.opaqueDuration || "";
+      stage.expectedDuration = e.expectedDuration || track.duration || "";
+      stage.cachePresent = e.cachePresent == null ? await opaqueCachePresent(track.id) : e.cachePresent;
+    }
+    throw e;
   }
 }
 async function deleteOpaqueAudio(id) {
-  S.downloadedOpaque.delete(id);
+  S.downloadedOpaque.delete(id); S.opaqueCached.delete(id); S.downloaded.delete(id);
+  if (S.opaqueVerified && S.opaqueVerified[id]) {
+    delete S.opaqueVerified[id]; await saveOpaqueVerified();
+  }
   try { await swMessage({ type: "DELETE_OPAQUE_AUDIO", id }, 10000); } catch {}
   if ("caches" in window) {
     const cache = await caches.open(L.OFFLINE_AUDIO_CACHE).catch(() => null);
     if (cache) await cache.delete(offlineAudioUrl(id)).catch(() => {});
   }
 }
+/* Reconciliación al arrancar: descargada solo si hay blob válido u opaca
+   presente Y verificada. Lo marcado sin copia se desmarca; las partes
+   huérfanas/viejas se limpian y nunca cuentan como descarga. */
 async function refreshDownloaded() {
-  const keys = await tx("blobs", "readonly", (s) => s.getAllKeys());
-  S.downloaded = new Set((keys || []).filter((k) => String(k).startsWith("audio:")).map((k) => String(k).slice(6)));
-  S.downloadedOpaque = new Set();
+  await loadOpaqueVerified();
+  const keys = await tx("blobs", "readonly", (s) => s.getAllKeys()).catch(() => []);
+  const validBlobIds = [], partIds = new Set();
+  let invalidBlobs = 0;
+  for (const key of keys || []) {
+    const k = String(key);
+    if (k.startsWith("part:")) {
+      const rest = k.slice(5), cut = rest.lastIndexOf(":");
+      if (cut > 0) partIds.add(rest.slice(0, cut));
+    } else if (k.startsWith("audio:")) {
+      const id = k.slice(6), track = trackById(id);
+      const blob = await blobGet(k).catch(() => null);
+      const verdict = blob ? L.verifyDownload(blob.size, track ? track.size || 0 : 0, blob.type) : { ok: false };
+      if (blob && verdict.ok) validBlobIds.push(id);
+      else { invalidBlobs++; await blobDel(k).catch(() => {}); }
+    }
+  }
+  const opaqueIds = [];
   if ("caches" in window) {
     try {
       const cache = await caches.open(L.OFFLINE_AUDIO_CACHE);
       for (const req of await cache.keys()) {
         const id = L.offlineAudioIdFromUrl(req.url);
-        if (id) { S.downloadedOpaque.add(id); S.downloaded.add(id); }
+        if (id) opaqueIds.push(id);
       }
     } catch {}
   }
+  const keepPartIds = [];
+  const proxy = L.validProxyUrl(S.settings && S.settings.proxyUrl);
+  const active = typeof downloadInFlight !== "undefined" && downloadInFlight.size > 0;
+  for (const id of partIds) {
+    if (active && downloadInFlight.has(id)) { keepPartIds.push(id); continue; }
+    if (!proxy || !trackById(id)) continue; // sin proxy las partes no sirven
+    const meta = await kvGet("download:" + id).catch(() => null);
+    if (meta && meta.at && Date.now() - meta.at < 7 * 86400000) keepPartIds.push(id);
+  }
+  const reconciled = L.reconcileDownloadSets({
+    validBlobIds, opaqueIds, verifiedOpaqueIds: Object.keys(S.opaqueVerified || {}),
+    partIds: [...partIds], keepPartIds,
+  });
+  for (const id of reconciled.staleVerified) delete S.opaqueVerified[id];
+  if (reconciled.staleVerified.length) await saveOpaqueVerified();
+  S.downloaded = new Set(reconciled.downloaded);
+  S.downloadedOpaque = new Set(reconciled.downloadedOpaque);
+  S.opaqueCached = new Set(reconciled.opaqueCached);
+  let partsCleared = 0;
+  for (const id of reconciled.partsToClear) {
+    const track = trackById(id) || { id };
+    partsCleared += await clearDownloadParts(track).catch(() => 0);
+  }
+  S.lastReconcile = { at: Date.now(), invalidBlobs, partsCleared,
+    opaquePresent: opaqueIds.length, opaqueVerified: S.downloadedOpaque.size,
+    unverifiedOpaque: reconciled.unverifiedOpaque };
+  return S.lastReconcile;
+}
+/* Opacas de arreglos anteriores: no cuentan hasta verificarlas una vez. */
+async function verifyLegacyOpaqueDownloads() {
+  const pending = [...(S.opaqueCached || [])].filter((id) => !S.downloadedOpaque.has(id));
+  for (const id of pending) {
+    const track = trackById(id);
+    if (!track) { await deleteOpaqueAudio(id); continue; }
+    try {
+      const checked = await verifyOpaqueAudio(track);
+      S.opaqueVerified[id] = { duration: checked.duration,
+        expectedDuration: track.duration || 0, at: Date.now() };
+      await saveOpaqueVerified();
+      S.downloadedOpaque.add(id); S.downloaded.add(id);
+      await clearDownloadParts(track).catch(() => {});
+    } catch { await deleteOpaqueAudio(id); }
+  }
+  if (pending.length) render();
+  return pending.length;
+}
+/* Antes de reproducir/descargar una canción concreta: verificar su copia.
+   Si está marcada pero incompleta, se limpia y se rehace; nunca cache-hit
+   ciego ni error de trozo como resultado final. */
+async function reconcileTrackDownload(track) {
+  let partsCleared = 0;
+  const blob = await blobGet("audio:" + track.id).catch(() => null);
+  if (blob) {
+    const sizeCheck = L.verifyDownload(blob.size, track.size || 0, blob.type);
+    if (sizeCheck.ok) {
+      const src = URL.createObjectURL(blob);
+      try {
+        const checked = await verifyAudioSource(src, track.duration);
+        URL.revokeObjectURL(src);
+        partsCleared += await clearDownloadParts(track).catch(() => 0);
+        S.downloaded.add(track.id);
+        return { kind: "blob", blob, duration: checked.duration,
+          cachePresent: await opaqueCachePresent(track.id), partsCleared };
+      } catch { URL.revokeObjectURL(src); }
+    }
+    await blobDel("audio:" + track.id).catch(() => {});
+    S.downloaded.delete(track.id);
+  }
+  const present = await opaqueCachePresent(track.id);
+  if (present) {
+    S.opaqueCached.add(track.id);
+    try {
+      const checked = await verifyOpaqueAudio(track);
+      await loadOpaqueVerified();
+      S.opaqueVerified[track.id] = { duration: checked.duration,
+        expectedDuration: track.duration || 0, at: Date.now() };
+      await saveOpaqueVerified();
+      S.downloadedOpaque.add(track.id); S.downloaded.add(track.id);
+      partsCleared += await clearDownloadParts(track).catch(() => 0);
+      return { kind: "opaque", duration: checked.duration, cachePresent: true, partsCleared };
+    } catch { await deleteOpaqueAudio(track.id); }
+  } else {
+    S.opaqueCached.delete(track.id); S.downloadedOpaque.delete(track.id);
+    if (!blob) S.downloaded.delete(track.id);
+  }
+  partsCleared += await clearDownloadParts(track).catch(() => 0);
+  return { kind: null, cachePresent: false, partsCleared };
 }
 async function artUrl(track) {
   const cached = S.artUrls.get(track.id);
@@ -951,26 +1172,49 @@ async function playTrack(id, queueIds) {
   if (next != null && S.queue[next]) enqueueArtwork(trackById(S.queue[next]), 1);
   saveSession(); render();
 }
+let currentSourceKind = "", currentSourceTrackId = "", handlingOpaqueError = false;
 async function loadAndPlay(track) {
+  let sourceKind = "";
   try {
     if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
-    const blob = await blobGet("audio:" + track.id).catch(() => null);
-    if (blob) { objectUrl = URL.createObjectURL(blob); audio.src = objectUrl; }
-    else if (S.downloadedOpaque.has(track.id)) {
+    // Reconciliar antes de reproducir: marcada no significa completa.
+    const local = await reconcileTrackDownload(track);
+    if (local.kind === "blob" && local.blob) {
+      objectUrl = URL.createObjectURL(local.blob); audio.src = objectUrl; sourceKind = "blob";
+    } else if (local.kind === "opaque") {
       await ensureServiceWorker();
-      audio.src = offlineAudioUrl(track.id); // opaca same-origin vía SW
-    }
-    else if (track.source === "telegram" && track.fileId) {
-      if (!navigator.onLine) { toast("Esta canción no está descargada y no hay conexión."); return; }
-      audio.src = await tgFileUrl(track.fileId); // streaming directo; el navegador pide rangos
+      audio.src = offlineAudioUrl(track.id); sourceKind = "opaque";
+    } else if (track.source === "telegram" && track.fileId) {
+      if (!navigator.onLine) {
+        toast(S.opaqueCached.has(track.id) || local.cachePresent
+          ? "La copia sin conexión no quedó completa, conéctate y vuelve a descargarla."
+          : "Esta canción no está descargada y no hay conexión.");
+        return;
+      }
+      audio.src = await tgFileUrl(track.fileId); sourceKind = "stream";
     } else { toast("No hay audio para esta canción."); return; }
+    currentSourceKind = sourceKind; currentSourceTrackId = track.id;
     await audio.play();
     track.playCount = (track.playCount || 0) + 1; track.lastPlayedAt = Date.now();
     await putOf("tracks", track);
     updateMediaSession(track);
     preloadNext(); cacheInBackground(track);
   } catch (e) {
-    if (e.name !== "AbortError") toast("No se pudo reproducir. " + L.downloadErrorInfo(e).message);
+    if (e.name === "AbortError") return;
+    if (sourceKind === "opaque") {
+      await deleteOpaqueAudio(track.id); await clearDownloadParts(track).catch(() => {});
+      render();
+      if (navigator.onLine && track.source === "telegram" && track.fileId) {
+        try {
+          audio.src = await tgFileUrl(track.fileId);
+          currentSourceKind = "stream"; currentSourceTrackId = track.id;
+          await audio.play(); updateMediaSession(track); return;
+        } catch {}
+      }
+      toast("La copia sin conexión no quedó completa, conéctate y vuelve a descargarla.");
+      return;
+    }
+    toast("No se pudo reproducir. " + L.downloadErrorInfo(e).message);
   }
 }
 /* Descargas: UNA cada vez y deduplicadas. Antes, al reproducir se lanzaba
@@ -1021,8 +1265,12 @@ async function loadDownloadParts(track, total) {
 async function clearDownloadParts(track) {
   const keys = await tx("blobs", "readonly", (st) => st.getAllKeys()).catch(() => []);
   const prefix = "part:" + track.id + ":";
-  for (const key of keys || []) if (String(key).startsWith(prefix)) await blobDel(key).catch(() => {});
+  let cleared = 0;
+  for (const key of keys || []) if (String(key).startsWith(prefix)) {
+    await blobDel(key).catch(() => {}); cleared++;
+  }
   await kvDel("download:" + track.id).catch(() => {});
+  return cleared;
 }
 function xhrArrayBuffer(url, range) {
   return new Promise((resolve, reject) => {
@@ -1229,37 +1477,71 @@ async function probeCorsChunk(track, info) {
 }
 async function downloadTrackInner(track, silent) {
   const stage = { name: "caché local", bytes: 0, expected: track.size || 0, mime: track.mime || "",
-    method: "", chunk: "", receivedBytes: "", status: "", contentRange: "", contentType: "", attempt: "" };
-  const existing = await blobGet("audio:" + track.id).catch(() => null);
-  if ((existing && existing.size > 1024) || S.downloadedOpaque.has(track.id)) {
-    S.downloaded.add(track.id);
-    await clearDownloadParts(track);
-    await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "caché local",
-      result: "ya estaba guardada; marcada descargada sin red", code: "cache-hit",
-      bytes: existing ? existing.size : "", expected: track.size || "",
-      mime: (existing && existing.type) || track.mime || "",
-      method: S.downloadedOpaque.has(track.id) ? "opaque-cache" : "caché local" });
-    if (!silent) toast("Ya estaba en tu dispositivo: marcada como descargada.");
-    render(); finishDownloadExtras(track);
-    return true;
-  }
-  if (track.source !== "telegram" || !track.fileId) return false;
-  if (!navigator.onLine) throw new Error("Sin conexión: la descarga espera a que vuelva la red.");
+    method: "", chunk: "", receivedBytes: "", status: "", contentRange: "", contentType: "", attempt: "",
+    opaqueDuration: "", expectedDuration: track.duration || "", cachePresent: "", partsCleared: 0 };
+  let opaqueAttempted = false;
+  const diagnosticFields = () => ({
+    bytes: stage.bytes, expected: stage.expected, mime: stage.mime,
+    method: stage.method, chunk: stage.chunk, receivedBytes: stage.receivedBytes,
+    status: stage.status, contentRange: stage.contentRange, contentType: stage.contentType,
+    attempt: stage.attempt, opaqueDuration: stage.opaqueDuration,
+    expectedDuration: stage.expectedDuration, cachePresent: stage.cachePresent,
+    partsCleared: stage.partsCleared,
+  });
   const fail = async (e) => {
     const info = L.downloadErrorInfo(e);
+    const isOpaqueVerify = stage.name === "verificación-opaca" || e.stage === "verificación-opaca";
+    const message = isOpaqueVerify
+      ? "La copia sin conexión no quedó completa, conéctate y vuelve a descargarla."
+      : info.message;
     await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: stage.name,
-      result: info.message, code: info.kind + (e && e.code ? "/" + e.code : ""),
+      result: message, code: (isOpaqueVerify ? "opaque-verify" : info.kind) + (e && e.code ? "/" + e.code : ""),
       detail: String((e && e.name) || "") + " " + String((e && e.message) || e),
-      bytes: stage.bytes, expected: stage.expected, mime: stage.mime,
-      method: stage.method, chunk: stage.chunk, receivedBytes: stage.receivedBytes,
-      status: stage.status, contentRange: stage.contentRange, contentType: stage.contentType,
-      attempt: stage.attempt });
+      ...diagnosticFields() });
     setDownloadState(track, null);
-    const err = new Error(info.message + " (etapa: " + stage.name + "; diagnóstico en Ajustes)");
-    err.kind = info.kind; err.stage = stage.name;
+    const err = new Error(message + " (etapa: " + stage.name + "; diagnóstico en Ajustes)");
+    err.kind = isOpaqueVerify ? "opaque-verify" : info.kind; err.stage = stage.name;
     return err;
   };
+  const finishOk = async (result, code) => {
+    setDownloadState(track, null);
+    await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: stage.name,
+      result, code, ...diagnosticFields() });
+    if (!silent) toast("Descargada para sin conexión: " + track.title);
+    render(); finishDownloadExtras(track);
+    return true;
+  };
+  const saveOpaqueOnce = async (info, resultText) => {
+    if (opaqueAttempted) throw new Error("opaque-cache: ya se intentó una vez");
+    opaqueAttempted = true;
+    stage.name = "opaque-cache"; stage.method = "opaque-cache";
+    setDownloadState(track, 0, "Guardando para sin conexión…");
+    const checked = await cacheOpaqueAudio(track, info.directUrl || info.url, stage);
+    // Solo tras verificar duración/canplay se marca descargada.
+    S.downloadedOpaque.add(track.id); S.downloaded.add(track.id);
+    stage.partsCleared += await clearDownloadParts(track).catch(() => 0);
+    stage.name = "verificación-opaca"; stage.method = "opaque-cache";
+    stage.cachePresent = true;
+    return finishOk(resultText + " vía " + checked.via +
+      "; verificada con duración " + (Math.round(checked.duration * 10) / 10) + " s", "ok-opaque");
+  };
+
   try {
+    // Cache-hit solo tras verificar tamaño/duración u opaca. Si estaba
+    // marcada pero incompleta, reconcile la limpia y aquí se rehace.
+    const local = await reconcileTrackDownload(track);
+    stage.partsCleared += local.partsCleared || 0;
+    stage.cachePresent = !!local.cachePresent;
+    if (local.kind) {
+      stage.name = "caché local";
+      stage.method = local.kind === "opaque" ? "opaque-cache" : "caché local";
+      stage.bytes = local.blob ? local.blob.size : "";
+      stage.opaqueDuration = local.kind === "opaque" ? Math.round(local.duration * 10) / 10 : "";
+      return finishOk("ya estaba guardada y verificada; marcada descargada sin red", "cache-hit");
+    }
+    if (track.source !== "telegram" || !track.fileId) return false;
+    if (!navigator.onLine) throw new Error("Sin conexión: la descarga espera a que vuelva la red.");
+
     stage.name = "getFile";
     const info = await tgFileInfo(track.fileId);
     stage.expected = info.size || track.size || 0;
@@ -1267,54 +1549,43 @@ async function downloadTrackInner(track, silent) {
     stage.name = "prueba CORS";
     setDownloadState(track, 0, "Comprobando descarga…");
     const readable = proxy ? true : await probeCorsChunk(track, info);
-    if (readable) {
-      stage.name = "descarga por trozos";
-      const blob = await downloadAudioChunked(track, (pct, d) =>
-        setDownloadState(track, pct, "Descargando " + pct + "% · trozo " + (d && d.chunk || "")), stage);
-      stage.name = "guardado";
-      await blobSet("audio:" + track.id, blob);
-      const saved = await blobGet("audio:" + track.id).catch(() => null);
-      if (!saved || !saved.size) throw new Error("quota: no se pudo guardar en el dispositivo");
-      await clearDownloadParts(track);
-      S.downloaded.add(track.id);
-      setDownloadState(track, null);
-      await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "guardado",
-        result: proxy ? "descargada legible vía tu proxy propio" : "descargada legible por trozos",
-        code: "ok", bytes: saved.size, expected: stage.expected, mime: saved.type || stage.mime,
-        method: stage.method, chunk: stage.chunk, attempt: stage.attempt });
-    } else {
-      // Camino principal en iOS: opaca. Sin progreso de bytes (no se pueden
-      // leer), estado indeterminado honesto.
-      stage.name = "opaque-cache"; stage.method = "opaque-cache";
-      setDownloadState(track, 0, "Guardando para sin conexión…");
-      const via = await cacheOpaqueAudio(track, info.url);
-      S.downloadedOpaque.add(track.id); S.downloaded.add(track.id);
-      await clearDownloadParts(track);
-      setDownloadState(track, null);
-      await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "opaque-cache",
-        result: "guardada opaca vía " + via + " (Telegram no deja leer bytes por CORS; tamaño no verificable)",
-        code: "ok-opaque", bytes: "", expected: stage.expected, mime: track.mime || "",
-        method: "opaque-cache" });
+    if (!readable) {
+      return await saveOpaqueOnce(info,
+        "guardada opaca y verificada (Telegram no deja leer bytes por CORS)");
     }
-    if (!silent) toast("Descargada para sin conexión: " + track.title);
-    render(); finishDownloadExtras(track);
-    return true;
+
+    stage.name = "descarga por trozos";
+    const blob = await downloadAudioChunked(track, (pct, d) =>
+      setDownloadState(track, pct, "Descargando " + pct + "% · trozo " + (d && d.chunk || "")), stage);
+    stage.name = "guardado";
+    await blobSet("audio:" + track.id, blob);
+    const saved = await blobGet("audio:" + track.id).catch(() => null);
+    if (!saved || !saved.size) throw new Error("quota: no se pudo guardar en el dispositivo");
+    stage.bytes = saved.size; stage.mime = saved.type || stage.mime;
+    stage.name = "verificación";
+    const src = URL.createObjectURL(saved);
+    try {
+      const checked = await verifyAudioSource(src, track.duration);
+      stage.opaqueDuration = Math.round(checked.duration * 10) / 10;
+    } finally { URL.revokeObjectURL(src); }
+    stage.partsCleared += await clearDownloadParts(track).catch(() => 0);
+    S.downloaded.add(track.id);
+    return finishOk(proxy ? "descargada legible vía tu proxy propio y verificada"
+      : "descargada legible por trozos y verificada", "ok");
   } catch (e) {
-    // Si el camino legible se corta a mitad, último recurso opaco una vez.
-    if (stage.name !== "opaque-cache" && navigator.onLine && L.downloadErrorInfo(e).kind === "network") {
+    // Arreglo 6: CUALQUIER fallo del camino legible/por trozos con red
+    // (network, incompleta, falta el trozo, ensamblado, verificación o
+    // guardado) cae a opaca verificada una vez. Nunca "faltó un trozo"
+    // como resultado final si la opaca puede guardar la canción.
+    if (!opaqueAttempted && L.shouldFallbackToOpaque(e, stage.name, navigator.onLine)) {
       try {
-        stage.name = "opaque-cache"; stage.method = "opaque-cache";
-        setDownloadState(track, 0, "Guardando para sin conexión…");
+        await blobDel("audio:" + track.id).catch(() => {});
+        S.downloaded.delete(track.id);
         const info = await tgFileInfo(track.fileId);
-        await cacheOpaqueAudio(track, info.url);
-        S.downloadedOpaque.add(track.id); S.downloaded.add(track.id);
-        setDownloadState(track, null);
-        await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "opaque-cache",
-          result: "guardada opaca tras fallar la lectura por CORS", code: "ok-opaque",
-          bytes: "", expected: stage.expected, mime: track.mime || "", method: "opaque-cache" });
-        if (!silent) toast("Descargada para sin conexión: " + track.title);
-        render(); finishDownloadExtras(track);
-        return true;
+        stage.expected = info.size || stage.expected;
+        return await saveOpaqueOnce(info,
+          "guardada opaca y verificada tras fallar el camino legible (" +
+          String((e && e.message) || e).slice(0, 120) + ")");
       } catch (e2) { throw await fail(e2); }
     }
     throw await fail(e);
@@ -1346,6 +1617,7 @@ async function cacheInBackground(track) {
   try { await downloadTrack(track, true); } catch { /* la caché es oportunista */ }
 }
 async function downloadMany(ids, label) {
+  await refreshDownloaded().catch(() => {});
   const list = ids.map(trackById).filter(Boolean).filter((t) => !S.downloaded.has(t.id));
   if (!list.length) { toast("Ya está todo descargado."); return; }
   let done = 0, failed = 0; let firstError = "";
@@ -1362,7 +1634,7 @@ async function downloadMany(ids, label) {
 }
 async function removeDownload(track) {
   await blobDel("audio:" + track.id); await clearDownloadParts(track);
-  await deleteOpaqueAudio(track.id); S.downloaded.delete(track.id);
+  await deleteOpaqueAudio(track.id); S.downloaded.delete(track.id); S.opaqueCached.delete(track.id);
   toast("Descarga eliminada de este dispositivo."); render();
 }
 function preloadNext() {
@@ -1395,10 +1667,26 @@ audio.addEventListener("ended", async () => {
   S.qIndex = i; const t = current(); if (t) await loadAndPlay(t);
   saveSession(); render();
 });
-audio.addEventListener("error", () => {
-  const t = current();
-  if (t && t.source === "telegram" && navigator.onLine &&
-      (!S.downloaded.has(t.id) || S.downloadedOpaque.has(t.id))) {
+audio.addEventListener("error", async () => {
+  const t = current(); if (!t || handlingOpaqueError) return;
+  if (currentSourceKind === "opaque" && currentSourceTrackId === t.id) {
+    handlingOpaqueError = true;
+    try {
+      await deleteOpaqueAudio(t.id); await clearDownloadParts(t).catch(() => {});
+      render();
+      if (navigator.onLine && t.source === "telegram" && t.fileId) {
+        audio.src = await tgFileUrl(t.fileId);
+        currentSourceKind = "stream"; currentSourceTrackId = t.id;
+        await audio.play(); updateMediaSession(t);
+      } else {
+        toast("La copia sin conexión no quedó completa, conéctate y vuelve a descargarla.");
+      }
+    } catch {
+      toast("La copia sin conexión no quedó completa, conéctate y vuelve a descargarla.");
+    } finally { handlingOpaqueError = false; }
+    return;
+  }
+  if (t.source === "telegram" && navigator.onLine && currentSourceKind === "stream") {
     // El enlace de Telegram caduca: se renueva una vez.
     tgFileUrl(t.fileId).then((url) => { const at = audio.currentTime; audio.src = url; audio.currentTime = at; return audio.play(); })
       .catch(() => toast("Error de audio. Prueba a sincronizar de nuevo."));
@@ -1797,7 +2085,7 @@ function viewSettings() {
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></div>
     <div class="card"><h2>Descargas y proxy propio (opcional)</h2>
-      <p class="muted small">Sin proxy, «Descargar» guarda la canción en caché opaca del navegador: suena sin conexión, pero no se puede verificar el tamaño ni sacar la portada incrustada, y adelantar dentro de la canción puede fallar en Safari. Si despliegas <strong>tu</strong> Cloudflare Worker gratuito (plantilla en <code>docs/worker.js</code> del repo), pega aquí su dirección <code>https://….workers.dev</code>: la descarga pasa a ser legible por trozos y la incrustada se extrae. Tu token solo va a Telegram y a tu propio worker, nunca a un tercero. No pegues el worker de otra persona.</p>
+      <p class="muted small">Sin proxy, «Descargar» guarda la canción en caché opaca del navegador: suena sin conexión y solo se marca descargada tras verificar que carga con la duración esperada; no se puede sacar la portada incrustada y adelantar dentro de la canción puede fallar en Safari. Si despliegas <strong>tu</strong> Cloudflare Worker gratuito (plantilla en <code>docs/worker.js</code> del repo), pega aquí su dirección <code>https://….workers.dev</code>: la descarga pasa a ser legible por trozos y la incrustada se extrae. Tu token solo va a Telegram y a tu propio worker, nunca a un tercero. No pegues el worker de otra persona.</p>
       <label for="proxy-input">URL de tu proxy (workers.dev)</label>
       <input type="url" id="proxy-input" autocomplete="off" placeholder="https://musicp3.tu-cuenta.workers.dev" value="${esc(S.settings.proxyUrl || "")}">
       <div class="row row-mt"><button class="btn secondary" data-act="proxy-save">Guardar proxy</button>
@@ -2265,7 +2553,7 @@ document.addEventListener("click", async (ev) => {
       const t = trackById(id);
       if (t && confirm(`¿Quitar «${t.title}» de la biblioteca local? Seguirá en tu canal de Telegram.`)) {
         S.tracks = S.tracks.filter((x) => x.id !== id);
-        await delOf("tracks", id); await blobDel("audio:" + id); await blobDel("art:" + id); await clearDownloadParts(t);
+        await delOf("tracks", id); await blobDel("audio:" + id); await blobDel("art:" + id); await clearDownloadParts(t); await deleteOpaqueAudio(id);
         S.downloaded.delete(id); toast("Quitada de este dispositivo.");
         replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
       }
@@ -2461,7 +2749,7 @@ async function searchExternalArtworkAll() {
     }
     render();
     writeHistory(true);
-    ensureServiceWorker().then(() => refreshDownloaded()).then(() => render()).catch(() => {});
+    ensureServiceWorker().then(() => refreshDownloaded()).then(() => verifyLegacyOpaqueDownloads()).then(() => render()).catch(() => {});
     if (S.token && navigator.onLine) syncTelegram(false);
     else enrichAll();
   } catch (e) {

@@ -1,4 +1,4 @@
-/* MusicP3 Pages service worker v6.
+/* MusicP3 Pages service worker v7.
    - App shell: red primero, copia guardada sin red.
    - Audio offline OPACO: Telegram no deja leer los bytes del archivo desde
      el navegador (CORS), aunque el <audio> sí lo reproduce en streaming.
@@ -6,7 +6,7 @@
      Cache API bajo una clave interna sin token y servirla same-origin.
      No se puede inspeccionar ni trocear: el seek dentro de una canción
      opaca depende de Safari (puede reiniciar); online no se toca nada. */
-const CACHE = "musicp3-pages-v6";
+const CACHE = "musicp3-pages-v7";
 const OFFLINE_CACHE = "musicp3-offline-audio-v1";
 const SHELL = ["./", "index.html", "styles.css", "logic.js", "app.js",
   "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
@@ -32,10 +32,11 @@ self.addEventListener("message", (e) => {
         const res = await fetch(data.url, { mode: "no-cors", credentials: "omit",
           cache: "no-store", referrerPolicy: "no-referrer" });
         const cache = await caches.open(OFFLINE_CACHE);
+        await cache.delete(offlineKey(data.id)).catch(() => {});
         await cache.put(offlineKey(data.id), res);
         const hit = await cache.match(offlineKey(data.id));
         if (!hit) throw new Error("opaque-cache: no quedó guardada");
-        reply({ ok: true, type: data.type, id: data.id });
+        reply({ ok: true, type: data.type, id: data.id, cachePresent: true });
       } catch (err) {
         reply({ ok: false, type: data.type, id: data.id,
           error: String((err && err.name) || "Error") + " " + String((err && err.message) || err) });

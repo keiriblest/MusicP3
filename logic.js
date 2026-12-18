@@ -511,6 +511,10 @@
       "content-range: " + clean(d.contentRange || ""),
       "content-type: " + clean(d.contentType || ""),
       "intento: " + clean(d.attempt || ""),
+      "verificación opaca duración: " + clean(d.opaqueDuration || ""),
+      "duración esperada: " + clean(d.expectedDuration || ""),
+      "caché opaca presente: " + clean(d.cachePresent == null ? "" : d.cachePresent ? "sí" : "no"),
+      "partes limpiadas: " + clean(d.partsCleared == null ? "" : d.partsCleared),
     ].join("\n");
   }
   function musicHoardersUrl(track) {
@@ -638,6 +642,56 @@
     const m = String(url || "").match(/__offline_audio__\/([^/?#]+)/);
     if (!m) return null;
     try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+  }
+
+  /* Arreglo 6: una opaca solo cuenta como descargada si el navegador puede
+     cargar su ruta interna y la duración es finita y cercana a la esperada.
+     Existir en Cache API no basta: puede ser una respuesta truncada/error. */
+  function opaqueDurationCheck(actualDuration, expectedDuration) {
+    const actual = Number(actualDuration) || 0;
+    const expected = Number(expectedDuration) || 0;
+    if (!isFinite(actual) || actual <= 0)
+      return { ok: false, actual, expected, reason: "duración no finita o vacía" };
+    if (expected > 0) {
+      const tolerance = Math.max(5, expected * 0.1);
+      if (Math.abs(actual - expected) > tolerance)
+        return { ok: false, actual, expected, tolerance,
+          reason: "duración " + actual.toFixed(1) + " s, esperada " + expected + " s" };
+    }
+    return { ok: true, actual, expected };
+  }
+  /* Cualquier fallo del camino legible/por trozos con red cae a opaca una
+     vez, incluido "incompleta: falta el trozo". No se usa para token/archivo
+     demasiado grande, donde la opaca fallaría por la misma causa. */
+  function shouldFallbackToOpaque(err, stageName, online) {
+    if (!online) return false;
+    const stage = String(stageName || "");
+    if (/opaque|verificación-opaca/i.test(stage)) return false;
+    const info = downloadErrorInfo(err);
+    if (info.kind === "token" || info.kind === "too-big") return false;
+    return /prueba CORS|descarga por trozos|ensamblado|verificación|guardado/i.test(stage) ||
+      ["network", "incomplete", "timeout", "server", "expired", "rate", "storage"].includes(info.kind);
+  }
+  /* Reconciliación pura de estados: descargada = blob válido u opaca
+     presente Y verificada. Las partes sueltas nunca cuentan como descarga;
+     solo se conservan las que el llamador marque reanudables. */
+  function reconcileDownloadSets(input) {
+    const o = input || {};
+    const validBlobs = new Set(o.validBlobIds || []);
+    const opaquePresent = new Set(o.opaqueIds || []);
+    const verified = new Set(o.verifiedOpaqueIds || []);
+    const downloadedOpaque = new Set([...opaquePresent].filter((id) => verified.has(id)));
+    const downloaded = new Set([...validBlobs, ...downloadedOpaque]);
+    const keepParts = new Set(o.keepPartIds || []);
+    const partIds = [...new Set(o.partIds || [])];
+    return {
+      downloaded: [...downloaded],
+      downloadedOpaque: [...downloadedOpaque],
+      opaqueCached: [...opaquePresent],
+      unverifiedOpaque: [...opaquePresent].filter((id) => !verified.has(id)),
+      partsToClear: partIds.filter((id) => downloaded.has(id) || !keepParts.has(id)),
+      staleVerified: [...verified].filter((id) => !opaquePresent.has(id)),
+    };
   }
   /* Proxy propio opcional: solo https en *.workers.dev (CSP lo permite sin
      abrir connect-src a todo internet). Nunca un proxy de terceros. */
@@ -842,7 +896,7 @@
     return { method, totalChunks: plan.length, receivedBytes, diagnostic: { ...diag, method, receivedBytes } };
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, offlineAudioPath, offlineAudioIdFromUrl, validProxyUrl };
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, offlineAudioPath, offlineAudioIdFromUrl, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
