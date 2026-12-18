@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.17.0";
-const SW_VERSION = "v18";
+const APP_VERSION = "1.18.0";
+const SW_VERSION = "v19";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -96,7 +96,7 @@ const blobDel = (k) => tx("blobs", "readwrite", (s) => s.delete(k));
 /* ---------- Estado ---------- */
 const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
-  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, autoCache: true, autoCacheLimitMb: 500 }, view: "home", viewArg: null, query: "",
+  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500 }, view: "home", viewArg: null, query: "",
   queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0,
   downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
@@ -928,20 +928,81 @@ function artistKeys() {
   artistKeysCache = map; artistCacheSource = S.tracks; artistCacheLength = S.tracks.length;
   return map;
 }
-async function enrichArtist(entry, force) {
-  const saved = S.artists.get(entry.key) || { key: entry.key, name: entry.name };
-  if (saved.manualPhoto) return saved; // la foto manual manda siempre
-  if (!force && saved.checkedAt && Date.now() - saved.checkedAt < NEG_TTL && (saved.photoUrl || saved.notFound)) return saved;
+async function fetchAppleArtistMetadata(entry, saved, force) {
+  const metadataCapable = await ensureRelayCapabilities(false);
+  if (!metadataCapable) return saved;
+  if (!force && !L.artistAppleRefreshDue(saved, Date.now(), true)) return saved;
+  const url = L.appleArtistMetadataUrl(S.settings.proxyUrl, entry, saved);
+  if (!url) return saved;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 18000);
   try {
-    // Foto de perfil Deezer primero (principales y featuring): JSONP en iOS,
-    // coincidencia exacta y blob guardado para verla sin conexión.
-    if (saved.photoKind !== "deezer" || !saved.photoBlob) {
+    // Sin Authorization y sin token: solo nombre + canciones/álbumes para
+    // cruzar identidad. El relay solo puede consultar Apple/iTunes.
+    const response = await fetch(url, { signal: ctrl.signal,
+      credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
+    const data = await response.json().catch(() => null);
+    if (response.status === 404 && (!data || data.ok !== true)) {
+      // Relay v1: descargas sí, metadatos todavía no. Degradar a Deezer.
+      S.settings.relayVersion = 1;
+      S.settings.relayMetadata = false;
+      S.settings.relayCapabilities = ["telegram-file", "range"];
+      S.settings.relayStatus = "ok · Relay v1 probado para descargas. Actualízalo a v2 para foto y biografía de Apple Music.";
+      await kvSet("settings", S.settings).catch(() => {});
+      return saved;
+    }
+    if (!response.ok || !data || data.ok !== true)
+      throw new Error("Apple Music vía relay HTTP " + response.status);
+    const meta = L.sanitizeAppleArtistMetadata(data, entry.name);
+    let merged = L.mergeAppleArtistMetadata(saved, meta, Date.now());
+    if (meta && meta.photoUrl && !merged.manualPhoto) {
+      try {
+        const blob = await fetchImageBlob(meta.photoUrl, "Apple Music artista");
+        await blobSet("artist:" + entry.key, blob);
+        merged.photoBlob = true;
+        const old = S.artistUrls.get(entry.key);
+        if (old && String(old).startsWith("blob:")) URL.revokeObjectURL(old);
+        S.artistUrls.delete(entry.key);
+      } catch { merged.photoBlob = false; }
+    }
+    return merged;
+  } catch (error) {
+    // Apple puede bloquear/cambiar: se conserva Deezer/manual y no se marca
+    // como no encontrado por un fallo pasajero.
+    saved.appleError = String((error && error.message) || error || "Apple Music no respondió");
+    return saved;
+  } finally { clearTimeout(timer); }
+}
+async function enrichArtist(entry, force) {
+  let saved = S.artists.get(entry.key) || { key: entry.key, name: entry.name };
+  const relayMetadata = await ensureRelayCapabilities(false);
+  if (!force && saved.checkedAt && Date.now() - saved.checkedAt < NEG_TTL &&
+      (saved.photoUrl || saved.notFound) &&
+      !L.artistAppleRefreshDue(saved, Date.now(), relayMetadata)) return saved;
+  try {
+    // Apple Music oficial vía relay v2 primero: género, biografía y foto
+    // 1200 cruzando canciones de la biblioteca anti-homónimos. La manual
+    // manda en foto; aun así puede completar género/biografía.
+    saved = await fetchAppleArtistMetadata(entry, saved, force);
+    if (saved.manualPhoto) {
+      saved.checkedAt = Date.now();
+      saved.notFound = false;
+      S.artists.set(entry.key, saved); await putOf("artists", saved);
+      return saved;
+    }
+    // Deezer respaldo si Apple no tiene foto oficial o el relay es v1.
+    if (saved.photoKind !== "apple" &&
+        (saved.photoKind !== "deezer" || !saved.photoBlob)) {
       try {
         const data = await jsonp(L.deezerArtistSearchUrl(entry.name, ""), 15000);
         const hit = L.deezerArtistCandidates(data, entry.name)[0];
         if (hit) {
-          saved.deezerId = hit.id; saved.photoUrl = hit.url;
-          saved.photoKind = "deezer"; saved.source = "Deezer";
+          saved.deezerId = hit.id;
+          if (!saved.photoUrl || saved.photoKind === "album") {
+            saved.photoUrl = hit.url;
+            saved.photoKind = "deezer";
+            if (!saved.bio) saved.source = "Deezer";
+          }
           try {
             const blob = await fetchImageBlob(hit.url, "Deezer artista");
             await blobSet("artist:" + entry.key, blob);
@@ -949,58 +1010,36 @@ async function enrichArtist(entry, force) {
             const old = S.artistUrls.get(entry.key);
             if (old && String(old).startsWith("blob:")) URL.revokeObjectURL(old);
             S.artistUrls.delete(entry.key);
-          } catch { saved.photoBlob = false; }
+          } catch { if (saved.photoKind === "deezer") saved.photoBlob = false; }
         }
       } catch {}
     }
-    // Identidad cruzada con la biblioteca: buscar una canción suya y quedarse
-    // con el artista cuyo nombre coincide, para no poner homónimos.
-    const sample = entry.main[0] || entry.collab[0];
-    let identity = null;
-    if (sample) {
-      const res = await itunesSearch(entry.name + " " + sample.title, "song", 10);
-      identity = res.find((r) => L.normalize(r.artistName) === entry.key) ||
-        res.find((r) => L.normalize(r.artistName).includes(entry.key) || entry.key.includes(L.normalize(r.artistName)));
-      if (identity && !saved.genre) saved.genre = identity.primaryGenreName || "";
-      if (identity && identity.artworkUrl100 && !saved.photoUrl) {
-        saved.photoUrl = bigArt(identity.artworkUrl100); saved.photoKind = "album";
+    // Identidad iTunes directa solo fuera de iOS y si el relay no resolvió.
+    // En iPhone no se intenta: redirige a musics://.
+    if (!saved.appleId || !saved.genre) {
+      const sample = entry.main[0] || entry.collab[0];
+      let identity = null;
+      if (sample) {
+        const res = await itunesSearch(entry.name + " " + sample.title, "song", 10);
+        identity = res.find((r) => L.normalize(r.artistName) === entry.key) || null;
+        if (identity && !saved.genre) saved.genre = identity.primaryGenreName || "";
+        if (identity && identity.artworkUrl100 && !saved.photoUrl) {
+          saved.photoUrl = bigArt(identity.artworkUrl100); saved.photoKind = "album";
+        }
       }
-    }
-    if (!identity) {
-      const res = await itunesSearch(entry.name, "musicArtist", 5);
-      const hit = res.find((r) => L.normalize(r.artistName) === entry.key);
-      if (hit) { saved.genre = saved.genre || hit.primaryGenreName || ""; saved.appleUrl = hit.artistViewUrl || saved.appleUrl; }
-    }
-    if (identity) saved.appleUrl = identity.artistViewUrl || saved.appleUrl;
-    if (!saved.photoUrl) {
-      // Deezer JSONP también en iOS: foto de artista sin iTunes.
-      try {
-        const data = await jsonp("https://api.deezer.com/search/artist?q=" +
-          encodeURIComponent(entry.name), 15000);
-        const hit = ((data && data.data) || []).find((r) => L.normalize(r.name) === entry.key);
-        if (hit && (hit.picture_xl || hit.picture_big)) {
-          saved.photoUrl = hit.picture_xl || hit.picture_big;
-          saved.photoKind = "deezer"; saved.source = saved.source || "Deezer";
+      if (!identity) {
+        const res = await itunesSearch(entry.name, "musicArtist", 5);
+        const hit = res.find((r) => L.normalize(r.artistName) === entry.key);
+        if (hit) {
+          saved.genre = saved.genre || hit.primaryGenreName || "";
+          saved.appleUrl = saved.appleUrl || hit.artistViewUrl;
+          if (hit.artistId) saved.appleId = String(hit.artistId);
         }
-      } catch {}
-    }
-    /* Foto oficial y biografía de Apple Music: la página pública no permite
-       lectura desde el navegador (sin CORS), así que se intenta y, si el
-       navegador la bloquea, queda la identidad de iTunes + foto manual.
-       Proveedor aislado a propósito: si Apple abre una vía, se cambia aquí. */
-    if (saved.appleUrl && !saved.bio) {
-      try {
-        const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 12000);
-        const r = await fetch(saved.appleUrl, { signal: ctrl.signal }); clearTimeout(timer);
-        if (r.ok) {
-          const html = await r.text();
-          const img = html.match(/property="og:image" content="([^"]+)"/);
-          const desc = html.match(/property="og:description" content="([^"]+)"/);
-          if (img) { saved.photoUrl = img[1].replace(/\/\d+x\d+/, "/1200x1200"); saved.photoKind = "apple"; }
-          if (desc) saved.bio = desc[1];
-          saved.source = "Apple Music";
-        }
-      } catch { /* bloqueado por CORS: esperado hoy */ }
+      }
+      if (identity) {
+        saved.appleUrl = saved.appleUrl || identity.artistViewUrl;
+        if (identity.artistId) saved.appleId = String(identity.artistId);
+      }
     }
     saved.checkedAt = Date.now();
     saved.notFound = !saved.photoUrl && !saved.bio;
@@ -1031,9 +1070,13 @@ async function enrichAll(opts) {
   artistEnrichRunning = true;
   S.enriching = true;
   try {
+    const relayMetadata = await ensureRelayCapabilities(false);
     const artists = [...artistKeys().values()]
-      .filter((a) => { const s = S.artists.get(a.key); return !s || (!s.manualPhoto &&
-        (s.photoKind !== "deezer" || !s.photoBlob || !s.checkedAt || Date.now() - s.checkedAt >= NEG_TTL)); })
+      .filter((a) => { const s = S.artists.get(a.key); return !s ||
+        L.artistAppleRefreshDue(s, Date.now(), relayMetadata) ||
+        (!s.manualPhoto && s.photoKind !== "apple" &&
+          (s.photoKind !== "deezer" || !s.photoBlob || !s.checkedAt ||
+           Date.now() - s.checkedAt >= NEG_TTL)); })
       .sort((a, b) => (b.main.length + b.collab.length) - (a.main.length + a.collab.length));
     // De dos en dos y cediendo el paso a las portadas visibles.
     for (let i = 0; i < artists.length && navigator.onLine; i += 2) {
@@ -1049,27 +1092,29 @@ async function enrichAll(opts) {
 async function searchArtistPhotosAll() {
   const entries = [...artistKeys().values()]
     .sort((a, b) => (b.main.length + b.collab.length) - (a.main.length + a.collab.length));
-  let deezer = 0, manual = 0, missing = 0, failed = 0, done = 0;
-  toast("Buscando fotos de artista en Deezer: 0/" + entries.length + "…");
+  let apple = 0, deezer = 0, manual = 0, missing = 0, failed = 0, done = 0;
+  toast("Buscando fotos y fichas de artista: 0/" + entries.length + "…");
   for (let i = 0; i < entries.length; i += 2) {
     await Promise.allSettled(entries.slice(i, i + 2).map(async (e) => {
       const before = S.artists.get(e.key);
       if (before && before.manualPhoto) { manual++; done++; return; }
       try {
         const saved = await enrichArtist(e, true);
-        if (saved && saved.photoKind === "deezer" && (saved.photoBlob || saved.photoUrl)) deezer++;
+        if (saved && saved.photoKind === "apple" && (saved.photoBlob || saved.photoUrl)) apple++;
+        else if (saved && saved.photoKind === "deezer" && (saved.photoBlob || saved.photoUrl)) deezer++;
         else missing++;
       } catch { failed++; }
       done++;
     }));
     const el = $("#artwork-progress");
-    if (el) el.textContent = "Fotos de artista: " + done + "/" + entries.length + " · Deezer " + deezer;
+    if (el) el.textContent = "Artistas: " + done + "/" + entries.length + " · Apple " + apple + " · Deezer " + deezer;
     entries.slice(i, i + 2).forEach((e) => updateArtistPhotoDom(e.key));
     await new Promise((r) => setTimeout(r, 120));
   }
-  S.artistPhotoStats = { total: entries.length, deezer, manual, missing, failed, at: Date.now() };
-  toast("Fotos de artista: " + deezer + " de Deezer · " + manual + " manuales · " +
-    missing + " sin foto exacta" + (failed ? " · " + failed + " fallaron" : "") + ".");
+  S.artistPhotoStats = { total: entries.length, apple, deezer, manual, missing, failed, at: Date.now() };
+  toast("Artistas: " + apple + " Apple Music · " + deezer + " Deezer · " + manual +
+    " manuales · " + missing + " sin foto exacta" +
+    (failed ? " · " + failed + " fallaron" : "") + ".");
   renderMainView();
 }
 /* ---------- Letras (LRCLIB), guardadas en el dispositivo ---------- */
@@ -2138,7 +2183,8 @@ async function testRelay(rawUrl) {
     const health = await fetch(proxy + "/__musicp3_health", { signal: ctrl.signal,
       credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
     const data = await health.json().catch(() => null);
-    if (!health.ok || !data || data.ok !== true || data.app !== "musicp3-relay")
+    const info = L.relayHealthInfo(data);
+    if (!health.ok || !info.ok)
       throw new Error("El relay no respondió como MusicP3 (HTTP " + health.status + "). ¿Pegaste el código nuevo y diste a Deploy?");
     const ranged = await fetch(proxy + "/__musicp3_health", { signal: ctrl.signal,
       headers: { Range: "bytes=0-3" }, credentials: "omit",
@@ -2146,8 +2192,46 @@ async function testRelay(rawUrl) {
     const cr = ranged.headers.get("content-range") || "";
     if (ranged.status !== 206 || cr !== "bytes 0-3/4")
       throw new Error("El relay responde, pero Range/CORS no quedó legible (HTTP " + ranged.status + "). Actualiza el código del worker.");
-    return { proxy, health: true, range: true, contentRange: cr };
+    return { proxy, health: true, range: true, contentRange: cr,
+      version: info.version, metadata: info.metadata,
+      capabilities: info.capabilities };
   } finally { clearTimeout(timer); }
+}
+let relayCapabilityCheck = null;
+let relayCapabilityCheckedAt = 0;
+async function ensureRelayCapabilities(force) {
+  const proxy = L.validProxyUrl(S.settings && S.settings.proxyUrl);
+  if (!proxy || !navigator.onLine) return false;
+  const checkedAt = Number(S.settings.relayCheckedAt || 0);
+  const knownV2 = Number(S.settings.relayVersion || 0) >= 2 &&
+    S.settings.relayMetadata === true;
+  if (!force && knownV2 && Date.now() - checkedAt < 86400000) return true;
+  if (!force && checkedAt && Number(S.settings.relayVersion || 0) >= 2 &&
+      Date.now() - checkedAt < 86400000) return !!S.settings.relayMetadata;
+  // Relay v1: no martillear health en cada artista; re-detecta a los 5 min
+  // o al instante si Keiri pulsa «Probar y guardar relay» tras actualizar.
+  if (!force && Number(S.settings.relayVersion || 0) === 1 &&
+      Date.now() - relayCapabilityCheckedAt < 300000) return false;
+  if (relayCapabilityCheck) return relayCapabilityCheck;
+  relayCapabilityCheck = (async () => {
+    try {
+      const checked = await testRelay(proxy);
+      S.settings.relayVersion = checked.version;
+      S.settings.relayMetadata = checked.metadata;
+      S.settings.relayCapabilities = checked.capabilities;
+      S.settings.relayCheckedAt = Date.now();
+      relayCapabilityCheckedAt = Date.now();
+      S.settings.relayStatus = checked.metadata
+        ? "ok · Relay v2 probado: descargas fiables y artistas Apple Music activos."
+        : "ok · Relay v1 probado para descargas. Actualízalo a v2 para foto y biografía de Apple Music.";
+      await kvSet("settings", S.settings).catch(() => {});
+      return checked.metadata;
+    } catch {
+      // No se borra el relay guardado por un fallo pasajero de red.
+      return !!S.settings.relayMetadata;
+    } finally { relayCapabilityCheck = null; }
+  })();
+  return relayCapabilityCheck;
 }
 let migratingOpaque = false;
 async function migrateOpaqueToReadable(reason) {
@@ -3480,7 +3564,7 @@ function viewArtists() {
           ${saved.manualPhoto ? `<button class="btn small secondary" data-act="artist-photo-remove" data-id="${esc(e.key)}">Quitar foto manual</button>` : ""}
           <button class="btn small secondary" data-act="artist-refresh" data-id="${esc(e.key)}">Volver a buscar</button>
         </div></div></div>
-      ${saved.bio ? `<p class="bio">${esc(saved.bio)}</p>` : `<p class="muted small">Sin biografía todavía. La foto que subas a mano manda siempre sobre la automática.</p>`}
+      ${saved.bio ? `<p class="bio">${esc(saved.bio)}</p>` : `<p class="muted small">Sin biografía todavía. Con tu relay v2 se busca en Apple Music; si Apple no la tiene, queda Deezer. La foto que subas a mano manda siempre.</p>`}
       </div>
       ${summary.topTracks.length ? `<div class="section"><h2>Más escuchadas</h2></div>${trackList(summary.topTracks)}` : ""}
       ${summary.albums.length ? `<div class="section"><h2>Álbumes</h2></div>
@@ -3633,16 +3717,23 @@ function viewSettings() {
       <p class="muted small">Un bot por dispositivo: si dos aparatos sincronizan con el mismo bot, se roban las canciones nuevas. Crea un bot para cada uno y hazlos administradores del mismo canal.</p>
       ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa «Sincronizar ahora» otra vez para seguir.</p>` : ""}
     </div>
-    <div class="card"><h2>Descargas fiables con tu relay propio (gratis)</h2>
-      <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión. No es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible, verificada por bytes, guardada offline y con portada incrustada real. Tu token solo va a Telegram y a tu worker; nunca uses el de otra persona.</p>
+    <div class="card"><h2>Tu relay propio: descargas y artistas (gratis)</h2>
+      <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión: no es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible verificada por bytes, portada incrustada real y, con el relay <strong>v2</strong>, género, biografía y foto oficial de Apple Music. Tu token solo va a Telegram y a tu worker en la ruta de archivos; el endpoint de artistas <strong>no recibe token</strong>, solo nombre y canciones para cruzar identidad. Nunca uses el relay de otra persona.</p>
+      <p class="muted small">${L.validProxyUrl(S.settings.proxyUrl)
+        ? (S.settings.relayMetadata
+          ? "Relay v2 detectado: descargas fiables y artistas Apple Music activos."
+          : Number(S.settings.relayVersion || 0) === 1
+            ? "Relay v1 detectado: descargas sí; para artistas Apple Music actualiza el código a v2."
+            : "Relay guardado sin comprobar versión: pulsa «Probar y guardar relay».")
+        : "Sin relay guardado."}</p>
       <ol class="guide">
-        <li>Toca <strong>«Copiar código del relay»</strong>.</li>
-        <li>Abre <a href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">dash.cloudflare.com</a> y entra o crea tu cuenta gratuita.</li>
-        <li>Ve a <strong>Workers &amp; Pages → Create → Worker</strong>, ponle un nombre (p. ej. <code>musicp3-relay</code>) y pulsa <strong>Deploy</strong>.</li>
-        <li>Pulsa <strong>Edit code</strong>, borra lo que haya, pega el código copiado y pulsa <strong>Deploy</strong> otra vez.</li>
-        <li>Copia la dirección que te da Cloudflare, tipo <code>https://musicp3-relay.tu-cuenta.workers.dev</code>, pégala aquí abajo y pulsa <strong>«Probar y guardar relay»</strong>.</li>
+        <li>Toca <strong>«Copiar código del relay v2»</strong>.</li>
+        <li>Abre <a href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">dash.cloudflare.com</a> y entra en tu cuenta gratuita.</li>
+        <li>Si ya tienes relay: <strong>Workers &amp; Pages → musicp3-relay → Edit code</strong>. Si no: <strong>Create → Worker</strong>, nombre <code>musicp3-relay</code> y <strong>Deploy</strong>, luego <strong>Edit code</strong>.</li>
+        <li>Selecciona todo el código viejo, bórralo, pega el código v2 y pulsa <strong>Deploy</strong>. Si Deploy sale en gris, añade una línea en blanco al final para activarlo.</li>
+        <li>Vuelve aquí, deja tu dirección <code>https://musicp3-relay.tu-cuenta.workers.dev</code> y pulsa <strong>«Probar y guardar relay»</strong>. Debe decir relay v2.</li>
       </ol>
-      <div class="row"><button class="btn" data-act="relay-copy">Copiar código del relay</button>
+      <div class="row"><button class="btn" data-act="relay-copy">Copiar código del relay v2</button>
       <a class="btn secondary" href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">Abrir Cloudflare</a></div>
       <label for="proxy-input">URL de tu relay (workers.dev)</label>
       <input type="url" id="proxy-input" autocomplete="off" placeholder="https://musicp3-relay.tu-cuenta.workers.dev" value="${esc(S.settings.proxyUrl || "")}">
@@ -3651,7 +3742,7 @@ function viewSettings() {
       <button class="btn secondary" data-act="proxy-clear">Quitar relay</button></div>
       <p class="${(S.relayTestOnlyStatus || S.settings.relayStatus || "").startsWith("ok") ? "ok" : "muted"} small" id="relay-status" aria-live="polite">${esc(S.relayTestOnlyStatus || S.settings.relayStatus ||
         (L.validProxyUrl(S.settings.proxyUrl) ? "Relay guardado. «Solo probar» comprueba la dirección escrita sin cambiar el relay guardado." :
-        "Sin relay: descarga opaca de Safari, intento no fiable."))}</p></div>
+        "Sin relay: descarga opaca de Safari, intento no fiable; artistas con foto Deezer."))}</p></div>
     <div class="card"><h2>Apariencia</h2><p class="muted small">Fondo negro siempre; el color de los detalles lo eliges tú. Toca un color:</p>
       <div class="swatches">${ACCENTS.map(([name, hex, cls]) =>
         `<button class="swatch ${cls} ${S.settings.accent === hex ? "active" : ""}"
@@ -3686,7 +3777,7 @@ function viewSettings() {
       <p class="muted small">No borra biblioteca, listas, letras ni portadas. Podrás descargarlas otra vez desde Telegram.</p>
     </div>
     <div class="card"><h2>Portadas, artistas y letras</h2>
-      <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes (iTunes no funciona dentro de iOS: redirige a su app). Nunca la miniatura de Telegram. Ojo, honesto: Telegram no deja leer los bytes de tu archivo desde el navegador (CORS), así que sin proxy propio la incrustada queda pendiente y manda la externa; con tu proxy se extrae de verdad. MusicHoarders no deja automatizar su buscador: ábrelo prellenado desde el menú y sube la elegida como manual. Letras de LRCLIB.</p>
+      <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes. Nunca la miniatura de Telegram. Artistas: foto oficial, género y biografía de Apple Music vía tu relay v2, cruzando tus canciones para no poner homónimos; Deezer queda de respaldo y la foto manual manda siempre. Si Apple bloquea o cambia su página, la ficha degrada a Deezer sin borrar lo guardado. MusicHoarders solo manual desde el menú de la canción. Letras de LRCLIB.</p>
       ${(() => { const a = L.artworkStats(S.tracks); return `<div class="stats">
         <div class="stat"><div class="n">${a.embedded}</div><div class="l">incrustadas</div></div>
         <div class="stat"><div class="n">${a.deezer}</div><div class="l">Deezer</div></div>
@@ -3699,13 +3790,14 @@ function viewSettings() {
       ${S.lastArtworkError ? `<p class="error small">Último fallo de portada: ${esc(S.lastArtworkError)}</p>` : ""}
       <div class="row row-mt"><button class="btn secondary" data-act="artwork-reprocess">Rehacer portadas desde los archivos</button>
       <button class="btn secondary" data-act="artwork-external">Buscar portadas en Deezer, Cover Art Archive e iTunes</button>
-      <button class="btn secondary" data-act="artist-photos">Buscar fotos de artistas en Deezer</button>
+      <button class="btn secondary" data-act="artist-photos">Buscar fotos y fichas de artistas</button>
       <button class="btn secondary" data-act="enrich">Revisar artistas</button>
       <button class="btn secondary" data-act="demo">Cargar demo</button></div>
       <p class="muted small" id="artwork-progress" aria-live="polite">${S.artistPhotoStats ?
-        "Fotos de artista: " + S.artistPhotoStats.deezer + " Deezer · " + S.artistPhotoStats.manual +
+        "Artistas: " + (S.artistPhotoStats.apple || 0) + " Apple Music · " +
+        S.artistPhotoStats.deezer + " Deezer · " + S.artistPhotoStats.manual +
         " manuales · " + S.artistPhotoStats.missing + " sin foto exacta de " + S.artistPhotoStats.total + "." :
-        "Fotos de perfil de artista desde Deezer (principales y featuring), guardadas sin conexión; la manual manda."}</p>
+        "Foto y ficha de artista: Apple Music oficial vía tu relay v2; Deezer de respaldo si Apple no tiene foto o tu relay es v1. Guardadas sin conexión; la manual manda."}</p>
       <details class="diag-details"><summary>Diagnóstico de portadas</summary>
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></details></div>
@@ -3762,7 +3854,7 @@ function viewOnboarding() {
         <li><strong>Crea tu bot y tu canal:</strong> en Telegram habla con <strong>@BotFather</strong>, envía <code>/newbot</code>, crea un <strong>canal privado</strong> y añade el bot como <strong>administrador</strong>.</li>
         <li><strong>Sube o reenvía tu música al canal</strong> después de hacer administrador al bot. Cada archivo debe pesar <strong>20 MB o menos</strong>.</li>
         <li><strong>Pega el token aquí</strong>, ya dentro del icono instalado.</li>
-        <li><strong>Relay propio (opcional, recomendado para descargas):</strong> después de conectar, en Ajustes podrás crear gratis tu relay de Cloudflare. Sin relay la música suena en streaming, pero en iPhone la descarga sin conexión puede no ser fiable.</li>
+        <li><strong>Relay propio v2 (opcional, recomendado):</strong> después de conectar, en Ajustes podrás crear gratis tu relay de Cloudflare para descargas fiables y foto/biografía oficial de artistas desde Apple Music. Sin relay la música suena en streaming, pero en iPhone la descarga sin conexión puede no ser fiable y la foto de artista será de Deezer.</li>
       </ol>
       <p class="muted small">¿Varios dispositivos? Un bot por dispositivo, todos administradores del mismo canal:
       si comparten bot, se roban las canciones nuevas al sincronizar.</p>
@@ -3780,14 +3872,14 @@ function viewOnboarding() {
           <input type="file" accept="application/json" data-act-file="import" hidden></label>
       </p>
     </div>
-    <div class="card"><h2>Descargas fiables: tu relay propio</h2>
+    <div class="card"><h2>Descargas y artistas: tu relay propio v2</h2>
       <p class="muted">Es opcional para escuchar, pero recomendado si quieres descargar para sin conexión, sobre todo en iPhone.
-      Se crea gratis en tu cuenta de Cloudflare y solo tú debes usarlo: tu token pasará por tu relay y Telegram, nunca por el de otra persona.</p>
+      Se crea gratis en tu cuenta de Cloudflare y solo tú debes usarlo: tu token pasará por tu relay y Telegram al descargar, nunca por el de otra persona. Para artistas, el relay no recibe token.</p>
       <div class="row">
-        <button class="btn secondary" data-act="relay-copy">Copiar código del relay</button>
+        <button class="btn secondary" data-act="relay-copy">Copiar código del relay v2</button>
         <a class="btn secondary" href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">Abrir Cloudflare</a>
       </div>
-      <p class="muted small">Puedes hacerlo ahora o después de conectar: la guía completa queda en Ajustes → «Descargas fiables con tu relay propio».</p>
+      <p class="muted small">Puedes hacerlo ahora o después de conectar: la guía completa queda en Ajustes → «Tu relay propio: descargas y artistas».</p>
     </div>
   </div>`;
 }
@@ -4284,7 +4376,8 @@ async function importBackup(file) {
     if (includeProxy && data.settings.proxyUrl) {
       S.settings.proxyUrl = data.settings.proxyUrl;
       S.settings.relayStatus = "Relay importado: pulsa «Probar y guardar relay» para comprobarlo antes de descargar.";
-      S.settings.relayCheckedAt = 0;
+      S.settings.relayCheckedAt = 0; S.settings.relayVersion = 0;
+      S.settings.relayMetadata = false; S.settings.relayCapabilities = [];
     }
     await Promise.all([
       ...S.tracks.map((t) => putOf("tracks", t).catch(() => {})),
@@ -4495,7 +4588,7 @@ document.addEventListener("click", async (ev) => {
     case "artwork-external": searchExternalArtworkAll(); break;
     case "relay-copy": {
       const code = L.relayWorkerCode();
-      try { await navigator.clipboard.writeText(code); toast("Código del relay copiado. Pégalo en tu Worker de Cloudflare."); }
+      try { await navigator.clipboard.writeText(code); toast("Código del relay v2 copiado. Pégalo en tu Worker de Cloudflare y pulsa Deploy."); }
       catch {
         const ta = document.createElement("textarea"); ta.value = code;
         document.body.appendChild(ta); ta.select();
@@ -4507,22 +4600,32 @@ document.addEventListener("click", async (ev) => {
     case "relay-test": case "proxy-save": {
       const v = ($("#proxy-input") || {}).value || S.settings.proxyUrl || "";
       const statusEl = $("#relay-status");
-      if (statusEl) statusEl.textContent = "Probando relay (health, CORS y Range, sin token)…";
+      if (statusEl) statusEl.textContent = "Probando relay (health, versión, CORS y Range, sin token)…";
       try {
         const checked = await testRelay(v);
         if (act === "proxy-save") {
           S.relayTestOnlyStatus = "";
           S.settings.proxyUrl = checked.proxy;
-          S.settings.relayStatus = "ok · Relay probado: health, CORS y Range legibles. Descargas fiables activas.";
+          S.settings.relayVersion = checked.version;
+          S.settings.relayMetadata = checked.metadata;
+          S.settings.relayCapabilities = checked.capabilities;
+          S.settings.relayStatus = checked.metadata
+            ? "ok · Relay v2 probado: descargas fiables y artistas Apple Music activos."
+            : "ok · Relay v1 probado para descargas. Actualízalo a v2 para foto y biografía de Apple Music.";
           S.settings.relayCheckedAt = Date.now();
           await kvSet("settings", S.settings);
-          toast("Relay probado y guardado. Pasando descargas opacas a legibles…");
+          toast(checked.metadata
+            ? "Relay v2 probado y guardado. Buscando artistas Apple y pasando descargas opacas a legibles…"
+            : "Relay v1 probado y guardado para descargas. Actualízalo a v2 para artistas Apple.");
           renderMainView();
           retryEmbeddedAfterRelay();
           migrateOpaqueToReadable("relay-guardado");
+          if (checked.metadata) enrichAll();
         } else {
           // «Solo probar» no guarda ni marca como probado el relay guardado.
-          S.relayTestOnlyStatus = "ok · Prueba correcta, pero no guardada: pulsa «Probar y guardar relay» para usar esta dirección.";
+          S.relayTestOnlyStatus = checked.metadata
+            ? "ok · Prueba correcta, pero no guardada: relay v2 correcto; pulsa «Probar y guardar relay» para usar esta dirección."
+            : "ok · Prueba correcta, pero no guardada: relay v1 para descargas y sin artistas Apple. Actualiza a v2 y pulsa «Probar y guardar relay».";
           toast("Prueba OK, sin guardar. Pulsa «Probar y guardar relay» para activarla."); renderMainView();
         }
       } catch (e) {
@@ -4536,7 +4639,9 @@ document.addEventListener("click", async (ev) => {
       }
       break; }
     case "proxy-clear":
-      S.settings.proxyUrl = ""; S.settings.relayStatus = ""; S.settings.relayCheckedAt = 0; S.relayTestOnlyStatus = "";
+      S.settings.proxyUrl = ""; S.settings.relayStatus = ""; S.settings.relayCheckedAt = 0;
+      S.settings.relayVersion = 0; S.settings.relayMetadata = false;
+      S.settings.relayCapabilities = []; S.relayTestOnlyStatus = "";
       await kvSet("settings", S.settings);
       toast("Relay quitado: la descarga opaca de Safari no es fiable."); renderMainView(); break;
     case "copy-artwork-diagnostic": {
