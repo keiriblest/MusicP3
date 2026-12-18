@@ -3,6 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
+const APP_VERSION = "1.14.0";
+const SW_VERSION = "v15";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -36,6 +38,9 @@ const ICON_PATHS = {
   queue: '<path d="M8 6h12M8 12h12"/><circle cx="4.5" cy="6" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><path d="m11 16.5 6 3.5-6 3.5z" fill="currentColor" stroke="none"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
   music: '<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>',
+  up: '<path d="m6 14 6-6 6 6"/>',
+  down: '<path d="m6 10 6 6 6-6"/>',
+  share: '<circle cx="6" cy="12" r="2.5"/><circle cx="17" cy="5.5" r="2.5"/><circle cx="17" cy="18.5" r="2.5"/><path d="m8.3 10.8 6.4-4M8.3 13.2l6.4 4"/>',
 };
 function icon(name, cls) {
   return `<svg class="ic ${cls || ""}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICON_PATHS[name] || ICON_PATHS.music}</svg>`;
@@ -97,9 +102,21 @@ const S = {
   swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
   lastDownloadDiagnostic: null, lastPlaybackDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null, artistPhotoStats: null,
   syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
+  relayTestOnlyStatus: "", storageRequested: false,
 };
 const IS_IOS = L.isIOSPlatform({ userAgent: navigator.userAgent, platform: navigator.platform,
   maxTouchPoints: navigator.maxTouchPoints });
+const CLIENT_ENV = L.detectClientEnvironment({
+  userAgent: navigator.userAgent, platform: navigator.platform,
+  maxTouchPoints: navigator.maxTouchPoints,
+  standalone: navigator.standalone === true,
+  displayModeStandalone: !!(window.matchMedia && window.matchMedia("(display-mode: standalone)").matches),
+});
+let deferredInstallPrompt = null;
+window.addEventListener("beforeinstallprompt", (ev) => {
+  ev.preventDefault(); deferredInstallPrompt = ev;
+  if (!S.token && !S.tracks.length) render();
+});
 const audio = new Audio();
 audio.preload = "auto";
 let objectUrl = null;
@@ -107,11 +124,39 @@ let objectUrl = null;
 function toast(msg) {
   document.querySelectorAll(".toast").forEach((e) => e.remove());
   const el = document.createElement("div"); el.className = "toast"; el.textContent = msg;
+  el.setAttribute("role", "status"); el.setAttribute("aria-live", "polite");
+  el.setAttribute("aria-atomic", "true");
   document.body.appendChild(el); setTimeout(() => el.remove(), 4200);
 }
+function shareAppUrl() { return L.appShareUrl(location.href); }
+async function shareApp() {
+  const url = shareAppUrl();
+  const data = { title: "MusicP3", text: "MusicP3: tu música de Telegram, sin servidor. Cada persona conecta su propio bot; el enlace no lleva token ni datos.", url };
+  try {
+    if (navigator.share) { await navigator.share(data); return; }
+    throw new Error("sin compartir nativo");
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+    try { await navigator.clipboard.writeText(url); toast("Enlace de MusicP3 copiado. No lleva token ni datos."); }
+    catch { toast("Enlace de MusicP3: " + url); }
+  }
+}
+async function refreshStorageInfo() {
+  if (!navigator.storage || !navigator.storage.estimate) {
+    S.storageInfo = { unavailable: true }; return S.storageInfo;
+  }
+  try {
+    const [estimate, persisted] = await Promise.all([
+      navigator.storage.estimate(),
+      navigator.storage.persisted ? navigator.storage.persisted().catch(() => null) : null,
+    ]);
+    S.storageInfo = { usage: estimate.usage || 0, quota: estimate.quota || 0, persisted };
+  } catch { S.storageInfo = { unavailable: true }; }
+  return S.storageInfo;
+}
 function applyAccent() {
-  document.documentElement.style.setProperty("--accent", S.settings.accent || "#ff7a29");
-  const c = S.settings.accent || "#ff7a29";
+  const c = L.ensureAccentContrast(S.settings.accent || "#ff7a29");
+  document.documentElement.style.setProperty("--accent", c);
   const n = parseInt(c.slice(1), 16);
   const lum = (0.299 * (n >> 16 & 255) + 0.587 * (n >> 8 & 255) + 0.114 * (n & 255)) / 255;
   document.documentElement.style.setProperty("--on-accent", lum > 0.62 ? "#161006" : "#ffffff");
@@ -1557,7 +1602,7 @@ async function playTrack(id, queueIds) {
   saveSession(); render();
 }
 let currentSourceKind = "", currentSourceTrackId = "", handlingOpaqueError = false;
-async function loadAndPlay(track) {
+async function loadAndPlay(track, opts = {}) {
   let sourceKind = "";
   try {
     if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
@@ -1578,6 +1623,9 @@ async function loadAndPlay(track) {
       audio.src = await tgFileUrl(track.fileId); sourceKind = "stream";
     } else { toast("No hay audio para esta canción."); return; }
     currentSourceKind = sourceKind; currentSourceTrackId = tid(track);
+    if (opts.autoplay === false) {
+      audio.pause(); updateMediaSession(track); preloadNext(); return;
+    }
     await audio.play();
     track.playCount = (track.playCount || 0) + 1; track.lastPlayedAt = Date.now();
     await putOf("tracks", track);
@@ -2091,10 +2139,31 @@ async function downloadMany(ids, label) {
     : `Descarga terminada: ${done} canciones con portada y letra.`);
   render();
 }
-async function removeDownload(track) {
+async function removeDownload(track, opts) {
+  const o = opts || {};
   await blobDel("audio:" + tid(track)); await clearDownloadParts(track);
-  await deleteOpaqueAudio(track.id); S.downloaded.delete(tid(track)); S.opaqueCached.delete(tid(track));
-  toast("Descarga eliminada de este dispositivo."); render();
+  await deleteOpaqueAudio(track.id);
+  S.downloaded.delete(tid(track)); S.downloadedOpaque.delete(tid(track)); S.opaqueCached.delete(tid(track));
+  delete S.opaqueVerified[tid(track)];
+  if (!o.silent) { toast("Descarga eliminada de este dispositivo."); render(); }
+}
+async function removeAllDownloads() {
+  await refreshDownloaded().catch(() => {});
+  const ids = [...new Set([...S.downloaded, ...S.downloadedOpaque, ...S.opaqueCached])].map(tid);
+  if (!ids.length) { toast("No hay descargas guardadas."); return; }
+  if (!confirm("¿Borrar las " + ids.length + " descargas de este dispositivo? Tu biblioteca, listas, letras y portadas se quedan; podrás descargarlas otra vez.")) return;
+  const cur = current();
+  if (cur && ids.includes(tid(cur))) audio.pause();
+  for (const id of ids) {
+    const t = trackById(id) || { id };
+    await removeDownload(t, { silent: true }).catch(() => {});
+  }
+  if ("caches" in window) await caches.delete(L.OFFLINE_AUDIO_CACHE).catch(() => {});
+  S.downloaded.clear(); S.downloadedOpaque.clear(); S.opaqueCached.clear(); S.opaqueVerified = {};
+  await kvSet("opaqueVerified", S.opaqueVerified).catch(() => {});
+  S.storageRequested = false;
+  toast("Descargas borradas. Biblioteca y listas intactas.");
+  render();
 }
 function preloadNext() {
   const next = nextIndex(false);
@@ -2309,7 +2378,7 @@ function routeFromHash() {
 }
 
 /* ---------- Vistas ---------- */
-function trackRow(t, queueIds) {
+function trackRow(t, queueIds, playlistId, index, total) {
   const isCur = current() && tid(current()) === tid(t);
   const downloaded = S.downloaded.has(tid(t));
   return `<div class="track-row ${isCur ? "playing" : ""}">
@@ -2324,11 +2393,16 @@ function trackRow(t, queueIds) {
     </button>
     <button class="iconbtn ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}"
       aria-label="${t.favorite ? "Quitar de favoritas" : "Añadir a favoritas"}" aria-pressed="${!!t.favorite}">${icon(t.favorite ? "heartFill" : "heart")}</button>
+    ${playlistId ? `<span class="row-actions" aria-label="Editar posición en la lista">
+      <button class="iconbtn" data-act="playlist-track-up" data-id="${esc(playlistId)}" data-track="${esc(t.id)}" data-index="${index}" ${index === 0 ? "disabled" : ""} aria-label="Subir ${esc(t.title)} en la lista">${icon("up")}</button>
+      <button class="iconbtn" data-act="playlist-track-down" data-id="${esc(playlistId)}" data-track="${esc(t.id)}" data-index="${index}" ${index >= total - 1 ? "disabled" : ""} aria-label="Bajar ${esc(t.title)} en la lista">${icon("down")}</button>
+      <button class="iconbtn" data-act="playlist-track-remove" data-id="${esc(playlistId)}" data-track="${esc(t.id)}" aria-label="Quitar ${esc(t.title)} de esta lista">${icon("close")}</button>
+    </span>` : ""}
     <button class="iconbtn" data-act="menu" data-id="${esc(t.id)}" aria-label="Opciones de ${esc(t.title)}">${icon("dots")}</button>
   </div>`;
 }
-const trackList = (list) => list.length
-  ? `<div class="track-list">${list.map((t) => trackRow(t, list.map((x) => x.id))).join("")}</div>`
+const trackList = (list, playlistId) => list.length
+  ? `<div class="track-list">${list.map((t, i) => trackRow(t, list.map((x) => x.id), playlistId, i, list.length)).join("")}</div>`
   : `<p class="muted">Nada por aquí todavía.</p>`;
 function tile(t) {
   return `<button class="tile" data-act="play" data-id="${esc(t.id)}" aria-label="Reproducir ${esc(t.title)}">${artImg(t)}
@@ -2474,8 +2548,15 @@ function viewPlaylists() {
         <div class="row row-mb">
           <button class="btn small" data-act="play-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir</span></button>
           <button class="btn small secondary" data-act="download-many" data-label="la lista" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar</span></button>
-          ${own ? `<button class="btn small danger" data-act="playlist-delete" data-id="${esc(own.id)}">Borrar lista</button>` : ""}
-        </div>${trackList(list)}</div>`;
+          ${own ? `<button class="btn small secondary" data-act="playlist-duplicate" data-id="${esc(own.id)}">Duplicar lista</button>
+          <button class="btn small danger" data-act="playlist-delete" data-id="${esc(own.id)}">Borrar lista</button>` : ""}
+        </div>
+        ${own ? `<div class="card playlist-edit"><h2>Editar lista</h2>
+          <label for="playlist-name">Nombre de la lista</label>
+          <div class="row"><input type="text" id="playlist-name" class="flex-input" value="${esc(own.name)}">
+          <button class="btn" data-act="playlist-rename" data-id="${esc(own.id)}">Renombrar</button></div>
+          <p class="muted small">Usa las flechas de cada canción para reordenarla o la × para quitarla solo de esta lista.</p></div>` : ""}
+        ${trackList(list, own ? own.id : null)}</div>`;
     }
   }
   const favs = S.tracks.filter((t) => t.favorite);
@@ -2495,6 +2576,16 @@ function viewSettings() {
   const downloadedCount = S.downloaded.size;
   const artists = artistKeys().size;
   const plays = S.tracks.reduce((n, t) => n + (t.playCount || 0), 0);
+  if (!S.storageRequested) {
+    S.storageRequested = true;
+    setTimeout(() => refreshStorageInfo().then(() => { if (S.view === "settings") render(); }), 0);
+  }
+  const storageText = S.storageInfo && S.storageInfo.unavailable
+    ? "Almacenamiento: este navegador no da una estimación."
+    : S.storageInfo && S.storageInfo.quota
+      ? "Almacenamiento usado: " + L.formatBytes(S.storageInfo.usage) + " de " + L.formatBytes(S.storageInfo.quota) +
+        (S.storageInfo.persisted ? " · persistente" : " · no persistente")
+      : "Almacenamiento: calculando…";
   const topArtist = [...artistKeys().values()]
     .map((a) => ({ name: a.name, plays: [...a.main, ...a.collab].reduce((n, t) => n + (t.playCount || 0), 0) }))
     .sort((a, b) => b.plays - a.plays)[0];
@@ -2506,6 +2597,15 @@ function viewSettings() {
       <div class="stat"><div class="n">${plays}</div><div class="l">escuchas</div></div>
     </div>
     ${topArtist && topArtist.plays ? `<p class="muted">Tu artista más escuchado: <strong class="text-strong">${esc(topArtist.name)}</strong></p>` : ""}
+    <div class="card"><h2>MusicP3 en este dispositivo</h2>
+      <p><strong>Versión ${APP_VERSION}</strong> · service worker ${SW_VERSION}</p>
+      <p class="muted small">${storageText}</p>
+      <div class="row">
+        <button class="btn secondary" data-act="share-app">Compartir MusicP3</button>
+        <button class="btn secondary" data-act="copy-app-link">Copiar enlace</button>
+      </div>
+      <p class="muted small">El enlace no lleva tu token ni tu biblioteca: cada persona conecta su propio bot y su propio relay.</p>
+    </div>
     <div class="card"><h2>Tu bot de Telegram</h2>
       ${S.token ? `<p>Conectado como <strong>@${esc(S.bot?.username || "tu bot")}</strong>. El token vive solo en este dispositivo.</p>
       <div class="row"><button class="btn" data-act="sync">Sincronizar ahora</button>
@@ -2516,6 +2616,25 @@ function viewSettings() {
       <p><button class="btn" data-act="connect">Conectar y sincronizar</button></p>`}
       <p class="muted small">Un bot por dispositivo: si dos aparatos sincronizan con el mismo bot, se roban las canciones nuevas. Crea un bot para cada uno y hazlos administradores del mismo canal.</p>
     </div>
+    <div class="card"><h2>Descargas fiables con tu relay propio (gratis)</h2>
+      <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión. No es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible, verificada por bytes, guardada offline y con portada incrustada real. Tu token solo va a Telegram y a tu worker; nunca uses el de otra persona.</p>
+      <ol class="guide">
+        <li>Toca <strong>«Copiar código del relay»</strong>.</li>
+        <li>Abre <a href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">dash.cloudflare.com</a> y entra o crea tu cuenta gratuita.</li>
+        <li>Ve a <strong>Workers &amp; Pages → Create → Worker</strong>, ponle un nombre (p. ej. <code>musicp3-relay</code>) y pulsa <strong>Deploy</strong>.</li>
+        <li>Pulsa <strong>Edit code</strong>, borra lo que haya, pega el código copiado y pulsa <strong>Deploy</strong> otra vez.</li>
+        <li>Copia la dirección que te da Cloudflare, tipo <code>https://musicp3-relay.tu-cuenta.workers.dev</code>, pégala aquí abajo y pulsa <strong>«Probar y guardar relay»</strong>.</li>
+      </ol>
+      <div class="row"><button class="btn" data-act="relay-copy">Copiar código del relay</button>
+      <a class="btn secondary" href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">Abrir Cloudflare</a></div>
+      <label for="proxy-input">URL de tu relay (workers.dev)</label>
+      <input type="url" id="proxy-input" autocomplete="off" placeholder="https://musicp3-relay.tu-cuenta.workers.dev" value="${esc(S.settings.proxyUrl || "")}">
+      <div class="row row-mt"><button class="btn" data-act="proxy-save">Probar y guardar relay</button>
+      <button class="btn secondary" data-act="relay-test">Solo probar</button>
+      <button class="btn secondary" data-act="proxy-clear">Quitar relay</button></div>
+      <p class="${(S.relayTestOnlyStatus || S.settings.relayStatus || "").startsWith("ok") ? "ok" : "muted"} small" id="relay-status" aria-live="polite">${esc(S.relayTestOnlyStatus || S.settings.relayStatus ||
+        (L.validProxyUrl(S.settings.proxyUrl) ? "Relay guardado. «Solo probar» comprueba la dirección escrita sin cambiar el relay guardado." :
+        "Sin relay: descarga opaca de Safari, intento no fiable."))}</p></div>
     <div class="card"><h2>Apariencia</h2><p class="muted small">Fondo negro siempre; el color de los detalles lo eliges tú. Toca un color:</p>
       <div class="swatches">${ACCENTS.map(([name, hex, cls]) =>
         `<button class="swatch ${cls} ${S.settings.accent === hex ? "active" : ""}"
@@ -2529,6 +2648,11 @@ function viewSettings() {
       <div class="accent-preview"><button class="btn small" type="button">Botón de ejemplo</button>
         <span class="accent-preview-text">Texto de detalle</span>
         <span class="muted small">y texto secundario sobre negro</span></div></div>
+    <div class="card"><h2>Descargas sin conexión</h2>
+      <p class="muted small">${downloadedCount} canción(es) guardadas en este dispositivo. ${storageText}</p>
+      <button class="btn secondary" data-act="downloads-clear" ${downloadedCount ? "" : "disabled"}>Borrar solo las descargas</button>
+      <p class="muted small">No borra biblioteca, listas, letras ni portadas. Podrás descargarlas otra vez desde Telegram.</p>
+    </div>
     <div class="card"><h2>Portadas, artistas y letras</h2>
       <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes (iTunes no funciona dentro de iOS: redirige a su app). Nunca la miniatura de Telegram. Ojo, honesto: Telegram no deja leer los bytes de tu archivo desde el navegador (CORS), así que sin proxy propio la incrustada queda pendiente y manda la externa; con tu proxy se extrae de verdad. MusicHoarders no deja automatizar su buscador: ábrelo prellenado desde el menú y sube la elegida como manual. Letras de LRCLIB.</p>
       ${(() => { const a = L.artworkStats(S.tracks); return `<div class="stats">
@@ -2550,31 +2674,9 @@ function viewSettings() {
         "Fotos de artista: " + S.artistPhotoStats.deezer + " Deezer · " + S.artistPhotoStats.manual +
         " manuales · " + S.artistPhotoStats.missing + " sin foto exacta de " + S.artistPhotoStats.total + "." :
         "Fotos de perfil de artista desde Deezer (principales y featuring), guardadas sin conexión; la manual manda."}</p>
+      <details class="diag-details"><summary>Diagnóstico de portadas</summary>
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
-      <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></div>
-    <div class="card"><h2>Descargas fiables con tu relay propio (gratis)</h2>
-      <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión. No es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible, verificada por bytes, guardada offline y con portada incrustada real. Tu token solo va a Telegram y a tu worker; nunca uses el de otra persona.</p>
-      <ol class="guide">
-        <li>Toca <strong>«Copiar código del relay»</strong>.</li>
-        <li>Abre <a href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">dash.cloudflare.com</a> y entra o crea tu cuenta gratuita.</li>
-        <li>Ve a <strong>Workers &amp; Pages → Create → Worker</strong>, ponle un nombre (p. ej. <code>musicp3-relay</code>) y pulsa <strong>Deploy</strong>.</li>
-        <li>Pulsa <strong>Edit code</strong>, borra lo que haya, pega el código copiado y pulsa <strong>Deploy</strong> otra vez.</li>
-        <li>Copia la dirección que te da Cloudflare, tipo <code>https://musicp3-relay.tu-cuenta.workers.dev</code>, pégala aquí abajo y pulsa <strong>«Probar y guardar relay»</strong>.</li>
-      </ol>
-      <div class="row"><button class="btn" data-act="relay-copy">Copiar código del relay</button>
-      <a class="btn secondary" href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">Abrir Cloudflare</a></div>
-      <label for="proxy-input">URL de tu relay (workers.dev)</label>
-      <input type="url" id="proxy-input" autocomplete="off" placeholder="https://musicp3-relay.tu-cuenta.workers.dev" value="${esc(S.settings.proxyUrl || "")}">
-      <div class="row row-mt"><button class="btn" data-act="proxy-save">Probar y guardar relay</button>
-      <button class="btn secondary" data-act="relay-test">Solo probar</button>
-      <button class="btn secondary" data-act="proxy-clear">Quitar relay</button></div>
-      <p class="${S.settings.relayStatus && S.settings.relayStatus.startsWith("ok") ? "ok" : "muted"} small" id="relay-status" aria-live="polite">${esc(S.settings.relayStatus ||
-        (L.validProxyUrl(S.settings.proxyUrl) ? "Relay guardado, aún sin probar en esta versión: pulsa «Solo probar»." :
-        "Sin relay: descarga opaca de Safari, intento no fiable."))}</p></div>
-    <div class="card"><h2>Diagnóstico de descarga</h2>
-      <p class="muted small">Si una descarga falla, copia esto y pásalo tal cual. No lleva token ni enlaces.</p>
-      <pre class="diag" id="download-diagnostic">${esc(L.diagnosticText(S.lastPlaybackDiagnostic || S.lastDownloadDiagnostic))}</pre>
-      <div class="row"><button class="btn secondary" data-act="copy-diagnostic">Copiar diagnóstico</button></div></div>
+      <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></details></div>
     <div class="card"><h2>Copia de seguridad</h2>
       <p class="muted small">Exporta biblioteca, favoritas, listas y ajustes. <strong>El token no va incluido</strong> salvo que lo pidas expresamente.</p>
       <label class="small"><input type="checkbox" id="export-token"> Incluir también el token (trátalo como una contraseña)</label>
@@ -2583,21 +2685,57 @@ function viewSettings() {
         <label class="btn secondary btn-label">Importar copia
           <input type="file" accept="application/json" data-act-file="import" hidden></label>
       </div></div>
+    <div class="card"><details class="diag-details"><summary><strong>Diagnóstico de descarga</strong></summary>
+      <p class="muted small">Si una descarga falla, copia esto y pásalo tal cual. No lleva token ni enlaces.</p>
+      <pre class="diag" id="download-diagnostic">${esc(L.diagnosticText(S.lastPlaybackDiagnostic || S.lastDownloadDiagnostic))}</pre>
+      <div class="row"><button class="btn secondary" data-act="copy-diagnostic">Copiar diagnóstico</button></div></details></div>
     <div class="card"><h2>Borrar datos locales</h2>
       <p class="muted small">Borra token, biblioteca, descargas, letras y ajustes de <em>este</em> dispositivo. Tu canal de Telegram no se toca.</p>
       <button class="btn danger" data-act="wipe">Borrar todo de este dispositivo</button></div>
-    <p class="muted small">MusicP3 Pages · código abierto (MIT) · sin servidor, sin cuentas, sin rastreo.
+    <p class="muted small">MusicP3 ${APP_VERSION} · SW ${SW_VERSION} · código abierto (MIT) · sin servidor, sin cuentas, sin rastreo.
     Pega tu token solo en la página oficial de MusicP3.</p>
   </div>`;
+}
+function environmentNotice() {
+  if (CLIENT_ENV.inAppBrowser) return `<div class="warn" role="alert"><strong>Estás en el navegador interno de otra app.</strong>
+    Antes de pegar el token, abre esta página en ${CLIENT_ENV.ios ? "Safari" : "Chrome"} con «Abrir en el navegador»:
+    el almacenamiento interno puede ser distinto y podrías tener que conectar otra vez, cuando la cola de tu bot ya se haya consumido.</div>`;
+  if (CLIENT_ENV.standalone) return `<div class="ok-note" role="status"><strong>Ya estás en la app instalada.</strong>
+    Perfecto: conecta tu bot aquí y los datos quedarán en este icono.</div>`;
+  if (CLIENT_ENV.ios) return `<div class="warn" role="note"><strong>Primero instala el icono y conecta después.</strong>
+    En Safari toca Compartir → <em>Añadir a pantalla de inicio</em>, abre MusicP3 desde ese icono y pega el token allí.
+    Safari y la app instalada pueden guardar los datos por separado.</div>`;
+  if (CLIENT_ENV.android) return `<div class="warn" role="note"><strong>Primero instala el icono y conecta después.</strong>
+    En Chrome usa el menú ⋮ → <em>Instalar app</em> o <em>Añadir a pantalla de inicio</em>, abre MusicP3 desde el icono y pega el token allí.</div>`;
+  return `<div class="warn" role="note"><strong>En PC puedes usarla en el navegador o instalarla como app</strong>
+    desde el icono de instalación de la barra de direcciones. Hazlo antes de pegar el token si vas a usar la app instalada.</div>`;
 }
 function viewOnboarding() {
   return `<div class="wrap hero">
     <span class="sticker">tu cinta · desde Telegram</span>
     <h1>Tu música,<br>sin servidor.</h1>
-    <p>MusicP3 suena desde tu canal privado de Telegram. Pega el token de <strong>tu</strong> bot
-    y tu biblioteca se carga aquí mismo: el token y todos tus datos quedan
-    <strong>solo en este dispositivo</strong>. Nadie más los ve, porque no hay servidor que los reciba.</p>
-    <div class="card"><h2>Conecta tu bot</h2>
+    <p>MusicP3 suena desde tu canal privado de Telegram. Cada persona conecta <strong>su propio bot</strong>:
+    el token y todos los datos quedan <strong>solo en su dispositivo</strong>. Nadie más los ve, porque no hay servidor que los reciba.</p>
+    <div class="row row-my">
+      <button class="btn secondary" data-act="share-app">Compartir MusicP3</button>
+      <button class="btn secondary" data-act="copy-app-link">Copiar enlace</button>
+      ${CLIENT_ENV.standalone ? "" : `<button class="btn secondary" data-act="install-app">Instalar icono primero</button>`}
+    </div>
+    <p class="muted small">El enlace compartido no lleva token, biblioteca ni ajustes: quien lo abra conectará su propio bot.</p>
+    ${environmentNotice()}
+    <div class="card"><h2>Empieza en este orden</h2>
+      <ol class="guide">
+        <li><strong>Abre MusicP3 en ${CLIENT_ENV.ios ? "Safari" : CLIENT_ENV.android ? "Chrome" : "tu navegador"}</strong>, no dentro de Instagram, Telegram u otra app.</li>
+        <li><strong>Instala primero el icono</strong> ${CLIENT_ENV.ios ? "(Compartir → Añadir a pantalla de inicio)" : CLIENT_ENV.android ? "(menú ⋮ → Instalar app)" : "(icono de instalación del navegador, opcional)"} y abre MusicP3 desde ahí.</li>
+        <li><strong>Crea tu bot y tu canal:</strong> en Telegram habla con <strong>@BotFather</strong>, envía <code>/newbot</code>, crea un <strong>canal privado</strong> y añade el bot como <strong>administrador</strong>.</li>
+        <li><strong>Sube o reenvía tu música al canal</strong> después de hacer administrador al bot. Cada archivo debe pesar <strong>20 MB o menos</strong>.</li>
+        <li><strong>Pega el token aquí</strong>, ya dentro del icono instalado.</li>
+        <li><strong>Relay propio (opcional, recomendado para descargas):</strong> después de conectar, en Ajustes podrás crear gratis tu relay de Cloudflare. Sin relay la música suena en streaming, pero en iPhone la descarga sin conexión puede no ser fiable.</li>
+      </ol>
+      <p class="muted small">¿Varios dispositivos? Un bot por dispositivo, todos administradores del mismo canal:
+      si comparten bot, se roban las canciones nuevas al sincronizar.</p>
+    </div>
+    <div class="card"><h2>Paso final: conecta tu bot</h2>
       <label for="token-input">Token de tu bot de Telegram</label>
       <input type="password" id="token-input" autocomplete="off" placeholder="123456789:AA…">
       <p id="connect-error" class="error small" hidden></p>
@@ -2610,16 +2748,14 @@ function viewOnboarding() {
           <input type="file" accept="application/json" data-act-file="import" hidden></label>
       </p>
     </div>
-    <div class="card"><h2>¿Aún no tienes bot? En 3 minutos</h2>
-      <ol class="guide">
-        <li>En Telegram, habla con <strong>@BotFather</strong> y envía <code>/newbot</code>. Ponle nombre y un usuario acabado en <code>bot</code>. Te dará el token.</li>
-        <li>Crea un <strong>canal privado</strong> y añade tu bot como <strong>administrador</strong>.</li>
-        <li>Sube o <strong>reenvía tu música al canal</strong>. Ojo: el bot solo ve mensajes que lleguen después de ser administrador, así que la música que ya estuviera hay que reenviarla una vez.</li>
-        <li>Cada archivo debe pesar <strong>20 MB o menos</strong> (MP3/AAC van perfectos).</li>
-        <li>Vuelve aquí, pega el token y a escuchar. En el iPhone: Safari → Compartir → <em>Añadir a pantalla de inicio</em> para tener tu icono pequeño.</li>
-      </ol>
-      <p class="muted small">¿Varios dispositivos? Un bot por dispositivo, todos administradores del mismo canal:
-      si comparten bot, se roban las canciones nuevas al sincronizar.</p>
+    <div class="card"><h2>Descargas fiables: tu relay propio</h2>
+      <p class="muted">Es opcional para escuchar, pero recomendado si quieres descargar para sin conexión, sobre todo en iPhone.
+      Se crea gratis en tu cuenta de Cloudflare y solo tú debes usarlo: tu token pasará por tu relay y Telegram, nunca por el de otra persona.</p>
+      <div class="row">
+        <button class="btn secondary" data-act="relay-copy">Copiar código del relay</button>
+        <a class="btn secondary" href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">Abrir Cloudflare</a>
+      </div>
+      <p class="muted small">Puedes hacerlo ahora o después de conectar: la guía completa queda en Ajustes → «Descargas fiables con tu relay propio».</p>
     </div>
   </div>`;
 }
@@ -2662,12 +2798,23 @@ function playerView() {
             : "Buscando la letra…"}</p>
          ${lyricState === "loading" ? "" : '<button class="btn small secondary" data-act="lyrics-retry">Reintentar</button>'}</div></div>`;
   } else if (playerTab === "queue") {
-    body = `<div class="queue-list">${S.queue.map((id, i) => {
+    body = `<div class="queue-tools">
+        <label for="queue-playlist-name">Guardar esta cola como lista</label>
+        <div class="row"><input type="text" id="queue-playlist-name" class="flex-input" placeholder="Nombre de la lista">
+        <button class="btn small" data-act="queue-save-playlist">Guardar cola</button></div>
+        <div class="row row-mt">
+          <button class="btn small secondary" data-act="queue-clear">Limpiar cola</button>
+          <span class="muted small">Limpiar conserva la canción actual y quita las demás.</span>
+        </div>
+      </div>
+      <div class="queue-list">${S.queue.map((id, i) => {
       const q = trackById(id); if (!q) return "";
       return `<div class="track-row ${i === S.qIndex ? "playing" : ""}">${artImg(q)}
-        <span class="meta"><span class="t">${esc(q.title)}</span><span class="s">${esc(q.artist)}</span></span>
+        <span class="meta"><span class="t">${esc(q.title)}${i === S.qIndex ? ' <span class="now-badge">actual</span>' : ""}</span><span class="s">${esc(q.artist)}</span></span>
+        <button class="iconbtn" data-act="queue-up" data-id="${i}" ${i === 0 ? "disabled" : ""} aria-label="Subir ${esc(q.title)} en la cola">${icon("up")}</button>
+        <button class="iconbtn" data-act="queue-down" data-id="${i}" ${i >= S.queue.length - 1 ? "disabled" : ""} aria-label="Bajar ${esc(q.title)} en la cola">${icon("down")}</button>
         <button class="iconbtn" data-act="queue-jump" data-id="${i}" aria-label="Ir a ${esc(q.title)}">${icon("play")}</button>
-        <button class="iconbtn" data-act="queue-remove" data-id="${i}" aria-label="Quitar ${esc(q.title)} de la cola">${icon("close")}</button></div>`;
+        <button class="iconbtn" data-act="queue-remove" data-id="${i}" aria-label="Quitar ${esc(q.title)} de la cola${i === S.qIndex ? " (es la actual: pasará a la siguiente)" : ""}">${icon("close")}</button></div>`;
     }).join("")}</div>`;
   }
   return `<section class="player ${audio.paused ? "paused" : ""}" role="dialog" aria-modal="true" aria-label="Reproductor">
@@ -2706,14 +2853,16 @@ function playerView() {
         </div>
         <div class="tabs" role="tablist" aria-label="Vista del reproductor">
           ${[["cover", "Portada"], ["lyrics", "Letra"], ["queue", "Cola"]].map(([id, name]) =>
-            `<button role="tab" aria-selected="${playerTab === id}" data-act="player-tab" data-id="${id}" class="${playerTab === id ? "active" : ""}">${name}</button>`).join("")}
+            `<button type="button" role="tab" id="player-tab-${id}" aria-selected="${playerTab === id}"
+              aria-controls="player-panel" tabindex="${playerTab === id ? "0" : "-1"}"
+              data-act="player-tab" data-id="${id}" class="${playerTab === id ? "active" : ""}">${name}</button>`).join("")}
         </div>
         <div class="sleep-row">
           <span class="muted small">${icon("clock")} Temporizador:</span>
           ${[15, 30, 60].map((m) => `<button class="btn small secondary" data-act="sleep" data-id="${m}">${m} min</button>`).join("")}
           ${S.sleepUntil ? `<button class="btn small" data-act="sleep" data-id="0">Cancelar (${Math.max(1, Math.round((S.sleepUntil - Date.now()) / 60000))} min)</button>` : ""}
         </div>
-        ${body}
+        <div role="tabpanel" id="player-panel" aria-labelledby="player-tab-${playerTab}">${body}</div>
       </div>
     </div>
   </section>`;
@@ -2963,7 +3112,10 @@ function bind() {
   if (seek) seek.addEventListener("input", () => { audio.currentTime = Number(seek.value); });
   const custom = $("#accent-custom");
   if (custom) custom.addEventListener("input", async () => {
-    S.settings.accent = custom.value; applyAccent(); await kvSet("settings", S.settings);
+    const chosen = custom.value;
+    const safe = L.ensureAccentContrast(chosen);
+    S.settings.accent = safe; applyAccent(); await kvSet("settings", S.settings);
+    if (safe !== chosen.toLowerCase()) toast("Color aclarado un poco para que se vea sobre negro.");
   });
   document.querySelectorAll("[data-act-file]").forEach((input) => {
     input.addEventListener("change", async () => {
@@ -3002,6 +3154,22 @@ document.addEventListener("click", async (ev) => {
     case "back": goBack({ view: S.view, arg: null }); break;
     case "connect": connect(); break;
     case "demo": loadDemo(); break;
+    case "share-app": shareApp(); break;
+    case "copy-app-link": {
+      const url = shareAppUrl();
+      try { await navigator.clipboard.writeText(url); toast("Enlace de MusicP3 copiado. No lleva token ni datos."); }
+      catch { toast("Enlace de MusicP3: " + url); }
+      break; }
+    case "install-app": {
+      if (deferredInstallPrompt) {
+        deferredInstallPrompt.prompt();
+        await deferredInstallPrompt.userChoice.catch(() => null);
+        deferredInstallPrompt = null; render();
+      } else toast(CLIENT_ENV.ios
+        ? "En Safari: Compartir → Añadir a pantalla de inicio."
+        : "Usa el menú del navegador: Instalar app o Añadir a pantalla de inicio.");
+      break; }
+    case "downloads-clear": removeAllDownloads(); break;
     case "sync": syncTelegram(true); break;
     case "enrich": toast("Revisando artistas…"); enrichAll({ forceRetry: true }); break;
     case "artist-photos": searchArtistPhotosAll(); break;
@@ -3025,6 +3193,7 @@ document.addEventListener("click", async (ev) => {
       try {
         const checked = await testRelay(v);
         if (act === "proxy-save") {
+          S.relayTestOnlyStatus = "";
           S.settings.proxyUrl = checked.proxy;
           S.settings.relayStatus = "ok · Relay probado: health, CORS y Range legibles. Descargas fiables activas.";
           S.settings.relayCheckedAt = Date.now();
@@ -3032,18 +3201,22 @@ document.addEventListener("click", async (ev) => {
           toast("Relay probado y guardado. Pasando descargas opacas a legibles…");
           render(); migrateOpaqueToReadable("relay-guardado");
         } else {
-          S.settings.relayStatus = "ok · Relay probado: health, CORS y Range legibles.";
-          S.settings.relayCheckedAt = Date.now(); await kvSet("settings", S.settings);
-          toast("Relay OK: health, CORS y Range funcionan."); render();
+          // «Solo probar» no guarda ni marca como probado el relay guardado.
+          S.relayTestOnlyStatus = "ok · Prueba correcta, pero no guardada: pulsa «Probar y guardar relay» para usar esta dirección.";
+          toast("Prueba OK, sin guardar. Pulsa «Probar y guardar relay» para activarla."); render();
         }
       } catch (e) {
-        S.settings.relayStatus = "error · " + e.message;
-        await kvSet("settings", S.settings).catch(() => {});
+        if (act === "relay-test") S.relayTestOnlyStatus = "error · Prueba sin guardar: " + e.message;
+        else {
+          S.relayTestOnlyStatus = "";
+          S.settings.relayStatus = "error · " + e.message;
+          await kvSet("settings", S.settings).catch(() => {});
+        }
         toast(e.message); render();
       }
       break; }
     case "proxy-clear":
-      S.settings.proxyUrl = ""; S.settings.relayStatus = ""; S.settings.relayCheckedAt = 0;
+      S.settings.proxyUrl = ""; S.settings.relayStatus = ""; S.settings.relayCheckedAt = 0; S.relayTestOnlyStatus = "";
       await kvSet("settings", S.settings);
       toast("Relay quitado: la descarga opaca de Safari no es fiable."); render(); break;
     case "copy-artwork-diagnostic": {
@@ -3124,9 +3297,38 @@ document.addEventListener("click", async (ev) => {
       else { S.queue.push(id); toast("Añadida a la cola."); }
       menuTrackId = null; saveSession(); render(); break;
     case "queue-jump": S.qIndex = Number(id); { const t = current(); if (t) await loadAndPlay(t); } saveSession(); render(); break;
+    case "queue-up": case "queue-down": {
+      const moved = L.queueMove(S.queue, S.qIndex, Number(id), act === "queue-up" ? -1 : 1);
+      S.queue = moved.queue; S.qIndex = moved.qIndex;
+      saveSession(); render(); break; }
+    case "queue-clear": {
+      const cleared = L.clearQueue(S.queue, S.qIndex);
+      S.queue = cleared.queue; S.qIndex = cleared.qIndex;
+      toast(cleared.keptCurrent ? "Cola limpia: se queda solo la canción actual." : "Cola vacía.");
+      saveSession(); render(); break; }
+    case "queue-save-playlist": {
+      if (!S.queue.length) { toast("La cola está vacía."); break; }
+      const input = $("#queue-playlist-name");
+      const name = ((input && input.value) || "").trim() ||
+        "Cola · " + new Date().toLocaleDateString("es-ES");
+      const playlist = { id: "pl-" + Date.now(), name, trackIds: [...S.queue].map(tid) };
+      S.playlists.push(playlist); await putOf("playlists", playlist);
+      toast("Cola guardada como «" + name + "»."); render(); break; }
     case "queue-remove": {
-      const i = Number(id);
-      if (i !== S.qIndex) { S.queue.splice(i, 1); if (i < S.qIndex) S.qIndex--; }
+      const wasPlaying = !audio.paused;
+      const removed = L.queueRemove(S.queue, S.qIndex, Number(id));
+      S.queue = removed.queue; S.qIndex = removed.qIndex;
+      if (removed.removedCurrent) {
+        const nextTrack = removed.nextId ? trackById(removed.nextId) : null;
+        if (nextTrack) {
+          toast("Actual quitada de la cola: sigue «" + nextTrack.title + "».");
+          await loadAndPlay(nextTrack, { autoplay: wasPlaying });
+        } else {
+          audio.pause(); audio.removeAttribute("src"); audio.load();
+          toast("Actual quitada: la cola quedó vacía y la música se detuvo.");
+          if (playerOpen) { playerOpen = false; }
+        }
+      }
       saveSession(); render(); break; }
     case "download": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
       if (t) { toast("Descargando «" + t.title + "»…"); downloadTrack(t).catch((e) => toast(e.message)); } break; }
@@ -3137,9 +3339,30 @@ document.addEventListener("click", async (ev) => {
     case "track-delete": {
       const t = trackById(id);
       if (t && confirm(`¿Quitar «${t.title}» de la biblioteca local? Seguirá en tu canal de Telegram.`)) {
-        S.tracks = S.tracks.filter((x) => x.id !== id);
-        await delOf("tracks", id); await blobDel("audio:" + id); await blobDel("art:" + id); await clearDownloadParts(t); await deleteOpaqueAudio(id);
-        S.downloaded.delete(id); toast("Quitada de este dispositivo.");
+        const wasPlaying = !audio.paused;
+        const cleaned = L.removeTrackReferences(
+          { queue: S.queue, qIndex: S.qIndex, playlists: S.playlists,
+            session: { queue: S.queue, qIndex: S.qIndex, position: audio.currentTime || 0 } }, id);
+        S.tracks = S.tracks.filter((x) => tid(x) !== tid(id));
+        S.queue = cleaned.queue; S.qIndex = cleaned.qIndex; S.playlists = cleaned.playlists;
+        await delOf("tracks", t.id);
+        await Promise.all(cleaned.playlists.map((pl) => putOf("playlists", pl).catch(() => {})));
+        await blobDel("audio:" + tid(id)); await blobDel("art:" + tid(id));
+        await blobDel("art-fallback:" + tid(id)).catch(() => {});
+        await tx("lyrics", "readwrite", (st) => st.delete(t.id)).catch(() => {});
+        await clearDownloadParts(t); await deleteOpaqueAudio(id);
+        S.downloaded.delete(tid(id)); S.downloadedOpaque.delete(tid(id)); S.opaqueCached.delete(tid(id));
+        delete S.opaqueVerified[tid(id)]; clearArtUrl(id);
+        if (cleaned.wasCurrent) {
+          const nextTrack = cleaned.nextId ? trackById(cleaned.nextId) : null;
+          if (nextTrack) await loadAndPlay(nextTrack, { autoplay: wasPlaying });
+          else {
+            audio.pause(); audio.removeAttribute("src"); audio.load();
+            playerOpen = false;
+          }
+        }
+        await kvSet("session", { ...cleaned.session, shuffle: S.shuffle, repeat: S.repeat });
+        toast("Quitada de este dispositivo, de la cola y de tus listas.");
         replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
       }
       break; }
@@ -3167,6 +3390,31 @@ document.addEventListener("click", async (ev) => {
         S.playlists = S.playlists.filter((p) => p.id !== id);
         await delOf("playlists", id); goBack({ view: "playlists", arg: null });
       } break; }
+    case "playlist-rename": {
+      const playlist = S.playlists.find((x) => tid(x) === tid(id));
+      const name = (($("#playlist-name") || {}).value || "").trim();
+      if (!playlist) break;
+      if (!name) { toast("Ponle un nombre a la lista."); break; }
+      playlist.name = name; await putOf("playlists", playlist);
+      toast("Lista renombrada: «" + name + "»."); render(); break; }
+    case "playlist-duplicate": {
+      const playlist = S.playlists.find((x) => tid(x) === tid(id));
+      if (!playlist) break;
+      const copy = L.duplicatePlaylistData(playlist, "pl-" + Date.now());
+      S.playlists.push(copy); await putOf("playlists", copy);
+      toast("Lista duplicada: «" + copy.name + "»."); render(); break; }
+    case "playlist-track-remove": {
+      const index = S.playlists.findIndex((x) => tid(x) === tid(id));
+      if (index < 0) break;
+      S.playlists[index] = L.playlistRemoveTrack(S.playlists[index], el.dataset.track);
+      await putOf("playlists", S.playlists[index]);
+      toast("Quitada solo de esta lista."); render(); break; }
+    case "playlist-track-up": case "playlist-track-down": {
+      const index = S.playlists.findIndex((x) => tid(x) === tid(id));
+      if (index < 0) break;
+      S.playlists[index] = L.playlistMoveTrack(S.playlists[index],
+        Number(el.dataset.index), act === "playlist-track-up" ? -1 : 1);
+      await putOf("playlists", S.playlists[index]); render(); break; }
     case "artist-refresh": {
       const entry = artistKeys().get(id);
       if (entry) { toast("Buscando foto y ficha…"); await enrichArtist(entry, true); render(); }
@@ -3183,6 +3431,37 @@ document.addEventListener("click", async (ev) => {
 document.addEventListener("keydown", (ev) => {
   const target = ev.target;
   const typing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+  if (ev.key === "Tab" && (menuTrackId || playerOpen)) {
+    const dialog = document.querySelector(menuTrackId ? ".menu .sheet" : ".player");
+    const focusable = dialog ? [...dialog.querySelectorAll(
+      'button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+      .filter((el) => !el.hidden && el.offsetParent !== null) : [];
+    if (focusable.length) {
+      const first = focusable[0], last = focusable[focusable.length - 1];
+      if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+      else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+      else if (!dialog.contains(document.activeElement)) { ev.preventDefault(); first.focus(); }
+    }
+    return;
+  }
+  if (target && target.getAttribute && target.getAttribute("role") === "tab" &&
+      ["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) {
+    ev.preventDefault();
+    const tabs = [...document.querySelectorAll('[role="tab"][data-act="player-tab"]')];
+    const at = tabs.indexOf(target);
+    const next = ev.key === "Home" ? tabs[0]
+      : ev.key === "End" ? tabs[tabs.length - 1]
+      : tabs[(at + (ev.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+    if (next) {
+      playerTab = next.dataset.id;
+      if (playerTab === "lyrics") lyricFollow = true;
+      render();
+      const again = document.querySelector("#player-tab-" + playerTab);
+      if (again) again.focus();
+      if (playerTab === "lyrics") highlightLyric(true);
+    }
+    return;
+  }
   if (ev.key === "Escape") {
     if (menuTrackId) closeMenu();
     else if (playerOpen) goBack({ player: false });

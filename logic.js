@@ -1157,7 +1157,131 @@ export default {
     return { method, totalChunks: plan.length, receivedBytes, diagnostic: { ...diag, method, receivedBytes } };
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode };
+  /* ---------- Compartir, entorno y edición de listas/cola ---------- */
+  function detectClientEnvironment(env) {
+    const e = env || {};
+    const ua = String(e.userAgent || "");
+    const platform = String(e.platform || "");
+    const ios = /iPhone|iPad|iPod/i.test(ua) ||
+      (platform === "MacIntel" && Number(e.maxTouchPoints || 0) > 1);
+    const android = /Android/i.test(ua);
+    const inAppBrowser = /(FBAN|FBAV|Instagram|Line\/|Twitter|TikTok|musical_ly|WhatsApp|Telegram|Snapchat|Pinterest|LinkedInApp|GSA\/)/i.test(ua);
+    const standalone = !!(e.standalone || e.displayModeStandalone);
+    return {
+      platform: ios ? "ios" : android ? "android" : "desktop",
+      ios, android, desktop: !ios && !android,
+      standalone, inAppBrowser,
+      installFirst: !standalone,
+    };
+  }
+  function appShareUrl(href) {
+    try {
+      const u = new URL(String(href || ""));
+      u.hash = ""; u.search = "";
+      u.pathname = u.pathname.replace(/\/index\.html$/i, "/");
+      if (!u.pathname.endsWith("/")) u.pathname += "/";
+      return u.href;
+    } catch { return String(href || "").split(/[?#]/)[0]; }
+  }
+  function moveItem(items, index, direction) {
+    const out = [...(items || [])];
+    const i = Number(index), j = i + (Number(direction) < 0 ? -1 : 1);
+    if (!Number.isInteger(i) || i < 0 || i >= out.length || j < 0 || j >= out.length) return out;
+    [out[i], out[j]] = [out[j], out[i]];
+    return out;
+  }
+  function playlistRemoveTrack(playlist, trackId) {
+    const id = normalizeId(trackId);
+    return { ...(playlist || {}), trackIds: ((playlist || {}).trackIds || []).map(normalizeId).filter((x) => x !== id) };
+  }
+  function playlistMoveTrack(playlist, index, direction) {
+    return { ...(playlist || {}), trackIds: moveItem(((playlist || {}).trackIds || []).map(normalizeId), index, direction) };
+  }
+  function duplicatePlaylistData(playlist, newId) {
+    const base = String((playlist || {}).name || "Lista").trim() || "Lista";
+    return { id: String(newId), name: base + " (copia)",
+      trackIds: [...((playlist || {}).trackIds || [])].map(normalizeId) };
+  }
+  function queueMove(queue, qIndex, index, direction) {
+    const ids = (queue || []).map(normalizeId);
+    const i = Number(index), j = i + (Number(direction) < 0 ? -1 : 1);
+    if (!Number.isInteger(i) || i < 0 || i >= ids.length || j < 0 || j >= ids.length)
+      return { queue: ids, qIndex };
+    const out = moveItem(ids, i, direction);
+    let nextIndex = qIndex;
+    if (qIndex === i) nextIndex = j;
+    else if (qIndex === j) nextIndex = i;
+    return { queue: out, qIndex: nextIndex };
+  }
+  function queueRemove(queue, qIndex, index) {
+    const ids = (queue || []).map(normalizeId);
+    const i = Number(index);
+    if (!Number.isInteger(i) || i < 0 || i >= ids.length)
+      return { queue: ids, qIndex, removedCurrent: false, nextId: qIndex >= 0 ? ids[qIndex] || null : null };
+    const removedCurrent = i === qIndex;
+    const out = ids.filter((_, x) => x !== i);
+    let nextIndex = qIndex;
+    if (!out.length) nextIndex = -1;
+    else if (i < qIndex) nextIndex = qIndex - 1;
+    else if (removedCurrent) nextIndex = Math.min(i, out.length - 1);
+    return { queue: out, qIndex: nextIndex, removedCurrent,
+      nextId: nextIndex >= 0 ? out[nextIndex] || null : null };
+  }
+  function clearQueue(queue, qIndex) {
+    const ids = (queue || []).map(normalizeId);
+    if (qIndex < 0 || qIndex >= ids.length) return { queue: [], qIndex: -1, keptCurrent: false };
+    return { queue: [ids[qIndex]], qIndex: 0, keptCurrent: true };
+  }
+  function removeTrackReferences(state, trackId) {
+    const id = normalizeId(trackId), st = state || {};
+    const queue = (st.queue || []).map(normalizeId);
+    const removedIndexes = queue.map((x, i) => x === id ? i : -1).filter((i) => i >= 0);
+    const wasCurrent = st.qIndex >= 0 && queue[st.qIndex] === id;
+    const nextQueue = queue.filter((x) => x !== id);
+    let qIndex = Number.isInteger(st.qIndex) ? st.qIndex : -1;
+    if (!nextQueue.length) qIndex = -1;
+    else if (wasCurrent) qIndex = Math.min(Math.max(0, st.qIndex - removedIndexes.filter((i) => i < st.qIndex).length), nextQueue.length - 1);
+    else qIndex -= removedIndexes.filter((i) => i < qIndex).length;
+    const playlists = (st.playlists || []).map((p) => playlistRemoveTrack(p, id));
+    return { queue: nextQueue, qIndex, playlists, wasCurrent,
+      nextId: qIndex >= 0 ? nextQueue[qIndex] || null : null,
+      session: { ...(st.session || {}), queue: nextQueue, qIndex,
+        position: wasCurrent ? 0 : ((st.session || {}).position || 0) } };
+  }
+  function hexRgb(hex) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+    if (!m) return null;
+    const n = parseInt(m[1], 16);
+    return [n >> 16 & 255, n >> 8 & 255, n & 255];
+  }
+  function relativeLuminance(rgb) {
+    const f = (v) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+    return 0.2126 * f(rgb[0]) + 0.7152 * f(rgb[1]) + 0.0722 * f(rgb[2]);
+  }
+  function ensureAccentContrast(hex, minContrast) {
+    const rgb = hexRgb(hex);
+    if (!rgb) return "#ff7a29";
+    const min = Number(minContrast) || 3.5;
+    const contrastOnBlack = (c) => (relativeLuminance(c) + 0.05) / 0.05;
+    let out = [...rgb];
+    // Sobre fondo negro, un acento casi negro deja botones/foco invisibles:
+    // se aclara conservando el tono hasta un contraste mínimo usable.
+    for (let i = 0; i < 40 && contrastOnBlack(out) < min; i++)
+      out = out.map((v) => Math.round(v + (255 - v) * 0.12));
+    return "#" + out.map((v) => v.toString(16).padStart(2, "0")).join("");
+  }
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!isFinite(n) || n < 0) return "—";
+    if (n < 1024) return Math.round(n) + " B";
+    const units = ["KB", "MB", "GB", "TB"];
+    let value = n / 1024, unit = units[0];
+    for (let i = 1; i < units.length && value >= 1024; i++) { value /= 1024; unit = units[i]; }
+    return (value >= 100 ? Math.round(value) : value.toFixed(1).replace(".", ",")) + " " + unit;
+  }
+
+
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
