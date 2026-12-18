@@ -2234,6 +2234,7 @@ async function loadDemo() {
    de cada pantalla se guarda y se restaura al regresar. */
 let playerOpen = false, playerTab = "cover", lyricLines = [], lyricTrackId = null;
 let lyricState = "idle", lyricLoadKey = "", lyricEls = null, lyricGapEls = null, lyricLastPaint = 0; // idle|loading|ready|missing|error
+let lyricFollow = true, lyricProgrammaticUntil = 0; // seguir la línea actual; el scroll manual lo apaga
 let menuTrackId = null;
 let navStack = [{ view: "home", arg: null, player: false, menu: null, query: "", scroll: 0 }];
 let navIndex = 0;
@@ -2638,7 +2639,6 @@ function playerView() {
   const dur = audio.duration || t.duration || 0;
   let body = "";
   if (playerTab === "lyrics") {
-    const art = S.artUrls.get(tid(t)) || t.artworkUrl || "";
     const gaps = L.lyricGaps(lyricTrackId === t.id ? lyricLines : [], dur);
     const gapAfter = new Map(gaps.map((g) => [g.afterIndex, g]));
     const dots = (g) => `<div class="lyric-gap" data-gap-start="${g.start}" data-gap-end="${g.end}" aria-hidden="true"><span></span><span></span><span></span></div>`;
@@ -2648,15 +2648,15 @@ function playerView() {
         ? l.words.map((w, wi) => `<span class="lyric-word" data-word="${wi}">${esc(w.text)}</span>`).join(" ")
         : esc(l.text || "·");
       return `<button type="button" class="line line-btn" data-act="lyric-seek" data-id="${i}" data-lyric="${i}"
-          aria-label="Ir a ${L.formatTime(l.t)}: ${esc(l.text || "instrumental")}"><span class="line-time">${L.formatTime(l.t)}</span><span class="lyric-text">${words}</span></button>`;
+          aria-label="Ir a este momento: ${esc(l.text || "instrumental")}"><span class="lyric-text">${words}</span></button>`;
     };
     body = lyricTrackId === t.id && lyricLines.length
-      ? `<div class="lyrics-stage">${art ? `<img class="lyrics-bg" src="${esc(art)}" alt="" aria-hidden="true">` : ""}
-          <div class="lyrics-shade" aria-hidden="true"></div>
+      ? `<div class="lyrics-stage">
           <div class="lyrics">${gapAfter.has(-1) ? dots(gapAfter.get(-1)) : ""}${lyricLines.map((l, i) =>
-            lineHtml(l, i) + (gapAfter.has(i) ? dots(gapAfter.get(i)) : "")).join("")}</div></div>
+            lineHtml(l, i) + (gapAfter.has(i) ? dots(gapAfter.get(i)) : "")).join("")}</div>
+          <button type="button" class="lyrics-follow" data-act="lyrics-follow" ${lyricFollow ? "hidden" : ""}>Seguir letra</button></div>
         <p class="muted small lyrics-hint">Toca una línea para saltar a ese momento.</p>`
-      : `<div class="lyrics-stage"><div class="lyrics-shade" aria-hidden="true"></div>
+      : `<div class="lyrics-stage">
           <div class="lyrics"><p class="muted" id="lyrics-status">${lyricState === "missing"
             ? "Sin letra para esta canción."
             : lyricState === "error" ? (navigator.onLine
@@ -2727,7 +2727,7 @@ async function loadLyricsForPlayer(force) {
   // Guarda anti-bucle: render() llama aquí; sin estado terminal, una canción
   // sin letra re-renderizaba sin parar y los toques (Volver/pestañas) se perdían.
   if (same && !force && lyricState !== "idle") return;
-  if (!same) { lyricLines = []; lyricEls = null; lyricGapEls = null; lyricActiveShown = -2; }
+  if (!same) { lyricLines = []; lyricEls = null; lyricGapEls = null; lyricActiveShown = -2; lyricFollow = true; }
   lyricTrackId = t.id; lyricState = "loading";
   const key = t.id + ":" + Date.now() + ":" + Math.random(); lyricLoadKey = key;
   let data = null;
@@ -2742,13 +2742,34 @@ async function loadLyricsForPlayer(force) {
   lyricEls = null; lyricGapEls = null; lyricActiveShown = -2;
   if (playerOpen && playerTab === "lyrics") render(); // una sola vez: estado terminal no relanza
 }
-let lyricManualUntil = 0, lyricActiveShown = -2;
+let lyricActiveShown = -2;
+function setLyricFollow(follow) {
+  lyricFollow = !!follow;
+  const btn = document.querySelector(".lyrics-follow");
+  if (btn) btn.hidden = lyricFollow;
+}
+/* Scroll manual (rueda/dedo/teclas de página) dentro del reproductor en la
+   pestaña Letra: manda el usuario y el auto-seguimiento se apaga hasta que
+   toque una línea, entre de nuevo en Letra o pulse «Seguir letra». El scroll
+   programático (scrollIntoView) no dispara estos gestos, así se distinguen. */
+function lyricManualScroll(ev) {
+  if (!playerOpen || playerTab !== "lyrics" || !lyricFollow) return;
+  const target = ev.target;
+  if (!target || !target.closest || !target.closest(".player")) return;
+  if (target.closest(".lyrics-follow")) return;
+  setLyricFollow(false);
+}
+document.addEventListener("wheel", lyricManualScroll, { passive: true });
+document.addEventListener("touchmove", lyricManualScroll, { passive: true });
+document.addEventListener("keydown", (ev) => {
+  if (["PageDown", "PageUp", "ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) lyricManualScroll(ev);
+});
 function seekToLyric(index) {
   const target = L.lyricSeekTarget(lyricLines, index, audio.duration || (current() || {}).duration);
   if (target == null) return;
   const wasPaused = audio.paused;
   audio.currentTime = target;
-  lyricManualUntil = Date.now() + 6000; // el auto-scroll no pelea con tu toque
+  setLyricFollow(true); // tocar una línea vuelve a seguir la letra
   lyricActiveShown = -2;
   const seek = $("#seek"); if (seek) seek.value = target;
   const cur = $("#t-cur"); if (cur) cur.textContent = L.formatTime(target);
@@ -2779,6 +2800,15 @@ function highlightLyric(force) {
       el.classList.toggle("past", dist < 0);
       el.dataset.dist = String(Math.max(-4, Math.min(4, dist)));
       if (dist === 0) el.setAttribute("aria-current", "true"); else el.removeAttribute("aria-current");
+      if (dist !== 0) {
+        // Una sola línea con relleno: sin limpiar, la anterior (o la última
+        // al volver al principio) conservaba --fill y palabras "sung".
+        const tx = el.querySelector(".lyric-text");
+        if (tx) {
+          tx.style.setProperty("--fill", "0%");
+          tx.querySelectorAll(".lyric-word").forEach((w) => w.classList.remove("sung", "current"));
+        }
+      }
     }
     for (const el of lyricGapEls || []) {
       el.classList.toggle("active", time >= Number(el.dataset.gapStart) && time < Number(el.dataset.gapEnd));
@@ -2795,7 +2825,8 @@ function highlightLyric(force) {
       w.classList.toggle("current", states[wi] === "current");
     });
   }
-  if (changed && active >= 0 && Date.now() > lyricManualUntil && activeEl && activeEl.scrollIntoView) {
+  if (changed && lyricFollow && active >= 0 && activeEl && activeEl.scrollIntoView) {
+    lyricProgrammaticUntil = Date.now() + 500;
     activeEl.scrollIntoView({ block: "center", behavior: "auto" }); // smooth peleaba con el toque en iOS
   }
   lyricActiveShown = active;
@@ -3088,7 +3119,13 @@ document.addEventListener("click", async (ev) => {
       toast(m ? `La música se apaga en ${m} minutos.` : "Temporizador cancelado."); render(); break; }
     case "open-player": if (!ev.target.closest("button")) navigate({ player: true, menu: null }, { focusBack: true, scroll: window.scrollY || 0 }); break;
     case "close-player": goBack({ player: false }); break;
-    case "player-tab": playerTab = id; render(); break;
+    case "player-tab":
+      playerTab = id;
+      if (id === "lyrics") lyricFollow = true;
+      render();
+      if (id === "lyrics") highlightLyric(true);
+      break;
+    case "lyrics-follow": setLyricFollow(true); lyricActiveShown = -2; highlightLyric(true); break;
     case "lyrics-retry": loadLyricsForPlayer(true); break;
     case "lyric-seek": seekToLyric(Number(id)); break;
     case "fav": {

@@ -351,10 +351,8 @@ progress{width:100%;height:10px;accent-color:var(--accent)}
 .lyrics .line{display:block;width:100%;padding:10px 12px;border-radius:12px;min-height:44px}
 .lyrics .line-btn{background:none;border:0;color:var(--muted);font:inherit;font-size:1.08rem;
   text-align:left;cursor:pointer;display:flex;gap:12px;align-items:baseline}
-.lyrics .line-time{color:var(--muted);font-size:.8rem;font-variant-numeric:tabular-nums;flex:0 0 auto;opacity:.75}
 .lyrics .line-btn:active{background:rgba(255,255,255,.09)}
 .lyrics .line.active{background:rgba(255,255,255,.07);color:var(--accent)}
-.lyrics .line.active .line-time{color:var(--accent);opacity:1}
 .lyrics-hint{text-align:center;margin-top:8px}
 @media (hover:hover) and (pointer:fine){
   .lyrics .line-btn:hover{background:rgba(255,255,255,.06);color:var(--text)}
@@ -368,35 +366,31 @@ progress{width:100%;height:10px;accent-color:var(--accent)}
   padding:12px 6px;font-size:1.02rem;text-decoration:none;cursor:pointer;margin:0;font-weight:400}
 .menu .sheet a.item .ic,.menu .sheet label.item .ic{width:24px;height:24px;color:var(--muted)}
 
-/* Arreglo 8: letras enriquecidas tipo Apple Music / Better Lyrics */
-.lyrics-stage{position:relative;isolation:isolate;overflow:hidden;border-radius:24px;
-  border:1px solid rgba(255,255,255,.12);margin:10px auto;max-width:640px;
-  background:radial-gradient(120% 90% at 20% 0%,var(--accent) 0%,#241016 42%,#000 78%)}
-.lyrics-bg{position:absolute;top:0;left:0;width:100%;height:min(70vh,560px);object-fit:cover;
-  filter:blur(20px) saturate(1.35) brightness(.72);opacity:.7;z-index:-2;pointer-events:none}
-.lyrics-shade{position:absolute;inset:0;z-index:-1;pointer-events:none;
-  background:linear-gradient(180deg,rgba(0,0,0,.34),rgba(0,0,0,.58) 45%,rgba(0,0,0,.82)),
-  radial-gradient(90% 60% at 50% 0%,transparent,rgba(0,0,0,.55))}
+/* Letras sobre negro puro (sin portada difuminada), relleno solo en la activa */
+.lyrics-stage{position:relative;overflow:hidden;border-radius:24px;
+  margin:10px auto;max-width:640px;background:#000}
+.lyrics-follow{position:sticky;bottom:14px;float:right;margin:0 14px 14px;z-index:3;
+  min-height:44px;padding:10px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.28);
+  background:rgba(20,20,20,.92);color:#fff;font:inherit;font-weight:800;cursor:pointer}
+.lyrics-follow[hidden]{display:none}
 .lyrics-stage .lyrics{position:relative;max-width:none;margin:0;padding:34px 22px 40px}
 .lyrics .line{transform-origin:left center;transition:opacity .3s ease,color .3s ease}
 .lyrics .line-btn{color:rgba(255,255,255,.58);font-size:clamp(1.18rem,4.6vw,1.55rem);
   font-weight:760;line-height:1.28;letter-spacing:-.015em;padding:13px 10px;align-items:flex-start}
-.lyrics .line-time{margin-top:.42em;color:rgba(255,255,255,.42)}
 .lyrics .line[data-dist="1"],.lyrics .line[data-dist="-1"]{opacity:.72}
 .lyrics .line[data-dist="2"],.lyrics .line[data-dist="-2"]{opacity:.5}
 .lyrics .line[data-dist="3"],.lyrics .line[data-dist="-3"],.lyrics .line[data-dist="4"],.lyrics .line[data-dist="-4"]{opacity:.36}
 .lyrics .line.past{color:rgba(255,255,255,.42)}
 .lyrics .line.active{opacity:1;background:transparent;color:#fff}
-.lyrics .line.active .line-time{color:var(--accent)}
 .lyric-text{--fill:0%;background:linear-gradient(90deg,#fff var(--fill),rgba(255,255,255,.48) var(--fill));
   -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent;
   text-shadow:0 2px 22px rgba(0,0,0,.28)}
 .lyrics .line:not(.active) .lyric-text{background:none;-webkit-text-fill-color:currentColor;color:inherit}
 .lyric-word{transition:opacity .18s ease,color .18s ease,text-shadow .18s ease;opacity:.52}
-.lyric-word.sung{opacity:1}
-.lyric-word.current{opacity:1;text-shadow:0 0 18px rgba(255,255,255,.55)}
+.lyrics .line.active .lyric-word.sung{opacity:1}
+.lyrics .line.active .lyric-word.current{opacity:1;text-shadow:0 0 18px rgba(255,255,255,.55)}
 .lyrics .line.active .lyric-text:has(.lyric-word){background:none;-webkit-text-fill-color:#fff;color:#fff}
-.lyric-gap{pointer-events:none;display:flex;gap:9px;align-items:center;min-height:44px;padding:8px 12px 8px 64px;opacity:.28}
+.lyric-gap{pointer-events:none;display:flex;gap:9px;align-items:center;min-height:44px;padding:8px 12px;opacity:.28}
 .lyric-gap span{width:11px;height:11px;border-radius:50%;background:#fff}
 .lyric-gap.active{opacity:1}
 .lyric-gap.active span{animation:lyric-dot 1.15s ease-in-out infinite}
