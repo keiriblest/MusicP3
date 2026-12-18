@@ -382,10 +382,12 @@
     if (track.artwork === "manual") return "done"; // la manual manda siempre
     if (force) return "check-embedded";
     if (track.artwork === "embedded" || track.embeddedState === "found") return "done";
-    if (track.embeddedRetryAt && now < track.embeddedRetryAt) return "wait";
-    if (track.embeddedState === "missing") {
-      return track.artwork && track.artwork !== "thumb" ? "done" : "external";
-    }
+    const hasExternal = track.artwork === "external" || track.artwork === "itunes" || !!track.artworkUrl;
+    // Si la incrustada falló por red y toca esperar para reintentarla, la
+    // externa provisional NO queda bloqueada: se busca/pinta ya y, cuando la
+    // incrustada llegue, la sustituye.
+    if (track.embeddedRetryAt && now < track.embeddedRetryAt) return hasExternal ? "wait" : "external";
+    if (track.embeddedState === "missing") return hasExternal ? "done" : "external";
     return "check-embedded";
   }
 
@@ -439,10 +441,10 @@
         message: "El enlace de Telegram caducó. Se pide uno nuevo y se reintenta." };
     if (/incompleta|tamaño|bytes/i.test(msg))
       return { kind: "incomplete", retryable: true,
-        message: "La canción llegó incompleta. Se reintenta desde cero." };
+        message: "La canción llegó incompleta. Se reintenta solo el trozo que falta; lo guardado se conserva." };
     // TypeError "Load failed" (Safari) / "Failed to fetch" (Chrome): red/CORS.
     return { kind: "network", retryable: true,
-      message: "La conexión se cortó bajando la canción. Revisa tu red y reinténtalo; no se ha guardado nada a medias." };
+      message: "La conexión se cortó bajando un trozo. Los trozos ya guardados se conservan; revisa tu red y reinténtalo para seguir desde ahí." };
   }
   function downloadBackoffMs(attempt, retryAfterSec) {
     if (retryAfterSec) return Math.min(60000, Math.max(1000, retryAfterSec * 1000));
@@ -502,6 +504,13 @@
       "bytes: " + clean(d.bytes || ""),
       "esperados: " + clean(d.expected || ""),
       "mime: " + clean(d.mime || ""),
+      "método: " + clean(d.method || ""),
+      "trozo: " + clean(d.chunk || ""),
+      "recibidos antes del corte: " + clean(d.receivedBytes || ""),
+      "status: " + clean(d.status || ""),
+      "content-range: " + clean(d.contentRange || ""),
+      "content-type: " + clean(d.contentType || ""),
+      "intento: " + clean(d.attempt || ""),
     ].join("\n");
   }
   function musicHoardersUrl(track) {
@@ -512,31 +521,80 @@
       "&country=es&sources=deezer,tidal,applemusic,itunes,musicbrainz,bandcamp,amazonmusic,discogs,qobuz";
   }
   function artworkStats(tracks) {
-    const out = { embedded: 0, external: 0, manual: 0, missing: 0, failed: 0, pending: 0, total: 0 };
+    const out = { embedded: 0, external: 0, caa: 0, itunes: 0, manual: 0, missing: 0, failed: 0, pending: 0, total: 0 };
     for (const t of tracks || []) {
       out.total++;
       if (t.artwork === "manual") out.manual++;
       else if (t.artwork === "embedded" || t.embeddedState === "found") out.embedded++;
-      else if (t.artwork === "external" || t.artwork === "itunes") out.external++;
+      else if (t.artwork === "external" || t.artwork === "itunes") {
+        out.external++;
+        if (/cover art|musicbrainz/i.test(t.artworkSource || "")) out.caa++;
+        else if (/itunes/i.test(t.artworkSource || "") || t.artwork === "itunes") out.itunes++;
+      }
       else if (t.artworkError) out.failed++;
       else if (t.embeddedState === "missing") out.missing++;
       else out.pending++;
     }
     return out;
   }
+  function cleanCoverText(value) {
+    return normalize(value)
+      .replace(/\b(feat|ft|featuring|con)\b.*$/i, "")
+      .replace(/\((?:[^)]*(?:remaster|live|single|ep|version|edit|explicit|clean)[^)]*)\)/gi, "")
+      .replace(/\[(?:[^\]]*(?:remaster|live|single|ep|version|edit|explicit|clean)[^\]]*)\]/gi, "")
+      .replace(/[^a-z0-9]+/g, " ").trim();
+  }
+  function coverTextScore(candidate, target) {
+    const a = cleanCoverText(candidate), b = cleanCoverText(target);
+    if (!a || !b) return 0;
+    if (a === b) return 50;
+    if (a.includes(b) || b.includes(a)) return 42;
+    const at = new Set(a.split(" ").filter((x) => x.length > 1));
+    const bt = b.split(" ").filter((x) => x.length > 1);
+    if (!at.size || !bt.length) return 0;
+    const hits = bt.filter((x) => at.has(x)).length;
+    return Math.round(40 * hits / Math.max(at.size, bt.length));
+  }
   function pickCoverCandidate(candidates, track) {
-    const artist = normalize(primaryArtist((track && track.artist) || ""));
-    const album = normalize((track && (track.album || track.title)) || "");
+    const artist = primaryArtist((track && track.artist) || "");
+    const targets = [track && track.album, track && track.title].filter(Boolean);
     let best = null, bestScore = -1;
     for (const c of candidates || []) {
-      const ca = normalize(c.artist || ""), ct = normalize(c.title || c.album || "");
-      let score = 0;
-      if (ca && artist && (ca === artist || ca.includes(artist) || artist.includes(ca))) score += 50;
-      if (ct && album && (ct === album || ct.includes(album) || album.includes(ct))) score += 50;
-      score += Math.min(20, (Number(c.score) || 0) / 5);
+      const artistScore = coverTextScore(c.artist || "", artist);
+      const titleScore = Math.max(0, ...targets.map((t) =>
+        Math.max(coverTextScore(c.title || "", t), coverTextScore(c.album || "", t))));
+      // Artista y título/álbum deben coincidir: una portada de otro artista
+      // con el mismo nombre de disco no vale, por alta que sea su nota.
+      if (artistScore < 25 || titleScore < 25) continue;
+      const score = artistScore + titleScore + Math.min(10, (Number(c.score) || 0) / 10);
       if (score > bestScore) { bestScore = score; best = c; }
     }
-    return bestScore >= 50 ? best : null;
+    return best;
+  }
+  function itunesArtworkUrl(url, size) {
+    if (!url) return null;
+    const px = size || 600;
+    const out = String(url)
+      .replace(/\/(?:\d+x\d+)(?:bb)?(?:-\d+)?(?=\.(?:jpg|jpeg|png)(?:\?|$))/i, "/" + px + "x" + px + "bb")
+      .replace(/\/(?:\d+x\d+)(?:bb)?(?:-\d+)?$/i, "/" + px + "x" + px + "bb");
+    return out;
+  }
+  function artworkDiagnosticText(d) {
+    if (!d) return "Sin diagnóstico de portadas todavía.";
+    const clean = (v) => String(v == null ? "" : v).replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot[oculto]")
+      .replace(/https?:\/\/\S+/g, "[url oculta]").slice(0, 400);
+    const c = d.counts || {};
+    return [
+      "MusicP3 diagnóstico de portadas",
+      "fecha: " + clean(d.at || ""),
+      "canción ejemplo: " + clean(d.title || ""),
+      "incrustada: " + clean(d.embedded || ""),
+      "Cover Art Archive: " + clean(d.caa || ""),
+      "iTunes: " + clean(d.itunes || ""),
+      "conteos: incrustadas " + (c.embedded || 0) + " · CAA " + (c.caa || 0) +
+        " · iTunes " + (c.itunes || 0) + " · manuales " + (c.manual || 0) +
+        " · sin portada " + ((c.missing || 0) + (c.pending || 0)) + " · fallidas " + (c.failed || 0),
+    ].join("\n");
   }
   /* Salto de letra: solo líneas con marca de tiempo; clampa a la duración. */
   function lyricSeekTarget(lines, index, duration) {
@@ -552,7 +610,187 @@
     return active;
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, lyricSeekTarget, activeLyricIndex };
+
+  /* ---------- Descarga por trozos reanudable ----------
+     Safari corta fetch de archivos enteros de ~11 MB ("Load failed") aunque
+     el streaming por rangos del reproductor funcione. Se baja en trozos de
+     512 KB guardados uno a uno: si un trozo se corta, se reintenta solo ese
+     trozo y lo ya guardado no se vuelve a bajar. Estrategias en orden:
+     Range con fetch -> Range con XHR (sin preflight de cabecera en algunos
+     Safari) -> GET simple en streaming salvando trozos al pasar. Si el
+     servidor ignora Range y devuelve 200 con el archivo entero, ese mismo
+     cuerpo se trocea y se guarda en una sola pasada, sin bucles. */
+  const DOWNLOAD_CHUNK_BYTES = 512 * 1024;
+  function chunkPlan(total, chunkSize) {
+    const size = chunkSize || DOWNLOAD_CHUNK_BYTES;
+    const plan = [];
+    if (!total || total <= 0) return plan;
+    for (let start = 0, index = 0; start < total; start += size, index++) {
+      const end = Math.min(total, start + size) - 1;
+      plan.push({ index, start, end, length: end - start + 1 });
+    }
+    return plan;
+  }
+  function parseContentRange(value) {
+    const m = String(value || "").match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+    if (!m) return null;
+    return { start: Number(m[1]), end: Number(m[2]), total: m[3] === "*" ? null : Number(m[3]) };
+  }
+  async function bytesFrom(value) {
+    if (!value) return new Uint8Array(0);
+    if (value instanceof Uint8Array) return value;
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (typeof Blob !== "undefined" && value instanceof Blob) return new Uint8Array(await value.arrayBuffer());
+    return new Uint8Array(value);
+  }
+  async function assembleChunks(parts, total, mime) {
+    const blobs = [];
+    let size = 0;
+    for (const part of parts || []) {
+      const blob = part instanceof Blob ? part : new Blob([await bytesFrom(part)]);
+      blobs.push(blob); size += blob.size;
+    }
+    if (total && size !== total) throw new Error("incompleta: ensamblado " + size + " de " + total + " bytes");
+    return new Blob(blobs, { type: mime || "audio/mpeg" });
+  }
+  async function downloadChunked(opts) {
+    const total = Number(opts.total) || 0;
+    const plan = chunkPlan(total, opts.chunkSize);
+    if (!plan.length) throw new Error("incompleta: tamaño desconocido");
+    const done = new Set();
+    const existing = opts.existing || new Map();
+    for (const chunk of plan) {
+      const size = existing instanceof Map ? existing.get(chunk.index) : existing.has && existing.has(chunk.index) ? chunk.length : 0;
+      if (size === chunk.length) done.add(chunk.index);
+    }
+    let receivedBytes = plan.filter((c) => done.has(c.index)).reduce((n, c) => n + c.length, 0);
+    let method = opts.method || "range-fetch";
+    const sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+    const maxAttempts = opts.maxAttempts || 5;
+    const diag = { method, chunk: "", attempt: 0, status: "", contentRange: "", contentType: "", receivedBytes };
+    const report = (chunk, attempt, extra) => {
+      diag.method = method; diag.attempt = attempt || diag.attempt;
+      diag.chunk = chunk ? (chunk.index + 1) + "/" + plan.length : diag.chunk;
+      diag.receivedBytes = receivedBytes;
+      if (extra) Object.assign(diag, extra);
+      if (opts.onProgress) opts.onProgress({ ...diag, doneBytes: receivedBytes, total,
+        pct: Math.min(100, Math.floor(receivedBytes / total * 100)), totalChunks: plan.length });
+      if (opts.onDiagnostic) opts.onDiagnostic({ ...diag });
+    };
+    const savePart = async (chunk, bytes) => {
+      const exact = bytes.length === chunk.length ? bytes : bytes.subarray(0, chunk.length);
+      if (exact.length !== chunk.length) throw new Error("incompleta: trozo " + (chunk.index + 1) + " corto");
+      await opts.savePart(chunk.index, exact);
+      if (!done.has(chunk.index)) { done.add(chunk.index); receivedBytes += chunk.length; }
+      report(chunk, diag.attempt);
+    };
+    const saveWholeBytes = async (bytes) => {
+      for (const chunk of plan) {
+        if (done.has(chunk.index)) continue;
+        if (bytes.length < chunk.end + 1) throw new Error("incompleta: cuerpo entero corto");
+        await savePart(chunk, bytes.subarray(chunk.start, chunk.end + 1));
+      }
+    };
+    const consumeWhole = async (whole, attempt) => {
+      if (whole && whole.bytes) { await saveWholeBytes(await bytesFrom(whole.bytes)); return; }
+      if (!opts.consumeWhole) throw new Error("incompleta: sin lector de cuerpo entero");
+      await opts.consumeWhole({ response: whole && whole.response, plan, done, savePart, report, method, attempt });
+      if (done.size !== plan.length) {
+        const e = new Error("incompleta: faltan trozos tras el cuerpo entero");
+        e.receivedBytes = receivedBytes; throw e;
+      }
+    };
+    const wholeAttempt = async (attempt) => {
+      report(plan.find((c) => !done.has(c.index)), attempt);
+      const whole = await opts.fetchWhole({ method, attempt, plan, done });
+      if (whole && whole.status && whole.status >= 400) {
+        const e = new Error("HTTP " + whole.status); e.code = whole.status; throw e;
+      }
+      diag.status = (whole && whole.status) || 200;
+      diag.contentType = (whole && whole.contentType) || diag.contentType;
+      await consumeWhole(whole, attempt);
+    };
+    report(plan.find((c) => !done.has(c.index)), 0);
+    for (const chunk of plan) {
+      if (done.has(chunk.index)) continue;
+      let lastErr = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        diag.attempt = attempt;
+        try {
+          if (method === "plain-fetch" || method === "plain-xhr") {
+            await wholeAttempt(attempt);
+            break;
+          }
+          const res = await opts.requestPart({ chunk, start: chunk.start, end: chunk.end, method, attempt, total });
+          diag.status = res && res.status; diag.contentRange = (res && res.contentRange) || "";
+          diag.contentType = (res && res.contentType) || diag.contentType;
+          report(chunk, attempt);
+          if (!res || res.status >= 400) {
+            const e = new Error("HTTP " + (res && res.status)); e.code = res && res.status; throw e;
+          }
+          if (res.status === 206) {
+            const range = parseContentRange(res.contentRange);
+            if (!range || range.start !== chunk.start || range.end !== chunk.end ||
+                (range.total && range.total !== total)) {
+              const e = new Error("incompleta: Content-Range no coincide");
+              e.receivedBytes = receivedBytes; throw e;
+            }
+            const bytes = await bytesFrom(res.bytes);
+            if (bytes.length < chunk.length) {
+              const e = new Error("incompleta: trozo corto"); e.receivedBytes = receivedBytes + bytes.length; throw e;
+            }
+            await savePart(chunk, bytes);
+            break;
+          }
+          if (res.status === 200) {
+            // Range ignorado: aprovechar ESTE cuerpo entero en una pasada.
+            if (res.response || res.wholeStream) { await consumeWhole({ response: res.response || res.wholeStream }, attempt); break; }
+            const bytes = await bytesFrom(res.bytes);
+            if (bytes.length >= total - chunk.start) {
+              // Bytes desde el principio o desde este trozo: normalizar.
+              const whole = bytes.length >= total ? bytes : null;
+              if (whole) await saveWholeBytes(whole);
+              else {
+                for (const c of plan.slice(chunk.index)) {
+                  if (!done.has(c.index)) await savePart(c, bytes.subarray(c.start - chunk.start, c.end - chunk.start + 1));
+                }
+              }
+              break;
+            }
+            if (bytes.length >= chunk.length) {
+              await savePart(chunk, bytes);
+              method = "plain-fetch"; // siguientes: una pasada simple, sin repetir prefijos por Range
+              break;
+            }
+            const e = new Error("incompleta: 200 corto"); e.receivedBytes = receivedBytes + bytes.length; throw e;
+          }
+          throw new Error("HTTP " + res.status);
+        } catch (e) {
+          lastErr = e;
+          if (e && e.receivedBytes != null) diag.receivedBytes = e.receivedBytes;
+          report(chunk, attempt);
+          const info = downloadErrorInfo(e);
+          if (!info.retryable) { e.diagnostic = { ...diag }; throw e; }
+          if (method === "range-fetch") { method = "range-xhr"; continue; }
+          if (method === "range-xhr") { method = "plain-fetch"; continue; }
+          if (method === "plain-fetch" && attempt >= 2 && opts.fetchWhole) { method = "plain-xhr"; continue; }
+          if (attempt >= maxAttempts) break;
+          await sleep(downloadBackoffMs(attempt, e && e.retryAfter));
+        }
+      }
+      if (done.size === plan.length) break;
+      if (!done.has(chunk.index)) {
+        const err = lastErr || new Error("incompleta: trozo no descargado");
+        err.diagnostic = { ...diag, method, chunk: (chunk.index + 1) + "/" + plan.length,
+          receivedBytes: diag.receivedBytes != null ? diag.receivedBytes : receivedBytes };
+        throw err;
+      }
+    }
+    return { method, totalChunks: plan.length, receivedBytes, diagnostic: { ...diag, method, receivedBytes } };
+  }
+
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

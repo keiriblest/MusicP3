@@ -94,7 +94,7 @@ const S = {
   settings: { accent: "#ff7a29" }, view: "home", viewArg: null, query: "",
   queue: [], qIndex: -1, shuffle: false, repeat: "off", sleepUntil: 0,
   downloaded: new Set(), downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
-  lastDownloadDiagnostic: null, lastArtworkError: "",
+  lastDownloadDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null,
   syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
 };
 const audio = new Audio();
@@ -135,11 +135,13 @@ async function tg(method, params, timeoutMs) {
     return data.result;
   } finally { clearTimeout(timer); }
 }
-async function tgFileUrl(fileId) {
+async function tgFileInfo(fileId) {
   const f = await tg("getFile", { file_id: fileId });
   const path = String(f.file_path || "").split("/").map(encodeURIComponent).join("/");
-  return "https://api.telegram.org/file/bot" + S.token + "/" + path;
+  return { url: "https://api.telegram.org/file/bot" + S.token + "/" + path,
+    size: Number(f.file_size) || 0, path: f.file_path || "" };
 }
+async function tgFileUrl(fileId) { return (await tgFileInfo(fileId)).url; }
 
 /* Sincroniza novedades del canal. getUpdates consume la cola del bot: por eso
    un bot por dispositivo. Solo se procesan channel_post; el resto se cuenta
@@ -200,7 +202,7 @@ const ART_MAX_BYTES = 8 * 1024 * 1024;
 const artInFlight = new Map();   // id -> Promise (dedupe)
 const artQueue = new Map();      // id -> {track, priority, force}
 let artActive = 0;
-const ART_CONCURRENCY = 3;
+const ART_CONCURRENCY = 2;
 
 async function fetchRange(url, opts) {
   const o = opts || {};
@@ -212,8 +214,8 @@ async function fetchRange(url, opts) {
       : o.start != null ? "bytes=" + o.start + "-" + (o.start + limit - 1)
       : "bytes=0-" + (limit - 1);
     const r = await fetch(url, o.plain
-      ? { signal: ctrl.signal, cache: "no-store" }
-      : { headers: { Range: range }, signal: ctrl.signal, cache: "no-store" });
+      ? { signal: ctrl.signal, cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" }
+      : { headers: { Range: range }, signal: ctrl.signal, cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" });
     if (!r.ok && r.status !== 206) throw new Error("HTTP " + r.status);
     if (!r.body || !r.body.getReader) {
       const buf = await r.arrayBuffer();
@@ -240,17 +242,17 @@ async function fetchRange(url, opts) {
   } finally { clearTimeout(timer); }
 }
 
-async function itunesSearch(term, entity, limit) {
+async function itunesSearch(term, entity, limit, country) {
   const url = "https://itunes.apple.com/search?term=" + encodeURIComponent(term) +
-    "&entity=" + entity + "&limit=" + (limit || 5) + "&country=ES";
+    "&entity=" + entity + "&limit=" + (limit || 5) + "&country=" + (country || "ES") + "&media=music";
   const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 15000);
   try {
-    const r = await fetch(url, { signal: ctrl.signal });
+    const r = await fetch(url, { signal: ctrl.signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
     if (!r.ok) throw new Error("iTunes HTTP " + r.status);
     return (await r.json()).results || [];
   } finally { clearTimeout(timer); }
 }
-const bigArt = (u) => (u ? u.replace(/\/\d+x\d+bb\./, "/1200x1200bb.") : null);
+const bigArt = (u) => L.itunesArtworkUrl(u, 600);
 
 function applyEmbeddedTags(track, tags) {
   if (!tags) return;
@@ -312,138 +314,256 @@ async function readEmbedded(track) {
 
 
 let lastMusicBrainzAt = 0;
-async function musicBrainzCover(track) {
-  const wait = Math.max(0, 1100 - (Date.now() - lastMusicBrainzAt));
-  if (wait) await new Promise((r) => setTimeout(r, wait));
-  lastMusicBrainzAt = Date.now();
-  const artist = L.primaryArtist(track.artist);
-  const album = track.album || track.title;
-  const query = `artist:"${artist.replace(/"/g, "")}" AND release:"${album.replace(/"/g, "")}"`;
-  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 15000);
-  let releases = [];
+let musicBrainzGate = Promise.resolve();
+let musicBrainzPending = 0;
+function musicBrainzWait(maxWaitMs) {
+  // MusicBrainz pide <=1 petición/segundo. Cola global; si la espera es
+  // larga (muchas portadas visibles), se salta CAA esta vez y manda iTunes
+  // provisional, en vez de bloquear toda la cola de portadas minutos.
+  const run = async () => {
+    const wait = Math.max(0, 1100 - (Date.now() - lastMusicBrainzAt));
+    if (wait > (maxWaitMs == null ? 9000 : maxWaitMs)) throw new Error("MusicBrainz en cola; se reintenta luego");
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    lastMusicBrainzAt = Date.now();
+  };
+  if (musicBrainzPending > 8) return Promise.reject(new Error("MusicBrainz en cola; se reintenta luego"));
+  musicBrainzPending++;
+  const job = musicBrainzGate.then(run, run).finally(() => { musicBrainzPending--; });
+  musicBrainzGate = job.catch(() => {});
+  return job;
+}
+async function fetchJson(url, label, timeoutMs) {
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), timeoutMs || 15000);
   try {
-    const r = await fetch("https://musicbrainz.org/ws/2/release/?query=" + encodeURIComponent(query) + "&fmt=json&limit=5",
-      { signal: ctrl.signal, headers: { Accept: "application/json" } });
-    if (!r.ok) throw new Error("MusicBrainz HTTP " + r.status);
-    releases = (await r.json()).releases || [];
+    const r = await fetch(url, { signal: ctrl.signal, credentials: "omit", referrerPolicy: "no-referrer",
+      cache: "no-store", headers: { Accept: "application/json" } });
+    if (!r.ok) throw new Error(label + " HTTP " + r.status);
+    return await r.json();
   } finally { clearTimeout(timer); }
-  const candidates = releases.map((x) => ({ id: x.id, title: x.title, score: x.score,
-    artist: (x["artist-credit"] || []).map((a) => a.name || (a.artist && a.artist.name) || "").join(" "),
-    releaseGroupId: x["release-group"] && x["release-group"].id }));
-  const hit = L.pickCoverCandidate(candidates, track);
-  if (!hit) return null;
-  for (const path of ["release/" + hit.id, hit.releaseGroupId ? "release-group/" + hit.releaseGroupId : null]) {
-    if (!path) continue;
-    const c2 = new AbortController(); const t2 = setTimeout(() => c2.abort(), 20000);
+}
+async function fetchImageBlob(url, label) {
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
+    if (!r.ok) throw new Error(label + " HTTP " + r.status);
+    const blob = await r.blob();
+    if (!blob || blob.size <= 1024) throw new Error(label + " imagen vacía");
+    const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+    if (!L.sniffImageMime(head)) throw new Error(label + " no devolvió una imagen");
+    return blob;
+  } finally { clearTimeout(timer); }
+}
+const lucene = (v) => String(v || "").replace(/["\\]/g, " ").trim();
+async function musicBrainzCover(track, diag) {
+  const artist = L.primaryArtist(track.artist);
+  const queries = [];
+  if (track.album) queries.push({ kind: "release", q: `artist:"${lucene(artist)}" AND release:"${lucene(track.album)}"` });
+  queries.push({ kind: "release", q: `artist:"${lucene(artist)}" AND release:"${lucene(track.title)}"` });
+  queries.push({ kind: "recording", q: `artist:"${lucene(artist)}" AND recording:"${lucene(track.title)}"` });
+  const candidates = [];
+  const seen = new Set();
+  let lastError = null;
+  for (const item of queries) {
     try {
-      const r = await fetch("https://coverartarchive.org/" + path + "/front-1200", { signal: c2.signal });
-      if (r.ok) {
-        const blob = await r.blob();
-        if (blob && blob.size > 1024 && /^image\//i.test(blob.type || "image/jpeg")) return blob;
+      await musicBrainzWait();
+      const data = await fetchJson("https://musicbrainz.org/ws/2/" + item.kind + "/?query=" +
+        encodeURIComponent(item.q) + "&fmt=json&limit=8", "MusicBrainz", 15000);
+      const rows = item.kind === "release" ? (data.releases || []) : (data.recordings || []);
+      for (const row of rows) {
+        const releases = item.kind === "release" ? [row] : (row.releases || []);
+        for (const x of releases) {
+          if (!x.id || seen.has(x.id)) continue;
+          seen.add(x.id);
+          candidates.push({ id: x.id, title: x.title, album: x.title, score: row.score || x.score,
+            artist: (x["artist-credit"] || row["artist-credit"] || [])
+              .map((a) => a.name || (a.artist && a.artist.name) || "").join(" ") || artist,
+            releaseGroupId: x["release-group"] && x["release-group"].id });
+        }
       }
-    } catch {} finally { clearTimeout(t2); }
+      if (L.pickCoverCandidate(candidates, track)) break;
+    } catch (e) { lastError = e; if (/en cola/.test(e.message || "")) break; }
   }
+  const hit = L.pickCoverCandidate(candidates, track);
+  if (!hit) {
+    diag.caa = lastError ? "error: " + (lastError.message || lastError)
+      : "sin coincidencia válida (" + candidates.length + " candidatos)";
+    if (lastError && !/en cola/.test(lastError.message || "")) throw lastError;
+    return null;
+  }
+  const paths = ["release/" + hit.id + "/front-500", "release/" + hit.id + "/front",
+    hit.releaseGroupId ? "release-group/" + hit.releaseGroupId + "/front-500" : null,
+    hit.releaseGroupId ? "release-group/" + hit.releaseGroupId + "/front" : null].filter(Boolean);
+  let lastStatus = "";
+  for (const path of paths) {
+    try {
+      const blob = await fetchImageBlob("https://coverartarchive.org/" + path, "Cover Art Archive");
+      diag.caa = "ok " + path;
+      return { blob, source: "Cover Art Archive", url: "https://coverartarchive.org/" + path };
+    } catch (e) { lastStatus = e.message || String(e); }
+  }
+  diag.caa = "coincidencia sin front: " + lastStatus;
   return null;
 }
-async function externalCover(track) {
-  // MusicHoarders no permite automatizar su API interna (integración oficial:
-  // abrir su web y elegir a mano), así que el automático CORS es
-  // MusicBrainz + Cover Art Archive, y luego iTunes.
-  try {
-    const blob = await musicBrainzCover(track);
-    if (blob) return { blob, source: "MusicBrainz / Cover Art Archive" };
-  } catch (e) { S.lastArtworkError = "MusicBrainz «" + track.title + "»: " + (e && e.message || e); }
-  const res = await itunesSearch(L.primaryArtist(track.artist) + " " + (track.album || track.title), "album", 5)
-    .catch(() => itunesSearch(L.primaryArtist(track.artist) + " " + track.title, "song", 5));
-  const candidates = res.map((r) => ({ title: r.collectionName || r.trackName, artist: r.artistName,
-    score: 80, url: r.artworkUrl100 ? bigArt(r.artworkUrl100) : null, raw: r }));
-  const hit = L.pickCoverCandidate(candidates, track) || (candidates[0] && candidates[0].url ? candidates[0] : null);
-  if (!hit || !hit.url) return null;
-  if (!track.album && hit.raw.collectionName) track.album = hit.raw.collectionName;
-  const r = await fetch(hit.url);
-  if (!r.ok) throw new Error("iTunes portada HTTP " + r.status);
-  const blob = await r.blob();
-  return blob && blob.size > 1024 ? { blob, source: "iTunes", url: hit.url } : null;
+async function itunesCover(track, diag) {
+  const artist = L.primaryArtist(track.artist);
+  const searches = [];
+  if (track.album) searches.push(["album", artist + " " + track.album, "ES"], ["album", artist + " " + track.album, "US"]);
+  searches.push(["song", artist + " " + track.title, "ES"], ["song", artist + " " + track.title, "US"]);
+  if (!track.album) searches.push(["album", artist + " " + track.title, "ES"]);
+  let lastError = null, tried = [];
+  for (const [entity, term, country] of searches) {
+    tried.push(entity + "/" + country);
+    try {
+      const res = await itunesSearch(term, entity, 10, country);
+      const candidates = res.filter((r) => r.artworkUrl100).map((r) => ({
+        title: r.trackName || r.collectionName, album: r.collectionName, artist: r.artistName,
+        score: 80, url: bigArt(r.artworkUrl100), raw: r }));
+      const hit = L.pickCoverCandidate(candidates, track);
+      if (!hit) continue;
+      if (!track.album && hit.raw.collectionName) track.album = hit.raw.collectionName;
+      try {
+        const blob = await fetchImageBlob(hit.url, "iTunes portada");
+        diag.itunes = "ok " + entity + "/" + country;
+        return { blob, source: "iTunes", url: hit.url };
+      } catch (e) {
+        // Si mzstatic bloquea leer el blob, la URL sí se puede pintar (CSP img).
+        diag.itunes = "ok URL " + entity + "/" + country + " (blob: " + (e.message || e) + ")";
+        return { blob: null, source: "iTunes", url: hit.url };
+      }
+    } catch (e) { lastError = e; }
+  }
+  diag.itunes = lastError ? "error: " + (lastError.message || lastError)
+    : "sin coincidencia válida (" + tried.join(", ") + ")";
+  if (lastError) throw lastError;
+  return null;
 }
-async function enrichTrackArtwork(track, force) {
+async function saveExternalCover(track, found) {
+  if (!found || track.artwork === "manual" || track.artwork === "embedded" || track.embeddedState === "found") return false;
+  if (found.blob) await blobSet("art:" + track.id, found.blob);
+  track.artwork = "external"; track.artworkSource = found.source;
+  track.artworkUrl = found.url || null; track.artworkError = "";
+  track.externalCheckedAt = Date.now();
+  S.artUrls.delete(track.id);
+  await putOf("tracks", track);
+  updateArtworkDom(track);
+  const cur = current(); if (cur && cur.id === track.id) updateMediaSession(track);
+  return true;
+}
+async function externalCover(track, diag, onProvisional) {
+  // iTunes suele responder antes: se pinta provisional en cuanto llega.
+  // Cover Art Archive manda sobre iTunes si también encuentra: sustituye.
+  // MusicHoarders no permite automatizar su API interna: solo manual.
+  const itunesP = itunesCover(track, diag)
+    .then(async (found) => { if (found && onProvisional) await onProvisional(found); return found; })
+    .catch((e) => { diag.itunes = diag.itunes || ("error: " + (e.message || e)); return null; });
+  const caaP = musicBrainzCover(track, diag)
+    .catch((e) => { diag.caa = diag.caa || ("error: " + (e.message || e)); return null; });
+  const [caa, itunes] = await Promise.all([caaP, itunesP]);
+  return caa || itunes || null;
+}
+async function saveArtworkDiagnostic(track, diag) {
+  const d = { at: new Date().toISOString(), title: track ? track.title : "",
+    embedded: diag.embedded || "", caa: diag.caa || "", itunes: diag.itunes || "",
+    counts: L.artworkStats(S.tracks) };
+  S.lastArtworkDiagnostic = d;
+  if (track) track.artworkDiag = { embedded: d.embedded, caa: d.caa, itunes: d.itunes, at: d.at };
+  await kvSet("lastArtworkDiagnostic", d).catch(() => {});
+  return d;
+}
+async function enrichTrackArtwork(track, force, opts) {
   if (!track) return false;
-  if (artInFlight.has(track.id) && !force) return artInFlight.get(track.id);
+  const options = opts || {};
+  if (artInFlight.has(track.id) && !force && !options.forceExternal) return artInFlight.get(track.id);
   const job = (async () => {
+    if (track.artwork === "manual") { updateArtworkDom(track); return true; }
+    const diag = { embedded: "", caa: "", itunes: "" };
     const action = L.artworkAction(track, Date.now(), !!force);
-    if (action === "done") {
+    if (action === "done" && !options.forceExternal) {
       const blob = await blobGet("art:" + track.id).catch(() => null);
       if (blob || track.artworkUrl) { updateArtworkDom(track); return true; }
-      // Dice "incrustada" pero el blob no está: hay que volver a leerla.
-      track.embeddedState = null; track.artwork = track.artworkUrl ? "itunes" : null;
-    } else if (action === "wait") return false;
-
-    if (action === "check-embedded" || force) {
+      track.embeddedState = null; if (track.artwork === "embedded") track.artwork = null;
+    }
+    const embeddedDue = !options.externalOnly &&
+      (!!force || action === "check-embedded" || track.embeddedState == null);
+    let embeddedFailed = false;
+    if (embeddedDue) {
       let parsed = null;
       try { parsed = await readEmbedded(track); }
       catch (e) {
+        embeddedFailed = true;
+        diag.embedded = "error: " + (e && e.message || e);
         S.lastArtworkError = "Incrustada «" + track.title + "»: " + (e && e.message || e);
         track.artworkError = S.lastArtworkError;
-        // Red caída/timeout: no es "sin portada". Reintento con pausa;
-        // se queda el marcador, jamás la miniatura de Telegram.
         track.embeddedRetryAt = Date.now() + 2 * 60000;
         await putOf("tracks", track).catch(() => {});
-        hydrateArtwork(document, [track.id]);
-        return false;
+        // NO se devuelve aquí: abajo se busca externa provisional ya.
       }
-      applyEmbeddedTags(track, parsed.tags);
-      if (parsed.state === "found" && parsed.artwork) {
-        const blob = new Blob([parsed.artwork.bytes], { type: parsed.artwork.mime });
-        await blobSet("art:" + track.id, blob);
-        track.artwork = "embedded"; track.embeddedState = "found"; track.artworkError = ""; S.lastArtworkError = "";
-        track.embeddedCheckedAt = Date.now(); track.embeddedRetryAt = 0;
-        track.artworkCheckedAt = Date.now();
-        S.artUrls.delete(track.id);
-        await putOf("tracks", track);
-        updateArtworkDom(track);
-        const cur = current(); if (cur && cur.id === track.id) updateMediaSession(track);
-        return true;
+      if (parsed) {
+        applyEmbeddedTags(track, parsed.tags);
+        if (parsed.state === "found" && parsed.artwork) {
+          const blob = new Blob([parsed.artwork.bytes], { type: parsed.artwork.mime });
+          await blobSet("art:" + track.id, blob);
+          track.artwork = "embedded"; track.artworkSource = ""; track.artworkUrl = null;
+          track.embeddedState = "found"; track.artworkError = ""; S.lastArtworkError = "";
+          track.embeddedCheckedAt = Date.now(); track.embeddedRetryAt = 0;
+          track.artworkCheckedAt = Date.now();
+          diag.embedded = "ok";
+          S.artUrls.delete(track.id);
+          await putOf("tracks", track);
+          await saveArtworkDiagnostic(track, diag);
+          updateArtworkDom(track);
+          const cur = current(); if (cur && cur.id === track.id) updateMediaSession(track);
+          return true;
+        }
+        if (parsed.state === "missing") {
+          track.embeddedState = "missing"; track.embeddedCheckedAt = Date.now(); track.embeddedRetryAt = 0;
+          diag.embedded = "sin foto en el archivo";
+          await putOf("tracks", track).catch(() => {});
+        } else {
+          embeddedFailed = true;
+          diag.embedded = parsed.state + " (faltan bytes de cabecera)";
+          track.embeddedRetryAt = Date.now() + 5 * 60000;
+          await putOf("tracks", track).catch(() => {});
+        }
       }
-      if (parsed.state === "incomplete" || parsed.state === "unknown") {
-        track.embeddedRetryAt = Date.now() + 5 * 60000;
-        await putOf("tracks", track).catch(() => {});
-        hydrateArtwork(document, [track.id]);
-        return false;
-      }
-      // missing de verdad: el archivo no trae foto. Ahora sí, fuera.
-      track.embeddedState = "missing"; track.embeddedCheckedAt = Date.now(); track.embeddedRetryAt = 0;
-      await putOf("tracks", track).catch(() => {});
+    } else {
+      diag.embedded = track.embeddedState === "missing" ? "sin foto en el archivo"
+        : track.embeddedRetryAt && Date.now() < track.embeddedRetryAt ? "esperando reintento" : "sin comprobar";
     }
 
     if (track.source === "demo") { updateArtworkDom(track); return false; }
-    if (track.artwork === "manual") { updateArtworkDom(track); return true; }
-    if (!force && (track.artwork === "external" || track.artwork === "itunes") &&
-        track.artworkCheckedAt && Date.now() - track.artworkCheckedAt < NEG_TTL) {
+    const hasExternal = track.artwork === "external" || track.artwork === "itunes";
+    if (hasExternal && !options.forceExternal && !force &&
+        track.externalCheckedAt && Date.now() - track.externalCheckedAt < NEG_TTL) {
       updateArtworkDom(track); return true;
     }
-    if (!navigator.onLine) return false;
+    if (!navigator.onLine) { await saveArtworkDiagnostic(track, diag); return false; }
     try {
-      const found = await externalCover(track);
-      if (track.artwork === "embedded" || track.artwork === "manual" || track.embeddedState === "found") {
-        updateArtworkDom(track); return true;
+      const found = await externalCover(track, diag, async (provisional) => {
+        await saveExternalCover(track, provisional);
+      });
+      if (found) {
+        await saveExternalCover(track, found);
+        track.artworkCheckedAt = Date.now(); track.artworkRetryAt = 0;
+        if (!embeddedFailed) track.artworkError = "";
+        await putOf("tracks", track);
+        await saveArtworkDiagnostic(track, diag);
+        updateArtworkDom(track);
+        return true;
       }
-      if (found && found.blob) {
-        await blobSet("art:" + track.id, found.blob);
-        track.artwork = "external"; track.artworkSource = found.source;
-        track.artworkUrl = found.url || null; track.artworkError = "";
-        S.artUrls.delete(track.id);
-      } else {
-        track.artworkError = "Sin portada externa para «" + track.title + "»";
-        S.lastArtworkError = track.artworkError;
-      }
-      track.artworkCheckedAt = Date.now(); track.artworkRetryAt = 0;
-      await putOf("tracks", track);
-      updateArtworkDom(track);
-      return !!found;
+      track.artworkError = "Sin portada externa para «" + track.title + "» (CAA: " + diag.caa + "; iTunes: " + diag.itunes + ")";
+      S.lastArtworkError = track.artworkError;
+      track.artworkCheckedAt = Date.now();
+      track.artworkRetryAt = Date.now() + 10 * 60000;
+      await putOf("tracks", track).catch(() => {});
+      await saveArtworkDiagnostic(track, diag);
+      return false;
     } catch (e) {
       S.lastArtworkError = "Externa «" + track.title + "»: " + (e && e.message || e);
       track.artworkError = S.lastArtworkError;
-      track.artworkRetryAt = Date.now() + 10 * 60000; // fallo de red: no cachear
+      track.artworkRetryAt = Date.now() + 10 * 60000;
       await putOf("tracks", track).catch(() => {});
+      await saveArtworkDiagnostic(track, diag);
       return false;
     }
   })();
@@ -455,7 +575,7 @@ async function enrichTrackArtwork(track, force) {
 function enqueueArtwork(track, priority, force) {
   if (!track) return;
   const action = L.artworkAction(track, Date.now(), !!force);
-  if (action === "done" || action === "wait") { updateArtworkDom(track); return; }
+  if ((action === "done" || action === "wait") && !force) { updateArtworkDom(track); return; }
   const prev = artQueue.get(track.id);
   artQueue.set(track.id, {
     track, force: !!(force || (prev && prev.force)),
@@ -464,6 +584,8 @@ function enqueueArtwork(track, priority, force) {
   pumpArtwork();
 }
 function pumpArtwork() {
+  if (typeof explicitDownloadActive !== "undefined" && explicitDownloadActive) return;
+  if (typeof downloadInFlight !== "undefined" && downloadInFlight.size) return;
   while (artActive < ART_CONCURRENCY && artQueue.size && navigator.onLine) {
     let bestId = null, best = null;
     for (const [id, item] of artQueue) {
@@ -580,6 +702,7 @@ async function enrichAll(opts) {
       .sort((a, b) => (b.main.length + b.collab.length) - (a.main.length + a.collab.length));
     // De dos en dos y cediendo el paso a las portadas visibles.
     for (let i = 0; i < artists.length && navigator.onLine; i += 2) {
+      while (explicitDownloadActive || downloadInFlight.size) await new Promise((r) => setTimeout(r, 600));
       await Promise.allSettled(artists.slice(i, i + 2).map((a) => enrichArtist(a)));
       hydrateArtistPhotos(document);
       await new Promise((r) => setTimeout(r, 150));
@@ -620,16 +743,16 @@ async function artUrl(track) {
   if (cached) return cached;
   let url = null;
   const blob = await blobGet("art:" + track.id).catch(() => null);
-  if (blob && blob.size) url = URL.createObjectURL(blob); // incrustada guardada
-  else if (track.embeddedState === "missing" && track.artworkUrl) url = track.artworkUrl;
-  // Sin comprobar o con incrustada pendiente: marcador. Nunca miniatura
-  // de Telegram ni externa que pueda tapar la foto del archivo.
+  if (blob && blob.size) url = URL.createObjectURL(blob); // manual/incrustada/externa guardada
+  else if (track.artworkUrl && (track.artwork === "external" || track.artwork === "itunes" || track.embeddedState === "missing")) url = track.artworkUrl;
+  // Externa provisional visible mientras la incrustada se reintenta; cuando
+  // la incrustada llega, su blob sustituye. Nunca miniatura de Telegram.
   if (url) S.artUrls.set(track.id, url);
   return url;
 }
 function artImg(track, cls) {
   const cached = S.artUrls.get(track.id);
-  const src = cached || (track.embeddedState === "missing" ? track.artworkUrl || "" : "");
+  const src = cached || ((track.artwork === "external" || track.artwork === "itunes" || track.embeddedState === "missing") ? track.artworkUrl || "" : "");
   const initial = esc((track.title || "M").trim().slice(0, 1).toUpperCase() || "M");
   return `<span class="art ${cls || ""}" data-art-track="${esc(track.id)}" aria-hidden="true">` +
     (src ? `<img src="${esc(src)}" alt="" loading="lazy" decoding="async">` : "") +
@@ -723,30 +846,210 @@ async function saveDiagnostic(d) {
   S.lastDownloadDiagnostic = d;
   await kvSet("lastDownloadDiagnostic", d).catch(() => {});
 }
-async function fetchAudioBlob(track, onProgress, stage) {
+/* Descarga por trozos de 512 KB guardados en IndexedDB (part:<id>:<n>).
+   El archivo entero de 11 MB se cortaba en Safari ("Load failed") aunque el
+   streaming funcionara. Ahora: Range fetch -> Range XHR -> GET simple en
+   streaming salvando trozos; si Range se ignora (200), ese cuerpo se trocea
+   en una pasada. Lo guardado se reanuda: reintentar no baja lo ya bajado. */
+const partKey = (id, index) => "part:" + id + ":" + index;
+async function loadDownloadParts(track, total) {
+  const existing = new Map();
+  const keys = await tx("blobs", "readonly", (st) => st.getAllKeys()).catch(() => []);
+  const prefix = "part:" + track.id + ":";
+  for (const key of keys || []) {
+    if (!String(key).startsWith(prefix)) continue;
+    const index = Number(String(key).slice(prefix.length));
+    const blob = await blobGet(key).catch(() => null);
+    if (blob && blob.size) existing.set(index, blob.size);
+  }
+  const meta = await kvGet("download:" + track.id).catch(() => null);
+  if (meta && total && meta.total && meta.total !== total) {
+    await clearDownloadParts(track);
+    return new Map();
+  }
+  return existing;
+}
+async function clearDownloadParts(track) {
+  const keys = await tx("blobs", "readonly", (st) => st.getAllKeys()).catch(() => []);
+  const prefix = "part:" + track.id + ":";
+  for (const key of keys || []) if (String(key).startsWith(prefix)) await blobDel(key).catch(() => {});
+  await kvDel("download:" + track.id).catch(() => {});
+}
+function xhrArrayBuffer(url, range) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", url, true);
+    xhr.responseType = "arraybuffer";
+    xhr.withCredentials = false;
+    xhr.timeout = 90000;
+    if (range) xhr.setRequestHeader("Range", range);
+    xhr.onload = () => resolve({ status: xhr.status, bytes: xhr.response ? new Uint8Array(xhr.response) : new Uint8Array(0),
+      contentRange: xhr.getResponseHeader("content-range") || "",
+      contentType: xhr.getResponseHeader("content-type") || "" });
+    xhr.onerror = () => reject(new TypeError("Load failed"));
+    xhr.ontimeout = () => { const e = new Error("timed out"); e.name = "AbortError"; reject(e); };
+    xhr.send();
+  });
+}
+async function downloadAudioChunked(track, onProgress, stage) {
   stage.name = "getFile";
-  const url = await tgFileUrl(track.fileId);
-  stage.name = "descarga";
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 180000);
-  try {
-    const r = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
-    if (!r.ok) { const e = new Error("HTTP " + r.status); e.code = r.status; throw e; }
-    const mime = (r.headers.get("content-type") || track.mime || "audio/mpeg").split(";")[0];
-    stage.mime = mime;
-    // Camino simple y compatible iOS (blob), con reader solo para progreso
-    // y fallback a blob si Safari lo rompe. Es el mismo para caché y descarga.
-    let blob = await L.readDownloadBlob(r, onProgress);
-    stage.name = "verificación";
-    stage.bytes = blob.size; stage.expected = track.size || Number(r.headers.get("content-length")) || 0;
-    const check = L.verifyDownload(blob.size, stage.expected, mime);
-    if (!check.ok) throw new Error(check.reason);
-    if (!blob.type || /octet-stream/i.test(blob.type)) {
-      blob = new Blob([blob], { type: track.mime || mime || "audio/mpeg" });
+  let info = await tgFileInfo(track.fileId);
+  let url = info.url;
+  const total = info.size || track.size || 0;
+  stage.expected = total;
+  if (!total) throw new Error("incompleta: Telegram no dice el tamaño del archivo");
+  const existing = await loadDownloadParts(track, total);
+  await kvSet("download:" + track.id, { total, chunkSize: L.DOWNLOAD_CHUNK_BYTES, at: Date.now() }).catch(() => {});
+  const renew = async () => { info = await tgFileInfo(track.fileId); url = info.url; };
+  const fetchWithTimeout = async (init) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 90000);
+    try {
+      return await fetch(url, { ...init, signal: ctrl.signal, cache: "no-store",
+        credentials: "omit", referrerPolicy: "no-referrer" });
+    } finally { clearTimeout(timer); }
+  };
+  const requestPart = async ({ start, end, method }) => {
+    const range = "bytes=" + start + "-" + end;
+    for (let renewTry = 0; renewTry < 2; renewTry++) {
+      if (method === "range-xhr") {
+        const res = await xhrArrayBuffer(url, range);
+        if ((res.status === 401 || res.status === 404) && renewTry === 0) { await renew(); continue; }
+        stage.mime = (res.contentType || stage.mime || track.mime || "audio/mpeg").split(";")[0];
+        return res;
+      }
+      const r = await fetchWithTimeout({ headers: { Range: range } });
+      if ((r.status === 401 || r.status === 404) && renewTry === 0) {
+        try { if (r.body) await r.body.cancel(); } catch {}
+        await renew(); continue;
+      }
+      const contentType = r.headers.get("content-type") || "";
+      stage.mime = (contentType || stage.mime || track.mime || "audio/mpeg").split(";")[0];
+      if (r.status === 206) {
+        return { status: 206, bytes: new Uint8Array(await r.arrayBuffer()),
+          contentRange: r.headers.get("content-range") || "", contentType };
+      }
+      if (r.status === 200) {
+        // Range ignorado: no arrayBuffer entero; se trocea en streaming.
+        return { status: 200, response: r, contentRange: r.headers.get("content-range") || "", contentType };
+      }
+      try { if (r.body) await r.body.cancel(); } catch {}
+      return { status: r.status, bytes: new Uint8Array(0), contentRange: "", contentType };
     }
-    onProgress(100);
-    return blob;
-  } finally { clearTimeout(timer); }
+    throw new Error("HTTP 404");
+  };
+  const fetchWhole = async ({ method }) => {
+    for (let renewTry = 0; renewTry < 2; renewTry++) {
+      if (method === "plain-xhr") {
+        const res = await xhrArrayBuffer(url, null);
+        if ((res.status === 401 || res.status === 404) && renewTry === 0) { await renew(); continue; }
+        stage.mime = (res.contentType || stage.mime || track.mime || "audio/mpeg").split(";")[0];
+        return res;
+      }
+      const r = await fetchWithTimeout({});
+      if ((r.status === 401 || r.status === 404) && renewTry === 0) {
+        try { if (r.body) await r.body.cancel(); } catch {}
+        await renew(); continue;
+      }
+      const contentType = r.headers.get("content-type") || "";
+      stage.mime = (contentType || stage.mime || track.mime || "audio/mpeg").split(";")[0];
+      return { status: r.status, response: r, contentType };
+    }
+    throw new Error("HTTP 404");
+  };
+  const consumeWhole = async ({ response, plan, done, savePart }) => {
+    if (!response) throw new Error("incompleta: sin cuerpo");
+    if (!response.body || !response.body.getReader) {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      for (const chunk of plan) {
+        if (!done.has(chunk.index)) await savePart(chunk, bytes.subarray(chunk.start, chunk.end + 1));
+      }
+      return;
+    }
+    const reader = response.body.getReader();
+    let streamPos = 0;              // bytes absolutos recibidos del cuerpo
+    let buffer = new Uint8Array(0); // bytes aún no guardados
+    let bufferStart = 0;            // posición absoluta de buffer[0]
+    const firstMissing = () => plan.find((c) => !done.has(c.index)) || null;
+    const trim = () => {
+      const missing = firstMissing();
+      if (!missing) { buffer = new Uint8Array(0); return; }
+      if (bufferStart < missing.start) {
+        const drop = Math.min(buffer.length, missing.start - bufferStart);
+        buffer = buffer.subarray(drop); bufferStart += drop;
+      }
+    };
+    const flush = async () => {
+      for (;;) {
+        trim();
+        const chunk = firstMissing();
+        if (!chunk) return;
+        if (bufferStart > chunk.start) return; // hueco: no debería pasar en un cuerpo entero
+        if (bufferStart + buffer.length < chunk.end + 1) return;
+        const offset = chunk.start - bufferStart;
+        await savePart(chunk, buffer.subarray(offset, offset + chunk.length));
+      }
+    };
+    try {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) break;
+        const value = part.value;
+        if (!buffer.length) bufferStart = streamPos;
+        const merged = new Uint8Array(buffer.length + value.byteLength);
+        merged.set(buffer); merged.set(value, buffer.length);
+        buffer = merged;
+        streamPos += value.byteLength;
+        stage.receivedBytes = streamPos;
+        await flush();
+        if (done.size === plan.length) { try { await reader.cancel(); } catch {} break; }
+      }
+    } catch (e) {
+      e.receivedBytes = streamPos;
+      throw e;
+    }
+    await flush();
+    if (done.size !== plan.length) {
+      const e = new Error("incompleta: el cuerpo entero se cortó");
+      e.receivedBytes = streamPos;
+      throw e;
+    }
+  };
+  stage.name = "descarga por trozos";
+  const result = await L.downloadChunked({
+    total, chunkSize: L.DOWNLOAD_CHUNK_BYTES, existing,
+    savePart: async (index, bytes) => {
+      await blobSet(partKey(track.id, index), new Blob([bytes], { type: stage.mime || track.mime || "audio/mpeg" }));
+    },
+    requestPart, fetchWhole, consumeWhole,
+    onProgress: (d) => {
+      Object.assign(stage, { method: d.method, chunk: d.chunk, attempt: d.attempt,
+        status: d.status, contentRange: d.contentRange, contentType: d.contentType,
+        receivedBytes: d.receivedBytes, bytes: d.doneBytes });
+      onProgress(d.pct, d);
+    },
+    onDiagnostic: (d) => Object.assign(stage, { method: d.method, chunk: d.chunk,
+      attempt: d.attempt, status: d.status, contentRange: d.contentRange,
+      contentType: d.contentType, receivedBytes: d.receivedBytes }),
+  });
+  Object.assign(stage, result.diagnostic || {});
+  stage.name = "ensamblado";
+  const plan = L.chunkPlan(total, L.DOWNLOAD_CHUNK_BYTES);
+  const parts = [];
+  for (const chunk of plan) {
+    const part = await blobGet(partKey(track.id, chunk.index)).catch(() => null);
+    if (!part || part.size !== chunk.length) throw new Error("incompleta: falta el trozo " + (chunk.index + 1));
+    parts.push(part);
+  }
+  let blob = await L.assembleChunks(parts, total, stage.mime || track.mime || "audio/mpeg");
+  stage.name = "verificación";
+  stage.bytes = blob.size; stage.expected = total;
+  const check = L.verifyDownload(blob.size, total, stage.mime);
+  if (!check.ok) throw new Error(check.reason);
+  if (!blob.type || /octet-stream/i.test(blob.type)) {
+    blob = new Blob([blob], { type: track.mime || stage.mime || "audio/mpeg" });
+  }
+  return blob;
 }
 async function finishDownloadExtras(track) {
   // Best-effort DESPUÉS de marcar descargada: jamás tumba la descarga.
@@ -755,14 +1058,16 @@ async function finishDownloadExtras(track) {
   render();
 }
 async function downloadTrackInner(track, silent) {
-  const stage = { name: "caché local", bytes: 0, expected: track.size || 0, mime: track.mime || "" };
-  // Si ya suena sin conexión, ya está: reconocerla sin tocar la red.
+  const stage = { name: "caché local", bytes: 0, expected: track.size || 0, mime: track.mime || "",
+    method: "", chunk: "", receivedBytes: "", status: "", contentRange: "", contentType: "", attempt: "" };
   const existing = await blobGet("audio:" + track.id).catch(() => null);
   if (existing && existing.size > 1024) {
     S.downloaded.add(track.id);
+    await clearDownloadParts(track);
     await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "caché local",
       result: "ya estaba guardada; marcada descargada sin red", code: "cache-hit",
-      bytes: existing.size, expected: track.size || "", mime: existing.type || track.mime || "" });
+      bytes: existing.size, expected: track.size || "", mime: existing.type || track.mime || "",
+      method: "caché local" });
     if (!silent) toast("Ya estaba en tu dispositivo: marcada como descargada.");
     render();
     finishDownloadExtras(track);
@@ -770,36 +1075,48 @@ async function downloadTrackInner(track, silent) {
   }
   if (track.source !== "telegram" || !track.fileId) return false;
   if (!navigator.onLine) throw new Error("Sin conexión: la descarga espera a que vuelva la red.");
-  setDownloadState(track, 0, "Descargando 0%");
+  setDownloadState(track, 0, "Descargando trozos 0%");
   let lastErr = null;
-  for (let attempt = 1; attempt <= 4; attempt++) {
+  // Dos sesiones: la segunda reanuda desde los trozos guardados con getFile nuevo.
+  for (let session = 1; session <= 2; session++) {
     try {
-      const blob = await fetchAudioBlob(track, (pct) =>
-        setDownloadState(track, pct, "Descargando " + pct + "%"), stage);
+      const blob = await downloadAudioChunked(track, (pct, d) =>
+        setDownloadState(track, pct, "Descargando " + pct + "% · trozo " + (d && d.chunk || "")), stage);
       stage.name = "guardado";
       await blobSet("audio:" + track.id, blob);
       const saved = await blobGet("audio:" + track.id).catch(() => null);
       if (!saved || !saved.size) throw new Error("quota: no se pudo guardar en el dispositivo");
-      // Completa en cuanto el AUDIO está guardado. Portada/letra van después.
+      await clearDownloadParts(track);
       S.downloaded.add(track.id);
       setDownloadState(track, null);
       await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "guardado",
-        result: "descargada en el intento " + attempt, code: "ok",
-        bytes: saved.size, expected: stage.expected, mime: saved.type || stage.mime });
+        result: "descargada por trozos en la sesión " + session, code: "ok",
+        bytes: saved.size, expected: stage.expected, mime: saved.type || stage.mime,
+        method: stage.method, chunk: stage.chunk, receivedBytes: stage.receivedBytes,
+        status: stage.status, contentRange: stage.contentRange, contentType: stage.contentType,
+        attempt: stage.attempt });
       if (!silent) toast("Descargada para sin conexión: " + track.title);
       render();
       finishDownloadExtras(track);
       return true;
     } catch (e) {
       lastErr = e;
+      const d = (e && e.diagnostic) || {};
+      Object.assign(stage, { method: d.method || stage.method, chunk: d.chunk || stage.chunk,
+        attempt: d.attempt || stage.attempt, status: d.status || stage.status,
+        contentRange: d.contentRange || stage.contentRange, contentType: d.contentType || stage.contentType,
+        receivedBytes: d.receivedBytes != null ? d.receivedBytes : stage.receivedBytes });
       const info = L.downloadErrorInfo(e);
       await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: stage.name,
         result: info.message, code: info.kind + (e && e.code ? "/" + e.code : ""),
         detail: String((e && e.name) || "") + " " + String((e && e.message) || e),
-        bytes: stage.bytes, expected: stage.expected, mime: stage.mime });
-      if (!info.retryable || attempt === 4 || !navigator.onLine) break;
-      setDownloadState(track, 0, "Reintentando (" + (attempt + 1) + "/4)…");
-      await new Promise((r) => setTimeout(r, L.downloadBackoffMs(attempt, e.retryAfter)));
+        bytes: stage.bytes, expected: stage.expected, mime: stage.mime,
+        method: stage.method, chunk: stage.chunk, receivedBytes: stage.receivedBytes,
+        status: stage.status, contentRange: stage.contentRange, contentType: stage.contentType,
+        attempt: stage.attempt });
+      if (!info.retryable || session === 2 || !navigator.onLine) break;
+      setDownloadState(track, 0, "Reanudando desde los trozos guardados…");
+      await new Promise((r) => setTimeout(r, 1200));
     }
   }
   setDownloadState(track, null);
@@ -816,7 +1133,8 @@ function downloadTrack(track, silent) {
     if (wasExplicit) explicitDownloadActive = true;
     try { return await downloadTrackInner(track, silent); }
     finally {
-      if (wasExplicit) { explicitDownloadActive = false; pumpArtwork(); }
+      if (wasExplicit) explicitDownloadActive = false;
+      setTimeout(() => pumpArtwork(), 0);
     }
   });
   // La cadena sigue aunque esta falle: una descarga mala no bloquea las demás.
@@ -847,7 +1165,7 @@ async function downloadMany(ids, label) {
   render();
 }
 async function removeDownload(track) {
-  await blobDel("audio:" + track.id); S.downloaded.delete(track.id);
+  await blobDel("audio:" + track.id); await clearDownloadParts(track); S.downloaded.delete(track.id);
   toast("Descarga eliminada de este dispositivo."); render();
 }
 function preloadNext() {
@@ -1263,18 +1581,22 @@ function viewSettings() {
         <span class="accent-preview-text">Texto de detalle</span>
         <span class="muted small">y texto secundario sobre negro</span></div></div>
     <div class="card"><h2>Portadas, artistas y letras</h2>
-      <p class="muted small">La portada es la foto incrustada en tu archivo, siempre. Nunca la miniatura de Telegram. Si el archivo no trae foto, se busca en MusicBrainz/Cover Art Archive y luego iTunes. MusicHoarders no deja automatizar su buscador: desde el menú de cada canción puedes abrirlo prellenado, elegir una portada y subirla como manual (la manual manda). Artistas desde Apple Music/iTunes, sin Wikipedia. Letras de LRCLIB.</p>
+      <p class="muted small">Orden de portada: manual, foto incrustada en tu archivo, Cover Art Archive y iTunes. Nunca la miniatura de Telegram. Si la incrustada falla por red, la externa se pinta provisional y la incrustada la sustituye cuando llegue. MusicHoarders no deja automatizar su buscador: desde el menú de cada canción puedes abrirlo prellenado y subir la elegida como manual. Artistas desde Apple Music/iTunes, sin Wikipedia. Letras de LRCLIB.</p>
       ${(() => { const a = L.artworkStats(S.tracks); return `<div class="stats">
         <div class="stat"><div class="n">${a.embedded}</div><div class="l">incrustadas</div></div>
-        <div class="stat"><div class="n">${a.external}</div><div class="l">externas</div></div>
+        <div class="stat"><div class="n">${a.caa}</div><div class="l">Cover Art Archive</div></div>
+        <div class="stat"><div class="n">${a.itunes}</div><div class="l">iTunes</div></div>
         <div class="stat"><div class="n">${a.manual}</div><div class="l">manuales</div></div>
         <div class="stat"><div class="n">${a.missing + a.pending}</div><div class="l">sin portada</div></div>
         <div class="stat"><div class="n">${a.failed}</div><div class="l">fallidas</div></div></div>`; })()}
       ${S.lastArtworkError ? `<p class="error small">Último fallo de portada: ${esc(S.lastArtworkError)}</p>` : ""}
       <div class="row row-mt"><button class="btn secondary" data-act="artwork-reprocess">Rehacer portadas desde los archivos</button>
+      <button class="btn secondary" data-act="artwork-external">Buscar portadas en iTunes y Cover Art Archive</button>
       <button class="btn secondary" data-act="enrich">Revisar artistas</button>
       <button class="btn secondary" data-act="demo">Cargar demo</button></div>
-      <p class="muted small" id="artwork-progress" aria-live="polite"></p></div>
+      <p class="muted small" id="artwork-progress" aria-live="polite"></p>
+      <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
+      <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></div>
     <div class="card"><h2>Diagnóstico de descarga</h2>
       <p class="muted small">Si una descarga falla, copia esto y pásalo tal cual. No lleva token ni enlaces.</p>
       <pre class="diag" id="download-diagnostic">${esc(L.diagnosticText(S.lastDownloadDiagnostic))}</pre>
@@ -1640,6 +1962,12 @@ document.addEventListener("click", async (ev) => {
     case "sync": syncTelegram(true); break;
     case "enrich": toast("Revisando artistas…"); enrichAll({ forceRetry: true }); break;
     case "artwork-reprocess": reprocessAllArtwork(); break;
+    case "artwork-external": searchExternalArtworkAll(); break;
+    case "copy-artwork-diagnostic": {
+      const text = L.artworkDiagnosticText(S.lastArtworkDiagnostic);
+      try { await navigator.clipboard.writeText(text); toast("Diagnóstico de portadas copiado."); }
+      catch { toast("No se pudo copiar; selecciónalo en Ajustes."); }
+      break; }
     case "copy-diagnostic": {
       const text = L.diagnosticText(S.lastDownloadDiagnostic);
       try { await navigator.clipboard.writeText(text); toast("Diagnóstico copiado."); }
@@ -1720,7 +2048,7 @@ document.addEventListener("click", async (ev) => {
       const t = trackById(id);
       if (t && confirm(`¿Quitar «${t.title}» de la biblioteca local? Seguirá en tu canal de Telegram.`)) {
         S.tracks = S.tracks.filter((x) => x.id !== id);
-        await delOf("tracks", id); await blobDel("audio:" + id); await blobDel("art:" + id);
+        await delOf("tracks", id); await blobDel("audio:" + id); await blobDel("art:" + id); await clearDownloadParts(t);
         S.downloaded.delete(id); toast("Quitada de este dispositivo.");
         replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
       }
@@ -1816,7 +2144,7 @@ async function reprocessAllArtwork() {
   let done = 0, embedded = 0, external = 0, missing = 0, failed = 0;
   const say = () => {
     const el = $("#artwork-progress");
-    const msg = `Portadas: ${done}/${pending.length} revisadas · ${embedded} incrustadas · ${missing} sin foto en el archivo${failed ? " · " + failed + " fallaron (se reintentan solas)" : ""}`;
+    const msg = `Portadas: ${done}/${pending.length} revisadas · ${embedded} incrustadas · ${external} externas (CAA/iTunes) · ${missing} sin foto en el archivo${failed ? " · " + failed + " fallaron (se reintentan solas)" : ""}`;
     if (el) el.textContent = msg;
     return msg;
   };
@@ -1840,14 +2168,48 @@ async function reprocessAllArtwork() {
   render();
 }
 
+/* Busca portada externa (Cover Art Archive + iTunes) para todo lo que no
+   tenga incrustada/manual, con progreso y conteos por fuente. La incrustada
+   sigue reintentándose por su cola y sustituye a la externa si aparece. */
+let searchingExternalArt = false;
+async function searchExternalArtworkAll() {
+  if (searchingExternalArt) { toast("Ya se están buscando portadas externas…"); return; }
+  const pending = S.tracks.filter((t) => t.source === "telegram" && t.artwork !== "embedded" && t.artwork !== "manual");
+  if (!pending.length) { toast("Todas tus portadas ya son incrustadas o manuales."); return; }
+  if (!navigator.onLine) { toast("Sin conexión: las portadas externas esperan a que vuelva la red."); return; }
+  searchingExternalArt = true;
+  let done = 0, caa = 0, itunes = 0, failed = 0;
+  const say = () => {
+    const el = $("#artwork-progress");
+    const msg = `iTunes/Cover Art Archive: ${done}/${pending.length} revisadas · ${caa} de Cover Art Archive · ${itunes} de iTunes${failed ? " · " + failed + " sin portada externa" : ""}`;
+    if (el) el.textContent = msg;
+    return msg;
+  };
+  toast("Buscando portadas en iTunes y Cover Art Archive: 0/" + pending.length + "…");
+  for (let i = 0; i < pending.length; i += 2) {
+    await Promise.all(pending.slice(i, i + 2).map(async (t) => {
+      t.artworkRetryAt = 0;
+      await enrichTrackArtwork(t, false, { externalOnly: true, forceExternal: true }).catch(() => {});
+      done++;
+      if (t.artwork === "external" && /cover art/i.test(t.artworkSource || "")) caa++;
+      else if (t.artwork === "external" || t.artwork === "itunes") itunes++;
+      else failed++;
+    }));
+    if (done % 10 < 2 || done === pending.length) toast(say());
+  }
+  searchingExternalArt = false;
+  toast(say() + ".");
+  render();
+}
+
 /* ---------- Arranque ---------- */
 (async function boot() {
   try {
-    const [token, bot, offset, settings, lastSync, session, diagnostic] = await Promise.all([
-      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"),
+    const [token, bot, offset, settings, lastSync, session, diagnostic, artDiagnostic] = await Promise.all([
+      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"), kvGet("lastArtworkDiagnostic"),
     ]);
     S.token = token || null; S.bot = bot || null; S.offset = offset || 0;
-    S.settings = { ...S.settings, ...(settings || {}) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null;
+    S.settings = { ...S.settings, ...(settings || {}) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null;
     S.tracks = await allOf("tracks");
     S.playlists = await allOf("playlists");
     S.artists = new Map((await allOf("artists")).map((a) => [a.key, a]));
@@ -1865,6 +2227,11 @@ async function reprocessAllArtwork() {
         if (t.artwork === "thumb") t.artwork = null;
         t.embeddedRetryAt = 0; t.artworkRetryAt = 0; migrated = true;
         putOf("tracks", t).catch(() => {});
+      }
+      // Arreglo 4: una espera de reintento de incrustada ya no bloquea la
+      // externa provisional al abrir; ambas se buscan por prioridad visible.
+      if (t.artwork !== "embedded" && t.artwork !== "manual" && t.artworkError) {
+        t.artworkRetryAt = 0;
       }
     }
     if (migrated) setTimeout(() => enrichAll(), 800);
