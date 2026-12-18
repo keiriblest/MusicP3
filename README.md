@@ -180,9 +180,9 @@ server/   Bun. Acciones tipadas (actions.ts), SQLite con Drizzle
           (schema.ts, migrations/) y archivos en disco (blobs).
 ```
 
-La app nació dentro de [Muse](https://muse.ai) como reproductor
-personal y se portó a este proyecto autoalojado sustituyendo las piezas de la
-plataforma (acciones, base de datos y blobs) por equivalentes propios en
+La app nació como reproductor personal y se portó a este proyecto 
+autoalojado sustituyendo las piezas de la plataforma 
+(acciones, base de datos y blobs) por equivalentes propios en
 `server/src/sdk.ts` y `server/src/index.ts`, sin tocar la lógica musical.
 
 ## Contribuir
