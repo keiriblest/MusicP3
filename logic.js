@@ -789,51 +789,87 @@
      Range; sin logs ni almacenamiento. /__musicp3_health prueba CORS/Range
      sin token. Es TU worker: el token solo viaja a Telegram y a él. */
   function relayWorkerCode() {
-    return [
-      "// MusicP3 relay propio (Cloudflare Worker gratuito).",
-      "// Solo reenvía archivos de tu bot de Telegram. Sin logs ni guardado.",
-      "export default {",
-      "  async fetch(request) {",
-      "    const url = new URL(request.url);",
-      "    const cors = {",
-      '      "Access-Control-Allow-Origin": "*",',
-      '      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",',
-      '      "Access-Control-Allow-Headers": "Range, If-Range",',
-      '      "Access-Control-Expose-Headers": "Content-Range, Content-Length, Content-Type, Accept-Ranges, ETag, Last-Modified",',
-      "    };",
-      '    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });',
-      '    if (request.method !== "GET" && request.method !== "HEAD")',
-      '      return new Response("Método no permitido", { status: 405, headers: cors });',
-      '    if (url.pathname === "/__musicp3_health") {',
-      '      const range = request.headers.get("Range") || "";',
-      '      if (/^bytes=0-3$/.test(range)) {',
-      '        return new Response(request.method === "HEAD" ? null : "ok!!", { status: 206, headers: {',
-      '          ...cors, "Content-Type": "text/plain; charset=utf-8",',
-      '          "Content-Range": "bytes 0-3/4", "Content-Length": "4", "Accept-Ranges": "bytes" } });',
-      "      }",
-      '      return new Response(JSON.stringify({ ok: true, app: "musicp3-relay", range: true }), {',
-      '        headers: { ...cors, "Content-Type": "application/json", "Accept-Ranges": "bytes" } });',
-      "    }",
-      "    // Solo /file/bot<token>/<ruta>; cualquier otra cosa, 404.",
-      '    if (!/^\\/file\\/bot\\d+:[A-Za-z0-9_-]+\\/[A-Za-z0-9._~%/-]+$/.test(url.pathname) || url.pathname.includes(".."))',
-      '      return new Response("MusicP3 relay: solo /file/bot…", { status: 404, headers: cors });',
-      '    const headers = {};',
-      '    for (const h of ["Range", "If-Range"]) {',
-      "      const v = request.headers.get(h); if (v) headers[h] = v;",
-      "    }",
-      '    const res = await fetch("https://api.telegram.org" + url.pathname,',
-      "      { method: request.method, headers });",
-      "    const out = new Headers(cors);",
-      '    for (const h of ["content-type", "content-length", "content-range",',
-      '                     "accept-ranges", "etag", "last-modified"]) {',
-      "      const v = res.headers.get(h); if (v) out.set(h, v);",
-      "    }",
-      '    out.set("Cache-Control", "private, no-store");',
-      "    return new Response(res.body, { status: res.status, headers: out });",
-      "  },",
-      "};",
-      "",
-    ].join("\n");
+    // EXACTAMENTE docs/worker.js (test de igualdad byte a byte).
+    // String.raw + worker sin regex ni barras invertidas: copiar/pegar
+    // en Cloudflare no puede perder escapes ni dar SyntaxError.
+    return String.raw`/* MusicP3 — relay propio (Cloudflare Worker gratuito).
+ *
+ * Por qué hace falta para descargas fiables: Telegram no deja leer los
+ * bytes del archivo desde el navegador (CORS). La caché opaca sin relay
+ * puede verificar metadatos y aun así Safari puede no servirla offline.
+ * Con TU worker, la descarga es legible, verificable por bytes, queda como
+ * blob offline y la portada incrustada se extrae de verdad.
+ *
+ * Seguridad: despliega esto en TU cuenta de Cloudflare y pega tu URL
+ * https://….workers.dev en Ajustes de MusicP3. Tu token solo viaja a
+ * Telegram y a tu propio worker. NUNCA uses el worker de otra persona:
+ * vería tu token. Este worker no guarda nada ni registra peticiones.
+ *
+ * Despliegue guiado: MusicP3 → Ajustes → Descargas fiables con tu relay.
+ * O a mano: dash.cloudflare.com → Workers & Pages → Create → Worker →
+ * pega este código → Deploy → copia la URL workers.dev.
+ */
+// MusicP3 relay propio (Cloudflare Worker gratuito).
+// Solo reenvía archivos de tu bot de Telegram. Sin logs ni guardado.
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const cors = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers": "Range, If-Range",
+      "Access-Control-Expose-Headers": "Content-Range, Content-Length, Content-Type, Accept-Ranges, ETag, Last-Modified",
+    };
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    if (request.method !== "GET" && request.method !== "HEAD")
+      return new Response("Método no permitido", { status: 405, headers: cors });
+    if (url.pathname === "/__musicp3_health") {
+      const range = request.headers.get("Range") || "";
+      if (range === "bytes=0-3") {
+        return new Response(request.method === "HEAD" ? null : "ok!!", { status: 206, headers: {
+          ...cors, "Content-Type": "text/plain; charset=utf-8",
+          "Content-Range": "bytes 0-3/4", "Content-Length": "4", "Accept-Ranges": "bytes" } });
+      }
+      return new Response(JSON.stringify({ ok: true, app: "musicp3-relay", range: true }), {
+        headers: { ...cors, "Content-Type": "application/json", "Accept-Ranges": "bytes" } });
+    }
+    // Solo /file/bot<token>/<ruta>; cualquier otra cosa, 404.
+    // Sin expresiones regulares a propósito: al copiar/pegar el código
+    // no hay barras invertidas que puedan perderse y romper la sintaxis.
+    const parts = url.pathname.split("/");
+    const token = parts.length > 3 && parts[2].startsWith("bot") ? parts[2].slice(3) : "";
+    const colon = token.indexOf(":");
+    const botId = colon > 0 ? token.slice(0, colon) : "";
+    const secret = colon > 0 ? token.slice(colon + 1) : "";
+    const filePath = parts.slice(3).join("/");
+    const isDigit = (c) => c >= "0" && c <= "9";
+    const isWord = (c) => isDigit(c) || (c >= "a" && c <= "z") ||
+      (c >= "A" && c <= "Z") || c === "_" || c === "-";
+    const validRoute = parts[0] === "" && parts[1] === "file" &&
+      botId.length > 0 && [...botId].every(isDigit) &&
+      secret.length > 0 && [...secret].every(isWord) &&
+      filePath.length > 0 && !filePath.includes("..") &&
+      [...filePath].every((c) => isWord(c) || c === "." || c === "~" ||
+        c === "%" || c === "/");
+    if (!validRoute)
+      return new Response("MusicP3 relay: solo /file/bot…", { status: 404, headers: cors });
+    const headers = {};
+    for (const h of ["Range", "If-Range"]) {
+      const v = request.headers.get(h); if (v) headers[h] = v;
+    }
+    const res = await fetch("https://api.telegram.org" + url.pathname,
+      { method: request.method, headers });
+    const out = new Headers(cors);
+    for (const h of ["content-type", "content-length", "content-range",
+                     "accept-ranges", "etag", "last-modified"]) {
+      const v = res.headers.get(h); if (v) out.set(h, v);
+    }
+    out.set("Cache-Control", "private, no-store");
+    return new Response(res.body, { status: res.status, headers: out });
+  },
+};
+
+`;
   }
   /* Proxy propio opcional: solo https en *.workers.dev (CSP lo permite sin
      abrir connect-src a todo internet). Nunca un proxy de terceros. */
