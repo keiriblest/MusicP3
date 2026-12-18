@@ -22,15 +22,60 @@
   }
   function primaryArtist(artist) { return parseArtists(artist)[0] || "Artista desconocido"; }
 
+  /* LRC normal y enriquecido (Better Lyrics / enhanced LRC):
+     [00:12.00]<00:12.00>Hola <00:12.40>mundo. Conserva palabras con su
+     tiempo para resaltar palabra a palabra; sin marcas, línea entera. */
   function parseLrc(text) {
     const lines = [];
+    const stampTime = (m) => Number(m[1]) * 60 + Number(m[2]);
     for (const row of String(text || "").split(/\r?\n/)) {
       const stamps = [...row.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
       if (!stamps.length) continue;
-      const lyric = row.replace(/\[[^\]]*\]/g, "").trim();
-      for (const m of stamps) lines.push({ t: Number(m[1]) * 60 + Number(m[2]), text: lyric });
+      const body = row.replace(/\[[^\]]*\]/g, "");
+      const wordMatches = [...body.matchAll(/<(\d+):(\d+(?:\.\d+)?)>([^<]*)/g)];
+      let words = [];
+      if (wordMatches.length) {
+        words = wordMatches.map((m) => ({ t: stampTime(m), text: m[3].trim() }))
+          .filter((w) => w.text);
+        words.sort((a, b) => a.t - b.t);
+        words.forEach((w, i) => { w.end = words[i + 1] ? words[i + 1].t : null; });
+      }
+      const lyric = body.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+      for (const m of stamps) {
+        const t = stampTime(m);
+        // Si la línea se repite con otro sello, desplaza palabras en bloque.
+        const shift = words.length ? t - words[0].t : 0;
+        const shifted = words.map((w) => ({ t: w.t + shift, end: w.end == null ? null : w.end + shift, text: w.text }));
+        lines.push({ t, text: lyric, words: shifted });
+      }
     }
     return lines.sort((a, b) => a.t - b.t);
+  }
+  function lyricLineProgress(lines, index, time, duration) {
+    const line = lines && lines[index];
+    if (!line || !(line.t >= 0)) return 0;
+    const next = (lines || []).slice(index + 1).find((l) => l.t > line.t);
+    const end = next ? next.t : (duration && isFinite(duration) && duration > line.t ? duration : line.t + 4);
+    if (end <= line.t) return time >= line.t ? 1 : 0;
+    return Math.min(1, Math.max(0, (Number(time || 0) - line.t) / (end - line.t)));
+  }
+  function lyricWordStates(line, time) {
+    return ((line && line.words) || []).map((w) => {
+      if (time < w.t) return "pending";
+      if (w.end != null && time >= w.end) return "sung";
+      return "current";
+    });
+  }
+  /* Huecos largos (intro/instrumental): puntos animados entre líneas. */
+  function lyricGaps(lines, duration, minGap) {
+    const min = minGap || 8, gaps = [], rows = (lines || []).filter((l) => l.t >= 0);
+    if (rows.length && rows[0].t >= min) gaps.push({ afterIndex: -1, start: 0, end: rows[0].t });
+    rows.forEach((l, i) => {
+      const next = rows[i + 1];
+      const end = next ? next.t : (duration && isFinite(duration) ? duration : 0);
+      if (end - l.t >= min + 3) gaps.push({ afterIndex: (lines || []).indexOf(l), start: l.t + 3, end });
+    });
+    return gaps;
   }
 
   /* Clasifica un mensaje de canal. Devuelve {kind, track?|reason}. */
@@ -522,6 +567,12 @@
       "uso almacenamiento: " + clean(d.storageUsage == null ? "" : d.storageUsage),
       "cuota almacenamiento: " + clean(d.storageQuota == null ? "" : d.storageQuota),
       "caché presente tras refresh: " + clean(d.cachePresentAfterRefresh == null ? "" : d.cachePresentAfterRefresh ? "sí" : "no"),
+      "reproducción fuente: " + clean(d.playbackSource || ""),
+      "reproducción online: " + clean(d.playbackOnline == null ? "" : d.playbackOnline ? "sí" : "no"),
+      "MediaError código: " + clean(d.mediaErrorCode == null ? "" : d.mediaErrorCode),
+      "MediaError mensaje: " + clean(d.mediaErrorMessage || ""),
+      "readyState: " + clean(d.readyState == null ? "" : d.readyState),
+      "networkState: " + clean(d.networkState == null ? "" : d.networkState),
     ].join("\n");
   }
   function musicHoardersUrl(track) {
@@ -718,6 +769,71 @@
       staleVerified: [...verified].filter((id) => !opaquePresent.has(id)),
       lostVerified: [...verified].filter((id) => !opaquePresent.has(id)),
     };
+  }
+  /* Deezer artista: coincidencia exacta normalizada (sin homónimos) y
+     foto de perfil grande. Principales y featuring pasan por aquí. */
+  function deezerArtistCandidates(data, name) {
+    const key = normalize(name);
+    return ((data && data.data) || []).map((r) => ({
+      id: r.id, name: r.name || "", fans: Number(r.nb_fan || 0),
+      url: r.picture_xl || r.picture_big || r.picture_medium || r.picture || null,
+      exact: normalize(r.name) === key, raw: r,
+    })).filter((c) => c.url && c.exact).sort((a, b) => b.fans - a.fans);
+  }
+  function deezerArtistSearchUrl(name, callback) {
+    return "https://api.deezer.com/search/artist?q=" + encodeURIComponent(name || "") +
+      "&limit=10&output=jsonp" + (callback ? "&callback=" + encodeURIComponent(callback) : "");
+  }
+  /* Relay propio Cloudflare Worker: código completo para copiar desde
+     Ajustes. Solo reenvía /file/bot<token>/<ruta> a Telegram, con CORS y
+     Range; sin logs ni almacenamiento. /__musicp3_health prueba CORS/Range
+     sin token. Es TU worker: el token solo viaja a Telegram y a él. */
+  function relayWorkerCode() {
+    return [
+      "// MusicP3 relay propio (Cloudflare Worker gratuito).",
+      "// Solo reenvía archivos de tu bot de Telegram. Sin logs ni guardado.",
+      "export default {",
+      "  async fetch(request) {",
+      "    const url = new URL(request.url);",
+      "    const cors = {",
+      '      "Access-Control-Allow-Origin": "*",',
+      '      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",',
+      '      "Access-Control-Allow-Headers": "Range, If-Range",',
+      '      "Access-Control-Expose-Headers": "Content-Range, Content-Length, Content-Type, Accept-Ranges, ETag, Last-Modified",',
+      "    };",
+      '    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });',
+      '    if (request.method !== "GET" && request.method !== "HEAD")',
+      '      return new Response("Método no permitido", { status: 405, headers: cors });',
+      '    if (url.pathname === "/__musicp3_health") {',
+      '      const range = request.headers.get("Range") || "";',
+      '      if (/^bytes=0-3$/.test(range)) {',
+      '        return new Response(request.method === "HEAD" ? null : "ok!!", { status: 206, headers: {',
+      '          ...cors, "Content-Type": "text/plain; charset=utf-8",',
+      '          "Content-Range": "bytes 0-3/4", "Content-Length": "4", "Accept-Ranges": "bytes" } });',
+      "      }",
+      '      return new Response(JSON.stringify({ ok: true, app: "musicp3-relay", range: true }), {',
+      '        headers: { ...cors, "Content-Type": "application/json", "Accept-Ranges": "bytes" } });',
+      "    }",
+      "    // Solo /file/bot<token>/<ruta>; cualquier otra cosa, 404.",
+      '    if (!/^\\/file\\/bot\\d+:[A-Za-z0-9_-]+\\/[A-Za-z0-9._~%/-]+$/.test(url.pathname) || url.pathname.includes(".."))',
+      '      return new Response("MusicP3 relay: solo /file/bot…", { status: 404, headers: cors });',
+      '    const headers = {};',
+      '    for (const h of ["Range", "If-Range"]) {',
+      "      const v = request.headers.get(h); if (v) headers[h] = v;",
+      "    }",
+      '    const res = await fetch("https://api.telegram.org" + url.pathname,',
+      "      { method: request.method, headers });",
+      "    const out = new Headers(cors);",
+      '    for (const h of ["content-type", "content-length", "content-range",',
+      '                     "accept-ranges", "etag", "last-modified"]) {',
+      "      const v = res.headers.get(h); if (v) out.set(h, v);",
+      "    }",
+      '    out.set("Cache-Control", "private, no-store");',
+      "    return new Response(res.body, { status: res.status, headers: out });",
+      "  },",
+      "};",
+      "",
+    ].join("\n");
   }
   /* Proxy propio opcional: solo https en *.workers.dev (CSP lo permite sin
      abrir connect-src a todo internet). Nunca un proxy de terceros. */
@@ -922,7 +1038,7 @@
     return { method, totalChunks: plan.length, receivedBytes, diagnostic: { ...diag, method, receivedBytes } };
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets };
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricLineProgress, lyricWordStates, lyricGaps, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

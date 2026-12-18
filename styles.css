@@ -367,3 +367,51 @@ progress{width:100%;height:10px;accent-color:var(--accent)}
   text-align:left;background:none;border:0;border-bottom:1px solid var(--line);color:var(--text);
   padding:12px 6px;font-size:1.02rem;text-decoration:none;cursor:pointer;margin:0;font-weight:400}
 .menu .sheet a.item .ic,.menu .sheet label.item .ic{width:24px;height:24px;color:var(--muted)}
+
+/* Arreglo 8: letras enriquecidas tipo Apple Music / Better Lyrics */
+.lyrics-stage{position:relative;isolation:isolate;overflow:hidden;border-radius:24px;
+  border:1px solid rgba(255,255,255,.12);margin:10px auto;max-width:640px;
+  background:radial-gradient(120% 90% at 20% 0%,var(--accent) 0%,#241016 42%,#000 78%)}
+.lyrics-bg{position:absolute;inset:-12%;width:124%;height:124%;object-fit:cover;
+  filter:blur(42px) saturate(1.5) brightness(.72);opacity:.82;z-index:-2;transform:scale(1.08)}
+.lyrics-shade{position:absolute;inset:0;z-index:-1;
+  background:linear-gradient(180deg,rgba(0,0,0,.34),rgba(0,0,0,.58) 45%,rgba(0,0,0,.82)),
+  radial-gradient(90% 60% at 50% 0%,transparent,rgba(0,0,0,.55))}
+.lyrics-stage .lyrics{position:relative;max-width:none;margin:0;padding:34px 22px 40px}
+.lyrics .line{transform-origin:left center;transition:opacity .45s ease,filter .45s ease,transform .45s ease,color .3s ease}
+.lyrics .line-btn{color:rgba(255,255,255,.58);font-size:clamp(1.18rem,4.6vw,1.55rem);
+  font-weight:760;line-height:1.28;letter-spacing:-.015em;padding:13px 10px;align-items:flex-start}
+.lyrics .line-time{margin-top:.42em;color:rgba(255,255,255,.42)}
+.lyrics .line[data-dist="1"],.lyrics .line[data-dist="-1"]{opacity:.72;filter:blur(.4px)}
+.lyrics .line[data-dist="2"],.lyrics .line[data-dist="-2"]{opacity:.5;filter:blur(1.1px)}
+.lyrics .line[data-dist="3"],.lyrics .line[data-dist="-3"],
+.lyrics .line[data-dist="4"],.lyrics .line[data-dist="-4"]{opacity:.34;filter:blur(1.8px)}
+.lyrics .line.past{color:rgba(255,255,255,.42)}
+.lyrics .line.active{opacity:1;filter:none;transform:scale(1.035);background:transparent;color:#fff}
+.lyrics .line.active .line-time{color:var(--accent)}
+.lyric-text{--fill:0%;background:linear-gradient(90deg,#fff var(--fill),rgba(255,255,255,.48) var(--fill));
+  -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent;
+  text-shadow:0 2px 22px rgba(0,0,0,.28)}
+.lyrics .line:not(.active) .lyric-text{background:none;-webkit-text-fill-color:currentColor;color:inherit}
+.lyric-word{transition:opacity .18s ease,color .18s ease,text-shadow .18s ease;opacity:.52}
+.lyric-word.sung{opacity:1}
+.lyric-word.current{opacity:1;text-shadow:0 0 18px rgba(255,255,255,.55)}
+.lyrics .line.active .lyric-text:has(.lyric-word){background:none;-webkit-text-fill-color:#fff;color:#fff}
+.lyric-gap{display:flex;gap:9px;align-items:center;min-height:44px;padding:8px 12px 8px 64px;opacity:.28}
+.lyric-gap span{width:11px;height:11px;border-radius:50%;background:#fff}
+.lyric-gap.active{opacity:1}
+.lyric-gap.active span{animation:lyric-dot 1.15s ease-in-out infinite}
+.lyric-gap.active span:nth-child(2){animation-delay:.16s}
+.lyric-gap.active span:nth-child(3){animation-delay:.32s}
+@keyframes lyric-dot{0%,100%{transform:translateY(0) scale(.82);opacity:.45}50%{transform:translateY(-6px) scale(1.12);opacity:1}}
+.player-artist-chip{display:flex;align-items:center;gap:10px;margin:2px auto 12px;padding:6px 14px 6px 6px;
+  border:1px solid rgba(255,255,255,.16);border-radius:999px;background:rgba(255,255,255,.07);
+  color:var(--text);font-weight:800;min-height:48px}
+.player-artist-chip .chip-art{width:36px;height:36px}
+.player-artist-chip .chip-art .art-ph{font-size:.95rem}
+@media (min-width:1024px){.player-artist-chip{margin-left:0}.lyrics-stage{max-width:none}}
+@media (prefers-reduced-motion:reduce){
+  .lyrics .line,.lyric-word{transition:none}
+  .lyrics .line{filter:none!important;transform:none!important}
+  .lyric-gap.active span{animation:none}
+}
