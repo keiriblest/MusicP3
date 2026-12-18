@@ -379,6 +379,7 @@
      si solo hay iTunes/miniatura y nunca se comprobó el archivo, toca comprobarlo. */
   function artworkAction(track, now, force) {
     if (!track) return "wait";
+    if (track.artwork === "manual") return "done"; // la manual manda siempre
     if (force) return "check-embedded";
     if (track.artwork === "embedded" || track.embeddedState === "found") return "done";
     if (track.embeddedRetryAt && now < track.embeddedRetryAt) return "wait";
@@ -450,11 +451,92 @@
   /* Verifica que lo bajado es la canción entera antes de marcarla descargada. */
   function verifyDownload(size, expectedSize, mime) {
     if (!size || size < 1024) return { ok: false, reason: "incompleta: llegó casi vacía" };
-    if (expectedSize && size !== expectedSize)
+    // Telegram/iOS varían: file_size puede diferir unos bytes del cuerpo y el
+    // MIME puede venir genérico. Solo se rechaza lo claramente truncado o HTML/JSON.
+    if (expectedSize && size < expectedSize * 0.9)
       return { ok: false, reason: "incompleta: " + size + " de " + expectedSize + " bytes" };
-    if (mime && !/^(audio\/|application\/octet-stream|video\/mp4)/i.test(mime))
+    if (mime && /^(text\/|application\/(json|xml|xhtml))/i.test(mime))
       return { ok: false, reason: "incompleta: Telegram devolvió " + mime };
     return { ok: true };
+  }
+  /* Lee el audio como blob. Safari a veces no soporta/rompe el reader con
+     progreso: se clona antes y, si el reader falla, se usa blob() simple,
+     que es el camino más compatible con iOS. */
+  async function readDownloadBlob(response, onProgress) {
+    const progress = typeof onProgress === "function" ? onProgress : () => {};
+    if (!response || !response.body || !response.body.getReader) {
+      const blob = await response.blob(); progress(100); return blob;
+    }
+    let fallback = null;
+    try { fallback = response.clone ? response.clone() : null; } catch { fallback = null; }
+    try {
+      const reader = response.body.getReader();
+      const chunks = []; let got = 0;
+      const total = Number(response.headers && response.headers.get && response.headers.get("content-length")) || 0;
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) break;
+        chunks.push(part.value); got += part.value.byteLength;
+        if (total) progress(Math.min(99, Math.floor(got / total * 100)));
+      }
+      progress(100);
+      const type = (response.headers && response.headers.get && response.headers.get("content-type")) || "";
+      return new Blob(chunks, { type: type.split(";")[0] });
+    } catch (e) {
+      if (fallback && fallback.blob) { const blob = await fallback.blob(); progress(100); return blob; }
+      throw e;
+    }
+  }
+  function diagnosticText(d) {
+    if (!d) return "Sin diagnóstico todavía.";
+    const clean = (v) => String(v == null ? "" : v).replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot[oculto]")
+      .replace(/https?:\/\/\S+/g, "[url oculta]").slice(0, 300);
+    return [
+      "MusicP3 diagnóstico",
+      "fecha: " + clean(d.at || ""),
+      "canción: " + clean(d.title || ""),
+      "etapa: " + clean(d.stage || ""),
+      "resultado: " + clean(d.result || ""),
+      "código: " + clean(d.code || ""),
+      "detalle: " + clean(d.detail || ""),
+      "bytes: " + clean(d.bytes || ""),
+      "esperados: " + clean(d.expected || ""),
+      "mime: " + clean(d.mime || ""),
+    ].join("\n");
+  }
+  function musicHoardersUrl(track) {
+    const artist = primaryArtist((track && track.artist) || "");
+    const album = (track && (track.album || track.title)) || "";
+    const enc = encodeURIComponent;
+    return "https://covers.musichoarders.xyz/?artist=" + enc(artist) + "&album=" + enc(album) +
+      "&country=es&sources=deezer,tidal,applemusic,itunes,musicbrainz,bandcamp,amazonmusic,discogs,qobuz";
+  }
+  function artworkStats(tracks) {
+    const out = { embedded: 0, external: 0, manual: 0, missing: 0, failed: 0, pending: 0, total: 0 };
+    for (const t of tracks || []) {
+      out.total++;
+      if (t.artwork === "manual") out.manual++;
+      else if (t.artwork === "embedded" || t.embeddedState === "found") out.embedded++;
+      else if (t.artwork === "external" || t.artwork === "itunes") out.external++;
+      else if (t.artworkError) out.failed++;
+      else if (t.embeddedState === "missing") out.missing++;
+      else out.pending++;
+    }
+    return out;
+  }
+  function pickCoverCandidate(candidates, track) {
+    const artist = normalize(primaryArtist((track && track.artist) || ""));
+    const album = normalize((track && (track.album || track.title)) || "");
+    let best = null, bestScore = -1;
+    for (const c of candidates || []) {
+      const ca = normalize(c.artist || ""), ct = normalize(c.title || c.album || "");
+      let score = 0;
+      if (ca && artist && (ca === artist || ca.includes(artist) || artist.includes(ca))) score += 50;
+      if (ct && album && (ct === album || ct.includes(album) || album.includes(ct))) score += 50;
+      score += Math.min(20, (Number(c.score) || 0) / 5);
+      if (score > bestScore) { bestScore = score; best = c; }
+    }
+    return bestScore >= 50 ? best : null;
   }
   /* Salto de letra: solo líneas con marca de tiempo; clampa a la duración. */
   function lyricSeekTarget(lines, index, duration) {
@@ -470,7 +552,7 @@
     return active;
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, lyricSeekTarget, activeLyricIndex };
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, lyricSeekTarget, activeLyricIndex };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
