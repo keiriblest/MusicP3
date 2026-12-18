@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.18.0";
-const SW_VERSION = "v19";
+const APP_VERSION = "1.19.0";
+const SW_VERSION = "v20";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -105,7 +105,10 @@ const S = {
   relayTestOnlyStatus: "", storageRequested: false,
   offsetByBot: {}, syncLimitReached: false, booted: false,
   artistFilter: "all", healthLyrics: null, healthLyricsLoading: false,
-  pendingDownloadIds: [], repair: { running:false, cancelled:false, done:0, total:0, label:"", summary:"" },
+  pendingDownloadIds: [], pendingLocalIds: [],
+  localUpload: { items: [], preparing: false, saving: false, done: 0, total: 0, summary: "" },
+  sendingLocalIds: new Set(),
+  repair: { running:false, cancelled:false, done:0, total:0, label:"", summary:"" },
 };
 const IS_IOS = L.isIOSPlatform({ userAgent: navigator.userAgent, platform: navigator.platform,
   maxTouchPoints: navigator.maxTouchPoints });
@@ -221,6 +224,24 @@ async function tg(method, params, timeoutMs) {
     if (!data || !data.ok) {
       const desc = (data && data.description) || ("HTTP " + r.status);
       const err = new Error(desc); err.code = data && data.error_code; err.retryAfter = data && data.parameters && data.parameters.retry_after;
+      throw err;
+    }
+    return data.result;
+  } finally { clearTimeout(timer); }
+}
+async function tgForm(method, formData, timeoutMs) {
+  if (!S.token) throw new Error("Sin token conectado.");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs || 120000);
+  try {
+    const r = await fetch("https://api.telegram.org/bot" + S.token + "/" + method, {
+      method: "POST", body: formData, signal: ctrl.signal,
+    });
+    const data = await r.json().catch(() => null);
+    if (!data || !data.ok) {
+      const desc = (data && data.description) || ("HTTP " + r.status);
+      const err = new Error(desc); err.code = data && data.error_code;
+      err.retryAfter = data && data.parameters && data.parameters.retry_after;
       throw err;
     }
     return data.result;
@@ -424,24 +445,25 @@ function applyEmbeddedTags(track, tags) {
   return changed;
 }
 
+async function parseBlobEmbedded(local) {
+  let buf = await local.slice(0, Math.min(local.size, ART_HEAD_BYTES)).arrayBuffer();
+  let parsed = L.parseEmbeddedMetadata(buf);
+  if (parsed.state === "incomplete" && parsed.tailWanted && local.size > ART_HEAD_BYTES) {
+    const tail = await local.slice(Math.max(0, local.size - 3 * 1024 * 1024)).arrayBuffer();
+    const tailParsed = L.parseEmbeddedMetadata(tail);
+    if (tailParsed.state === "found" || tailParsed.state === "missing") return tailParsed;
+  }
+  if (parsed.state === "incomplete" && parsed.neededBytes > buf.byteLength &&
+      parsed.neededBytes <= ART_MAX_BYTES && local.size > buf.byteLength) {
+    buf = await local.slice(0, Math.min(local.size, parsed.neededBytes)).arrayBuffer();
+    parsed = L.parseEmbeddedMetadata(buf);
+  }
+  return parsed;
+}
 /* Lee solo lo necesario del archivo y devuelve el parseo. Lanza en fallo de red. */
 async function readEmbedded(track) {
   const local = await blobGet("audio:" + track.id).catch(() => null);
-  if (local) {
-    let buf = await local.slice(0, Math.min(local.size, ART_HEAD_BYTES)).arrayBuffer();
-    let parsed = L.parseEmbeddedMetadata(buf);
-    if (parsed.state === "incomplete" && parsed.tailWanted && local.size > ART_HEAD_BYTES) {
-      const tail = await local.slice(Math.max(0, local.size - 3 * 1024 * 1024)).arrayBuffer();
-      const tailParsed = L.parseEmbeddedMetadata(tail);
-      if (tailParsed.state === "found") return tailParsed;
-    }
-    if (parsed.state === "incomplete" && parsed.neededBytes > buf.byteLength &&
-        parsed.neededBytes <= ART_MAX_BYTES && local.size > buf.byteLength) {
-      buf = await local.slice(0, Math.min(local.size, parsed.neededBytes)).arrayBuffer();
-      parsed = L.parseEmbeddedMetadata(buf);
-    }
-    return parsed;
-  }
+  if (local) return parseBlobEmbedded(local);
   if (track.source !== "telegram" || !track.fileId || !S.token) {
     return { state: "missing", format: "none", artwork: null, tags: {} };
   }
@@ -1489,7 +1511,10 @@ async function refreshDownloaded() {
       const blob = await blobGet(k).catch(() => null);
       const verdict = blob ? L.verifyDownload(blob.size, track ? track.size || 0 : 0, blob.type) : { ok: false };
       if (blob && verdict.ok) validBlobIds.push(id);
-      else { invalidBlobs++; await blobDel(k).catch(() => {}); }
+      else if (track && track.source === "local") {
+        // Es la única copia: no se borra por una verificación dudosa.
+        invalidBlobs++;
+      } else { invalidBlobs++; await blobDel(k).catch(() => {}); }
     }
   }
   const opaqueIds = [];
@@ -1587,7 +1612,7 @@ async function reconcileTrackDownload(track) {
       return { kind: "blob", blob, duration: track.duration || 0,
         cachePresent: await opaqueCachePresent(id), partsCleared };
     }
-    if (navigator.onLine) {
+    if (navigator.onLine && track.source !== "local") {
       await blobDel("audio:" + id).catch(() => {});
       S.downloaded.delete(id);
     } else {
@@ -2008,7 +2033,15 @@ async function loadAndPlay(track, opts = {}) {
       }
       src = await tgFileUrl(track.fileId); sourceKind = "stream";
       if (stale()) return { stale: true };
-    } else { toast("No hay audio para esta canción."); intendedPlaying = false; return { ok: false }; }
+    } else {
+      if (track.source === "local") {
+        if (!(S.pendingLocalIds || []).includes(tid(track)))
+          S.pendingLocalIds = [...(S.pendingLocalIds || []), tid(track)];
+        kvSet("pendingLocalIds", S.pendingLocalIds).catch(() => {});
+        toast("Falta el archivo local: repón esta canción desde Archivos.");
+      } else toast("No hay audio para esta canción.");
+      intendedPlaying = false; return { ok: false };
+    }
     if (stale()) {
       if (localObjectUrl) URL.revokeObjectURL(localObjectUrl);
       return { stale: true };
@@ -2761,6 +2794,21 @@ function pumpDownloadQueue() {
 }
 function downloadTrack(track, silent, opts) {
   if (!track) return Promise.resolve({ ok: false, kind: null, readable: false });
+  if (track.source === "local") {
+    if (S.downloaded.has(tid(track)))
+      return Promise.resolve({ ok: true, kind: "local", readable: true });
+    return blobGet("audio:" + tid(track)).then((blob) => {
+      if (blob && blob.size) {
+        S.downloaded.add(tid(track));
+        S.pendingLocalIds = (S.pendingLocalIds || []).filter((id) => tid(id) !== tid(track));
+        return { ok: true, kind: "local", readable: true };
+      }
+      if (!(S.pendingLocalIds || []).includes(tid(track)))
+        S.pendingLocalIds = [...(S.pendingLocalIds || []), tid(track)];
+      kvSet("pendingLocalIds", S.pendingLocalIds).catch(() => {});
+      return { ok: false, kind: "local-missing", readable: false };
+    });
+  }
   const id = tid(track), priority = downloadPriority(silent, opts);
   const existing = downloadInFlight.get(id);
   if (existing) {
@@ -2799,7 +2847,7 @@ function downloadTrack(track, silent, opts) {
   return job.promise;
 }
 function autoCacheEntries() {
-  return S.tracks.filter((t) => t.autoCached && S.downloaded.has(tid(t)) &&
+  return S.tracks.filter((t) => t.source === "telegram" && t.autoCached && S.downloaded.has(tid(t)) &&
     !S.downloadedOpaque.has(tid(t)))
     .map((t) => ({ id: tid(t), size: t.size || 0, autoCached: true,
       autoCachedAt: t.autoCachedAt || 0, lastPlayedAt: t.lastPlayedAt || 0 }));
@@ -2841,8 +2889,15 @@ async function cacheInBackground(track) {
 }
 async function downloadMany(ids, label) {
   await refreshDownloaded().catch(() => {});
-  const list = ids.map(tid).map(trackById).filter(Boolean).filter((t) => !S.downloaded.has(tid(t)));
-  if (!list.length) { toast("Ya está todo descargado."); return; }
+  const candidates = ids.map(tid).map(trackById).filter(Boolean);
+  const list = candidates.filter((t) => t.source === "telegram" && !S.downloaded.has(tid(t)));
+  if (!list.length) {
+    const localMissing = candidates.filter((t) => t.source === "local" && !S.downloaded.has(tid(t))).length;
+    toast(localMissing
+      ? localMissing + " canción(es) locales hay que reponerlas desde Archivos; no se pueden descargar de Telegram."
+      : "Ya está todo descargado o guardado en este dispositivo.");
+    return;
+  }
   let done = 0, failed = 0; let firstError = "";
   toast(`Descargando ${label}: 0/${list.length}…`);
   for (const t of list) {
@@ -2859,6 +2914,10 @@ async function downloadMany(ids, label) {
 }
 async function removeDownload(track, opts) {
   const o = opts || {};
+  if (track && track.source === "local" && !o.forceDelete) {
+    if (!o.silent) toast("Es una canción solo en este dispositivo: no se borra al quitar descargas. Para eliminarla, quítala de la biblioteca.");
+    return false;
+  }
   await blobDel("audio:" + tid(track)); await clearDownloadParts(track);
   await deleteOpaqueAudio(track.id);
   S.downloaded.delete(tid(track)); S.downloadedOpaque.delete(tid(track)); S.opaqueCached.delete(tid(track));
@@ -2871,9 +2930,19 @@ async function removeDownload(track, opts) {
 }
 async function removeAllDownloads() {
   await refreshDownloaded().catch(() => {});
-  const ids = [...new Set([...S.downloaded, ...S.downloadedOpaque, ...S.opaqueCached])].map(tid);
-  if (!ids.length) { toast("No hay descargas guardadas."); return; }
-  if (!confirm("¿Borrar las " + ids.length + " descargas de este dispositivo? Tu biblioteca, listas, letras y portadas se quedan; podrás descargarlas otra vez.")) return;
+  const allIds = [...new Set([...S.downloaded, ...S.downloadedOpaque, ...S.opaqueCached])].map(tid);
+  const ids = allIds.filter((id) => {
+    const t = trackById(id); return !t || t.source !== "local";
+  });
+  const localKept = allIds.length - ids.length;
+  if (!ids.length) {
+    toast(localKept
+      ? "No hay descargas de Telegram que borrar. Tus " + localKept + " canción(es) locales se quedan en este dispositivo."
+      : "No hay descargas guardadas.");
+    return;
+  }
+  if (!confirm("¿Borrar las " + ids.length + " descargas de Telegram de este dispositivo? Tu biblioteca, listas, letras y portadas se quedan; podrás descargarlas otra vez." +
+      (localKept ? " Tus " + localKept + " canción(es) solo en este dispositivo NO se borran." : ""))) return;
   const cur = current();
   if (cur && ids.includes(tid(cur))) audio.pause();
   for (const id of ids) {
@@ -2881,10 +2950,13 @@ async function removeAllDownloads() {
     await removeDownload(t, { silent: true }).catch(() => {});
   }
   if ("caches" in window) await caches.delete(L.OFFLINE_AUDIO_CACHE).catch(() => {});
-  S.downloaded.clear(); S.downloadedOpaque.clear(); S.opaqueCached.clear(); S.opaqueVerified = {};
+  const localDownloaded = S.tracks.filter((t) => t.source === "local" &&
+    S.downloaded.has(tid(t))).map(tid);
+  S.downloaded = new Set(localDownloaded);
+  S.downloadedOpaque.clear(); S.opaqueCached.clear(); S.opaqueVerified = {};
   await kvSet("opaqueVerified", S.opaqueVerified).catch(() => {});
   S.storageRequested = false;
-  toast("Descargas borradas. Biblioteca y listas intactas.");
+  toast("Descargas de Telegram borradas. Biblioteca, listas y canciones locales intactas.");
   updateDownloadBadges(); renderMainView();
 }
 function preloadNext() {
@@ -3164,6 +3236,14 @@ function pendingDownloadSet() {
     ...[...downloadInFlight.keys()].map(tid)])]
     .filter((id) => trackById(id) && !S.downloaded.has(id));
 }
+function pendingLocalSet() {
+  return [...new Set([...(S.pendingLocalIds || []).map(tid),
+    ...S.tracks.filter((t) => t.source === "local").map(tid)])]
+    .filter((id) => {
+      const t = trackById(id);
+      return t && t.source === "local" && !S.downloaded.has(id);
+    });
+}
 function brokenDownloadSet() {
   return [...new Set([...(S.lostOpaqueDownloads || []).map(tid),
     ...[...(S.opaqueBroken || [])].map(tid)])].filter((id) => trackById(id));
@@ -3194,6 +3274,7 @@ function currentHealth() {
     downloadedIds: [...S.downloaded],
     pendingDownloadIds: pendingDownloadSet(),
     brokenDownloadIds: brokenDownloadSet(),
+    pendingLocalIds: pendingLocalSet(),
     storage: S.storageInfo || {},
   });
   return {
@@ -3209,6 +3290,8 @@ function currentHealth() {
     artistsWithoutPhotoCount: h.counts.artistsWithoutPhoto,
     pendingDownloadIds: h.pendingDownloadIds,
     brokenDownloadIds: h.brokenDownloadIds,
+    pendingLocalIds: h.pendingLocalIds,
+    missingLocalIds: h.missing.localRestore,
     storage: h.storage, healthy: h.healthy,
   };
 }
@@ -3327,7 +3410,10 @@ async function repairAllLibrary() {
   downloadIds.forEach((id) => steps.push(["descarga", id]));
   if (!steps.length) {
     S.repair = { running:false, cancelled:false, done:0, total:0, label:"",
-      summary:"Nada que reparar: la biblioteca está sana." };
+      summary: health.localPendingRestore
+        ? "Nada automático que reparar. " + health.localPendingRestore +
+          " canción(es) locales están pendientes de reponer desde Archivos."
+        : "Nada que reparar: la biblioteca está sana." };
     toast(S.repair.summary); renderMainView(); return;
   }
   S.repair = { running:true, cancelled:false, done:0, total:steps.length,
@@ -3372,6 +3458,8 @@ async function repairAllLibrary() {
     counts.lyrics + " letras · " + counts.artists + " fotos de artista · " +
     counts.downloads + " descargas" +
     (counts.failed ? " · " + counts.failed + " fallaron" : "") +
+    (health.localPendingRestore
+      ? ". " + health.localPendingRestore + " local(es) pendientes de reponer desde Archivos" : "") +
     ". Lo editado a mano y las fotos/portadas manuales no se han tocado.";
   await refreshHealthLyrics(true).catch(() => {});
   await refreshDownloaded().catch(() => {});
@@ -3389,6 +3477,414 @@ async function saveTrackMetadataEdit(track, values) {
   return track;
 }
 
+
+/* ---------- Paquete C: subir música desde Archivos ---------- */
+const LOCAL_AUDIO_ACCEPT = "audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.oga,.opus,.aif,.aiff,.caf,.mp4";
+function renderUploadSurface() {
+  if ($("#main-view")) renderMainView(); else render();
+}
+function updateLocalUploadDom() {
+  const up = S.localUpload;
+  const bar = $("#local-upload-progress");
+  if (bar) { bar.max = Math.max(1, up.total); bar.value = up.done; }
+  const status = $("#local-upload-status");
+  if (status) status.textContent = up.summary || "";
+  document.querySelectorAll("[data-local-status]").forEach((el) => {
+    const item = up.items[Number(el.dataset.localStatus)];
+    if (item) el.textContent = item.statusText || "";
+  });
+}
+function localPlanForDraft(draft) {
+  return L.telegramSendPlan({ source: "local", size: draft && draft.size,
+    mime: draft && draft.mime, localFileName: draft && draft.localFileName }, {
+    chatId: L.knownTelegramChatId(S.tracks), hasToken: !!S.token,
+    online: navigator.onLine,
+  });
+}
+function localUploadHtml() {
+  const up = S.localUpload;
+  if (!up.items.length) {
+    return `<div class="card local-upload" id="local-upload"><h2>Subir música desde Archivos</h2>
+      <p class="muted small">Elige uno o varios audios de este iPhone, Android o PC. MusicP3 lee etiquetas,
+      portada incrustada y duración, te deja corregir los datos y guarda el archivo en este dispositivo para
+      escucharlo sin conexión. Queda marcado <strong class="text-strong">«Solo en este dispositivo»</strong>:
+      no se sube a Telegram ni a ningún servidor salvo que tú lo confirmes después.</p>
+      <label class="btn btn-label">${icon("plus")}<span>Elegir audios de Archivos</span>
+        <input type="file" accept="${LOCAL_AUDIO_ACCEPT}" data-act-file="local-audio" multiple hidden></label>
+      <p class="muted small">MP3, M4A, AAC, WAV, FLAC, OGG u OPUS · hasta ${L.MAX_LOCAL_FILES} archivos,
+      ${L.formatBytes(L.MAX_LOCAL_FILE_BYTES)} por canción y ${L.formatBytes(L.MAX_LOCAL_BATCH_BYTES)} por tanda.
+      Para enviarla luego a tu canal debe pesar 20 MB o menos.</p></div>`;
+  }
+  const busy = up.preparing || up.saving;
+  const ready = up.items.filter((item) => item.draft && item.draft.valid && !item.savedTrackId);
+  const field = (item, index, name, label, type, attrs) => `
+    <span><label for="local-${index}-${name}">${label}</label>
+    <input type="${type || "text"}" id="local-${index}-${name}" data-local-item="${index}"
+      data-local-field="${name}" value="${esc(item.draft[name] == null ? "" : item.draft[name])}"
+      ${attrs || ""} ${busy || item.savedTrackId ? "disabled" : ""}></span>`;
+  return `<div class="card local-upload" id="local-upload"><h2>Vista previa de tu música local</h2>
+    <p class="muted small">Revisa y corrige cada canción antes de guardarla. Lo que edites queda protegido.
+    Al guardar, el audio vive solo en este dispositivo y suena sin conexión.</p>
+    <progress id="local-upload-progress" max="${Math.max(1, up.total)}" value="${up.done}"></progress>
+    <p class="muted small" id="local-upload-status" aria-live="polite">${esc(up.summary || "")}</p>
+    <div class="local-upload-list">${up.items.map((item, index) => {
+      const d = item.draft;
+      const plan = d && d.valid ? localPlanForDraft(d) : null;
+      return `<section class="local-upload-item" aria-label="${esc(item.fileName)}">
+        <div class="local-upload-head"><div class="meta">
+          <span class="t">${esc(item.fileName)}</span>
+          <span class="s">${L.formatBytes(item.size)}${d && d.duration ? " · " + L.formatTime(d.duration) : ""} · Solo en este dispositivo</span>
+        </div>
+        <button class="iconbtn" data-act="local-upload-remove" data-id="${index}"
+          ${busy ? "disabled" : ""} aria-label="Quitar ${esc(item.fileName)} de la vista previa">${icon("close")}</button></div>
+        <p class="${item.error ? "error" : "muted"} small" data-local-status="${index}" aria-live="polite">${esc(item.statusText || "")}</p>
+        ${d && d.valid && !item.savedTrackId ? `
+          <div class="local-upload-grid">
+            ${field(item, index, "title", "Título")}
+            ${field(item, index, "artist", "Artista")}
+            ${field(item, index, "album", "Álbum")}
+            ${field(item, index, "genre", "Género")}
+            ${field(item, index, "trackNumber", "Pista", "number", 'min="1" max="999"')}
+            ${field(item, index, "discNumber", "Disco", "number", 'min="1" max="99"')}
+            ${field(item, index, "year", "Año", "number", 'min="1900" max="2100"')}
+          </div>
+          <p class="muted small">${d.artworkState === "found"
+            ? "Portada incrustada encontrada: mandará sobre cualquier externa."
+            : d.artworkState === "missing"
+              ? "Sin portada incrustada: se buscará una externa si hay conexión."
+              : "Portada incrustada no confirmada: se revisará al guardar."}
+            La letra se buscará al guardar si hay conexión.</p>
+          ${d.duplicates && d.duplicates.length ? `<div class="warn small">
+            <strong>Posible duplicada:</strong> ${d.duplicates.map((x) =>
+              esc(x.title) + " · " + esc(x.artist) +
+              (x.source === "local" ? " (local)" : " (Telegram)")).join("; ")}.
+            <label class="local-check"><input type="checkbox" data-local-item="${index}"
+              data-local-check="duplicate" ${item.duplicateConfirmed ? "checked" : ""}
+              ${busy ? "disabled" : ""}> Guardarla igualmente</label></div>` : ""}
+          ${plan && plan.viable ? `<label class="local-check">
+            <input type="checkbox" data-local-item="${index}" data-local-check="send"
+              ${item.sendToTelegram ? "checked" : ""} ${busy ? "disabled" : ""}>
+            Enviar también a mi canal de Telegram y enlazar esta misma pista (sin duplicarla)</label>`
+            : `<p class="muted small">Se quedará local: ${esc(plan ? plan.reason : "envío no disponible.")}</p>`}
+        ` : ""}
+        ${item.savedTrackId ? `<p class="ok small">${item.sentToTelegram
+          ? "Guardada y enlazada con tu canal de Telegram, sin duplicar la pista."
+          : "Guardada solo en este dispositivo."}</p>` : ""}
+      </section>`;
+    }).join("")}</div>
+    <div class="row row-mt">
+      <button class="btn" data-act="local-upload-save" ${busy || !ready.length ? "disabled" : ""}>
+        Guardar ${ready.length} canción(es) en este dispositivo</button>
+      <button class="btn secondary" data-act="local-upload-cancel" ${busy ? "disabled" : ""}>
+        ${up.items.some((item) => item.savedTrackId) ? "Cerrar vista previa" : "Cancelar"}</button>
+    </div></div>`;
+}
+function probeAudioDuration(blob) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const probe = new Audio();
+    let done = false;
+    const finish = (value) => {
+      if (done) return; done = true; clearTimeout(timer);
+      try { probe.removeAttribute("src"); probe.load(); } catch {}
+      URL.revokeObjectURL(url);
+      resolve(isFinite(value) && value > 0 ? value : 0);
+    };
+    const timer = setTimeout(() => finish(probe.duration || 0), 12000);
+    probe.preload = "metadata";
+    probe.onloadedmetadata = () => finish(probe.duration || 0);
+    probe.onerror = () => finish(0);
+    probe.src = url;
+  });
+}
+async function prepareLocalUploads(files) {
+  const up = S.localUpload;
+  if (up.preparing || up.saving) { toast("Espera a que termine la tanda actual."); return; }
+  const chosen = [...(files || [])];
+  if (!chosen.length) return;
+  const accepted = chosen.slice(0, L.MAX_LOCAL_FILES);
+  let batchBytes = 0;
+  up.items = accepted.map((file) => {
+    batchBytes += Number(file.size) || 0;
+    return {
+      file, fileName: file.name || "Audio sin nombre", size: Number(file.size) || 0,
+      draft: null, artworkBlob: null, editedFields: [], duplicateConfirmed: false,
+      sendToTelegram: false, savedTrackId: "", sentToTelegram: false,
+      batchTooLarge: batchBytes > L.MAX_LOCAL_BATCH_BYTES,
+      statusText: "Esperando…", error: "",
+    };
+  });
+  if (chosen.length > accepted.length) {
+    up.items.push({ file: null, fileName: (chosen.length - accepted.length) + " archivo(s) extra",
+      size: 0, draft: null, statusText: "No entraron: máximo " + L.MAX_LOCAL_FILES + " por tanda.",
+      error: "límite de tanda", editedFields: [] });
+  }
+  up.preparing = true; up.saving = false; up.done = 0; up.total = up.items.length;
+  up.summary = "Leyendo etiquetas, portada y duración: 0/" + up.total + "…";
+  renderUploadSurface();
+  const priorDraftTracks = [];
+  for (const item of up.items) {
+    if (!item.file) { up.done++; updateLocalUploadDom(); continue; }
+    item.statusText = "Leyendo etiquetas, portada incrustada y duración…";
+    updateLocalUploadDom();
+    try {
+      const check = L.validateLocalAudioFile(item.file);
+      if (!check.ok) throw new Error(check.error);
+      if (item.batchTooLarge)
+        throw new Error("La tanda supera " + L.formatBytes(L.MAX_LOCAL_BATCH_BYTES) +
+          "; elige menos archivos o haz otra tanda.");
+      const [parsed, duration] = await Promise.all([
+        parseBlobEmbedded(item.file).catch(() => ({ state: "unknown", artwork: null, tags: {} })),
+        probeAudioDuration(item.file),
+      ]);
+      item.draft = L.localTrackDraft(item.file, parsed, duration,
+        [...S.tracks, ...priorDraftTracks]);
+      if (parsed && parsed.artwork && parsed.artwork.bytes) {
+        const art = new Blob([parsed.artwork.bytes], { type: parsed.artwork.mime || "image/jpeg" });
+        if (await validateImageBlob(art)) item.artworkBlob = art;
+        else item.draft.artworkState = "missing";
+      }
+      priorDraftTracks.push({ ...item.draft, id: "draft-" + priorDraftTracks.length,
+        source: "local" });
+      item.statusText = item.draft.duplicates.length
+        ? "Lista para revisar. Ojo: posible duplicada."
+        : "Lista para revisar antes de guardar.";
+      item.error = "";
+    } catch (e) {
+      item.draft = null; item.error = e.message || String(e);
+      item.statusText = "No se puede añadir: " + item.error;
+    }
+    up.done++;
+    up.summary = "Leyendo etiquetas, portada y duración: " + up.done + "/" + up.total + "…";
+    updateLocalUploadDom();
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  up.preparing = false;
+  const ready = up.items.filter((item) => item.draft && item.draft.valid).length;
+  const failed = up.items.length - ready;
+  up.summary = ready + " canción(es) listas para revisar" +
+    (failed ? "; " + failed + " con error, sin guardar." : ".");
+  renderUploadSurface();
+  const card = $("#local-upload");
+  if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+async function saveLocalUploads() {
+  const up = S.localUpload;
+  if (up.preparing || up.saving) return;
+  const candidates = up.items.filter((item) =>
+    item.draft && item.draft.valid && !item.savedTrackId);
+  if (!candidates.length) { toast("No hay canciones listas para guardar."); return; }
+  const blockedDuplicates = candidates.filter((item) =>
+    item.draft.duplicates.length && !item.duplicateConfirmed);
+  const toSave = candidates.filter((item) => !blockedDuplicates.includes(item));
+  for (const item of blockedDuplicates)
+    item.statusText = "No guardada: marca «Guardarla igualmente» si de verdad quieres otra copia.";
+  if (!toSave.length) {
+    up.summary = "Revisa las posibles duplicadas antes de guardar.";
+    renderUploadSurface(); return;
+  }
+  const toSend = toSave.filter((item) => item.sendToTelegram && localPlanForDraft(item.draft).viable);
+  if (toSend.length && !confirm(
+      "Guardarás " + toSave.length + " canción(es) en este dispositivo y enviarás " +
+      toSend.length + " a tu canal privado de Telegram.\n\n" +
+      "La pista local quedará enlazada con la de Telegram, sin duplicarse. " +
+      "Si un envío falla, esa canción se quedará solo en este dispositivo.\n\n¿Seguro?")) return;
+  up.saving = true; up.done = 0; up.total = toSave.length;
+  up.summary = "Guardando en este dispositivo: 0/" + up.total + "…";
+  renderUploadSurface();
+  const savedTracks = [];
+  let failed = 0;
+  for (const item of toSave) {
+    item.statusText = "Guardando audio, portada y datos en este dispositivo…";
+    item.error = ""; updateLocalUploadDom();
+    const id = "local-" + Date.now().toString(36) + "-" +
+      Math.random().toString(36).slice(2, 10);
+    let track = null;
+    try {
+      track = L.buildLocalTrack(item.draft, id, Date.now(), item.editedFields);
+      const blob = new Blob([item.file], { type: item.draft.mime || item.file.type || "audio/mpeg" });
+      await blobSet("audio:" + id, blob);
+      const stored = await blobGet("audio:" + id).catch(() => null);
+      if (!stored || stored.size !== item.file.size)
+        throw new Error("IndexedDB no confirmó el audio guardado.");
+      if (item.artworkBlob) {
+        await blobSet("art:" + id, item.artworkBlob);
+        track.artwork = "embedded"; track.embeddedState = "found";
+      } else if (track.artwork === "embedded") {
+        track.artwork = null; track.embeddedState = "missing";
+      }
+      await putOf("tracks", track);
+      S.tracks.push(track);
+      S.downloaded.add(tid(track));
+      S.pendingLocalIds = (S.pendingLocalIds || []).filter((x) => tid(x) !== tid(track));
+      refreshTrackIndex();
+      item.savedTrackId = tid(track);
+      item.statusText = "Guardada solo en este dispositivo. Buscando letra y artista…";
+      savedTracks.push({ item, track });
+    } catch (e) {
+      failed++;
+      item.error = e.message || String(e);
+      item.statusText = "No se guardó: " + item.error;
+      S.tracks = S.tracks.filter((t) => tid(t) !== id);
+      S.downloaded.delete(id);
+      await blobDel("audio:" + id).catch(() => {});
+      await blobDel("art:" + id).catch(() => {});
+      await delOf("tracks", id).catch(() => {});
+      refreshTrackIndex();
+    }
+    up.done++;
+    up.summary = "Guardando en este dispositivo: " + up.done + "/" + up.total + "…";
+    updateLocalUploadDom();
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  await kvSet("pendingLocalIds", S.pendingLocalIds).catch(() => {});
+  // Letra y enriquecimiento sin tumbar el guardado local.
+  for (const { item, track } of savedTracks) {
+    item.statusText = navigator.onLine
+      ? "Guardada. Buscando letra…"
+      : "Guardada sin conexión. La letra se buscará cuando vuelva la red.";
+    updateLocalUploadDom();
+    if (navigator.onLine) await getLyrics(track).catch(() => null);
+    if (track.artwork !== "embedded" && track.artwork !== "manual")
+      enqueueArtwork(track, 20);
+  }
+  if (savedTracks.length && navigator.onLine) enrichAll();
+  let sent = 0, sendFailed = 0;
+  for (const { item, track } of savedTracks) {
+    if (!item.sendToTelegram) continue;
+    item.statusText = "Enviando a tu canal de Telegram…";
+    updateLocalUploadDom();
+    try {
+      const sentTrack = await sendLocalTrackToTelegram(track, { confirmed: true, quiet: true });
+      item.savedTrackId = tid(sentTrack || track);
+      item.sentToTelegram = !!sentTrack && sentTrack.source === "telegram";
+      item.statusText = item.sentToTelegram
+        ? "Enlazada con tu canal de Telegram, sin duplicar la pista."
+        : "Guardada solo en este dispositivo.";
+      if (item.sentToTelegram) sent++;
+    } catch (e) {
+      sendFailed++;
+      item.error = e.message || String(e);
+      item.statusText = "Guardada solo en este dispositivo. Telegram falló: " + item.error;
+    }
+    updateLocalUploadDom();
+  }
+  up.saving = false;
+  up.summary = savedTracks.length + " guardada(s) en este dispositivo" +
+    (sent ? "; " + sent + " enlazada(s) con Telegram" : "") +
+    (sendFailed ? "; " + sendFailed + " envío(s) fallaron y quedan locales" : "") +
+    (failed ? "; " + failed + " no se pudieron guardar" : "") +
+    (blockedDuplicates.length ? "; " + blockedDuplicates.length + " duplicada(s) sin confirmar" : "") + ".";
+  toast(up.summary);
+  renderUploadSurface();
+}
+async function mergeSentLocalIntoExisting(localTrack, existing, sent) {
+  existing.favorite = !!(existing.favorite || localTrack.favorite);
+  existing.playCount = Math.max(existing.playCount || 0, localTrack.playCount || 0);
+  existing.lastPlayedAt = Math.max(existing.lastPlayedAt || 0, localTrack.lastPlayedAt || 0);
+  for (const field of L.sanitizeManualFields(localTrack.manualFields)) {
+    existing[field] = localTrack[field];
+    existing.manualFields = L.sanitizeManualFields([...(existing.manualFields || []), field]);
+  }
+  existing.localFileName = localTrack.localFileName || existing.localFileName || "";
+  existing.localFingerprint = localTrack.localFingerprint || existing.localFingerprint || "";
+  existing.telegramSentAt = Date.now();
+  const localId = tid(localTrack), existingId = tid(existing);
+  const mappedQueue = S.queue.map((id) => tid(id) === localId ? existingId : tid(id));
+  S.queue = [...new Set(mappedQueue)];
+  S.qIndex = Math.min(Math.max(0, S.qIndex), Math.max(0, S.queue.length - 1));
+  for (const playlist of S.playlists) {
+    playlist.trackIds = [...new Set((playlist.trackIds || [])
+      .map((id) => tid(id) === localId ? existingId : tid(id)))];
+    await putOf("playlists", playlist).catch(() => {});
+  }
+  const blob = await blobGet("audio:" + localId).catch(() => null);
+  if (blob && !(await blobGet("audio:" + existingId).catch(() => null))) {
+    await blobSet("audio:" + existingId, blob);
+    S.downloaded.add(existingId);
+  }
+  const localArt = await blobGet("art:" + localId).catch(() => null);
+  if (localArt && existing.artwork !== "manual" && existing.artwork !== "embedded") {
+    await blobSet("art:" + existingId, localArt);
+    existing.artwork = localTrack.artwork === "manual" ? "manual" : "embedded";
+    existing.embeddedState = existing.artwork === "embedded" ? "found" : existing.embeddedState;
+    clearArtUrl(existingId);
+  }
+  const localLyrics = await tx("lyrics", "readonly", (st) => st.get(localId)).catch(() => null);
+  const existingLyrics = await tx("lyrics", "readonly", (st) => st.get(existingId)).catch(() => null);
+  if (localLyrics && !existingLyrics)
+    await tx("lyrics", "readwrite", (st) => st.put(localLyrics, existingId)).catch(() => {});
+  await putOf("tracks", existing);
+  S.tracks = S.tracks.filter((t) => tid(t) !== localId);
+  await delOf("tracks", localId).catch(() => {});
+  await blobDel("audio:" + localId).catch(() => {});
+  await blobDel("art:" + localId).catch(() => {});
+  await tx("lyrics", "readwrite", (st) => st.delete(localId)).catch(() => {});
+  S.downloaded.delete(localId);
+  refreshTrackIndex(); saveSession();
+  return existing;
+}
+async function sendLocalTrackToTelegram(track, opts) {
+  const o = opts || {};
+  if (!track || S.sendingLocalIds.has(tid(track))) return track;
+  const plan = L.telegramSendPlan(track, {
+    chatId: L.knownTelegramChatId(S.tracks), hasToken: !!S.token,
+    online: navigator.onLine,
+  });
+  if (!plan.viable) {
+    if (!o.quiet) toast(plan.reason);
+    throw new Error(plan.reason);
+  }
+  if (!o.confirmed && !confirm(
+      "¿Enviar «" + track.title + "» a tu canal privado de Telegram?\n\n" +
+      "Se usará " + plan.method + " (" + L.formatBytes(track.size) + "). " +
+      "Esta misma pista quedará enlazada con Telegram, sin duplicarse; " +
+      "la copia de este dispositivo se queda para sin conexión.")) return track;
+  const blob = await blobGet("audio:" + tid(track)).catch(() => null);
+  if (!blob || !blob.size) {
+    if (!(S.pendingLocalIds || []).includes(tid(track)))
+      S.pendingLocalIds = [...(S.pendingLocalIds || []), tid(track)];
+    await kvSet("pendingLocalIds", S.pendingLocalIds).catch(() => {});
+    throw new Error("Falta el archivo local: repónlo desde Archivos antes de enviarlo.");
+  }
+  S.sendingLocalIds.add(tid(track));
+  if (!o.quiet) toast("Enviando «" + track.title + "» a tu canal…");
+  try {
+    const form = new FormData();
+    form.append("chat_id", plan.chatId);
+    const fileName = track.localFileName || (track.title + ".mp3");
+    form.append(plan.field, blob, fileName);
+    if (plan.method === "sendAudio") {
+      form.append("title", track.title);
+      form.append("performer", track.artist);
+      if (track.duration) form.append("duration", String(Math.round(track.duration)));
+    } else {
+      form.append("caption", track.artist + " - " + track.title);
+    }
+    const result = await tgForm(plan.method, form, 180000);
+    const sent = L.parseTelegramSentMessage(result);
+    if (!sent) throw new Error("Telegram aceptó el envío pero no devolvió el archivo; la pista queda local.");
+    const existing = S.tracks.find((t) => tid(t) !== tid(track) &&
+      ((sent.fileUniqueId && t.fileUniqueId === sent.fileUniqueId) ||
+       (sent.messageId != null && t.messageId === sent.messageId &&
+        String(t.chatId || "") === String(sent.chatId || ""))));
+    if (existing) {
+      const merged = await mergeSentLocalIntoExisting(track, existing, sent);
+      if (!o.quiet) toast("Enlazada con la copia que ya estaba en Telegram, sin duplicarla.");
+      return merged;
+    }
+    L.linkLocalTrackToTelegram(track, sent, Date.now());
+    await putOf("tracks", track);
+    S.pendingLocalIds = (S.pendingLocalIds || []).filter((id) => tid(id) !== tid(track));
+    await kvSet("pendingLocalIds", S.pendingLocalIds).catch(() => {});
+    refreshTrackIndex();
+    if (!o.quiet) toast("Enlazada con tu canal de Telegram, sin duplicar la pista.");
+    return track;
+  } finally {
+    S.sendingLocalIds.delete(tid(track));
+  }
+}
+
 /* ---------- Vistas ---------- */
 function trackRow(t, queueKey, playlistId, index, total, opts) {
   const isCur = current() && tid(current()) === tid(t);
@@ -3399,8 +3895,8 @@ function trackRow(t, queueKey, playlistId, index, total, opts) {
       ${artImg(t)}
       ${opts && opts.showTrackNumber ? `<span class="track-number" aria-label="${t.trackNumber ? "Pista " + esc(t.trackNumber) : "Sin número de pista"}">${t.discNumber && t.discNumber > 1 ? esc(t.discNumber) + "·" : ""}${t.trackNumber ? esc(t.trackNumber) : "–"}</span>` : ""}
       <span class="meta"><span class="t">${esc(t.title)}</span>
-      <span class="s">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</span></span>
-      ${downloaded ? `<span class="dl-badge" title="Descargada">${icon("downloaded")}</span>` : ""}
+      <span class="s">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}${t.source === "local" ? " · Solo en este dispositivo" : ""}</span></span>
+      ${downloaded ? `<span class="dl-badge" title="${t.source === "local" ? "Solo en este dispositivo" : "Descargada"}">${icon("downloaded")}</span>` : ""}
       <span class="dl-status" data-dl-status="${esc(t.id)}" ${S.downloading.has(t.id) ? "" : "hidden"}>${esc((S.downloading.get(t.id) || {}).label || "")}</span>
       <span class="dur">${t.duration ? L.formatTime(t.duration) : ""}</span>
     </button>
@@ -3422,7 +3918,7 @@ function trackList(list, playlistId, opts) {
 }
 function tile(t, queueKey) {
   return `<button class="tile" data-act="play" data-id="${esc(t.id)}" data-queue-key="${esc(queueKey || "")}" aria-label="Reproducir ${esc(t.title)}">${artImg(t)}
-    <span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}</span></button>`;
+    <span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}${t.source === "local" ? " · Solo en este dispositivo" : ""}</span></button>`;
 }
 function backButton(label) {
   return `<button class="btn small secondary back-btn" data-act="back" data-autofocus>${icon("back")}<span>${esc(label)}</span></button>`;
@@ -3473,8 +3969,9 @@ function viewHome() {
       ${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">${artImg(a.tracks[0])}
         <span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)}</span></button>`).join("")}</div>` : ""}
     ${top.length ? `<div class="section"><h2>Más escuchadas</h2></div>${trackList(top)}` : ""}
+    ${localUploadHtml()}
     ${!S.tracks.length ? `<div class="card"><h2>Tu biblioteca está vacía</h2>
-      <p class="muted">Conecta tu bot y reenvía tu música al canal, o prueba con la demo.</p>
+      <p class="muted">Conecta tu bot y reenvía tu música al canal, sube audios desde Archivos o prueba con la demo.</p>
       <div class="row"><button class="btn" data-act="sync">Sincronizar ahora</button>
       <button class="btn secondary" data-act="demo">Cargar demo</button></div></div>` : ""}
   </div>`;
@@ -3496,6 +3993,7 @@ function libraryResultsHtml(list) {
 }
 function viewLibrary() {
   return `<div class="wrap"><div class="section"><h2>Biblioteca</h2><span class="muted">${S.tracks.length} canciones</span></div>
+    ${localUploadHtml()}
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar canción, artista o álbum…" value="${esc(S.query)}" aria-label="Buscar" autocomplete="off"></div>
     <div id="search-results">${libraryResultsHtml()}</div></div>`;
 }
@@ -3623,7 +4121,9 @@ function viewPlaylists() {
       <p class="muted small">Añade canciones desde el menú de opciones de cada canción.</p></div></div>`;
 }
 function viewSettings() {
-  const downloadedCount = S.downloaded.size;
+  const downloadedCount = S.tracks.filter((t) => t.source !== "local" &&
+    S.downloaded.has(tid(t))).length;
+  const localCount = S.tracks.filter((t) => t.source === "local").length;
   const artists = artistKeys().size;
   const plays = S.tracks.reduce((n, t) => n + (t.playCount || 0), 0);
   if (!S.storageRequested) {
@@ -3654,9 +4154,11 @@ function viewSettings() {
       <div class="stat"><div class="n">${S.tracks.length}</div><div class="l">canciones</div></div>
       <div class="stat"><div class="n">${artists}</div><div class="l">artistas</div></div>
       <div class="stat"><div class="n">${downloadedCount}</div><div class="l">descargadas</div></div>
+      <div class="stat"><div class="n">${localCount}</div><div class="l">solo en este dispositivo</div></div>
       <div class="stat"><div class="n">${plays}</div><div class="l">escuchas</div></div>
     </div>
     ${topArtist && topArtist.plays ? `<p class="muted">Tu artista más escuchado: <strong class="text-strong">${esc(topArtist.name)}</strong></p>` : ""}
+    ${localUploadHtml()}
     <div class="card"><h2>MusicP3 en este dispositivo</h2>
       <p><strong>Versión ${APP_VERSION}</strong> · service worker ${SW_VERSION}</p>
       <p class="muted small">${storageText}</p>
@@ -3679,8 +4181,10 @@ function viewSettings() {
         ${healthRow("Artistas sin foto", health.artistsWithoutPhotoCount)}
         ${healthRow("Descargas pendientes", health.pendingDownloads)}
         ${healthRow("Descargas rotas", health.brokenDownloads)}
+        ${healthRow("Solo en este dispositivo", health.localOnly)}
+        ${healthRow("Locales pendientes de reponer", health.localPendingRestore)}
       </div>
-      <p class="muted small">${storageText} Descargas guardadas: ${stats.downloadedCount} (${L.formatBytes(stats.downloadedBytes)} aprox.).</p>
+      <p class="muted small">${storageText} Guardadas sin conexión: ${stats.downloadedCount} (${L.formatBytes(stats.downloadedBytes)} aprox.), de las que ${stats.localDownloaded} son locales. Las locales pendientes de reponer no se pueden reparar desde Telegram: vuelve a elegirlas en Archivos.</p>
       <p class="muted small"><strong class="text-strong">Duplicadas:</strong><br>${dupText}</p>
       <div class="row">
         <button class="btn" data-act="repair-all" ${repair.running ? "disabled" : ""}>Reparar todo</button>
@@ -3697,7 +4201,8 @@ function viewSettings() {
         <div class="stat"><div class="n">${stats.listeningMinutes}</div><div class="l">minutos escuchados aprox.</div></div>
         <div class="stat"><div class="n">${stats.albums}</div><div class="l">álbumes</div></div>
         <div class="stat"><div class="n">${stats.favorites}</div><div class="l">favoritas</div></div>
-        <div class="stat"><div class="n">${stats.downloadedCount}</div><div class="l">descargas · ${L.formatBytes(stats.downloadedBytes)}</div></div>
+        <div class="stat"><div class="n">${stats.downloadedCount}</div><div class="l">guardadas · ${L.formatBytes(stats.downloadedBytes)}</div></div>
+        <div class="stat"><div class="n">${stats.localTracks}</div><div class="l">locales · ${L.formatBytes(stats.localBytes)}</div></div>
         <div class="stat"><div class="n">${stats.plays}</div><div class="l">escuchas</div></div>
       </div>
       ${stats.topTracks.length ? `<h3 class="stats-head">Canciones más escuchadas</h3>${trackList(stats.topTracks.slice(0, 5))}` : ""}
@@ -3757,7 +4262,7 @@ function viewSettings() {
         <span class="accent-preview-text">Texto de detalle</span>
         <span class="muted small">y texto secundario sobre negro</span></div></div>
     <div class="card"><h2>Descargas sin conexión</h2>
-      <p class="muted small">${downloadedCount} canción(es) guardadas en este dispositivo. ${storageText}</p>
+      <p class="muted small">${downloadedCount} descarga(s) de Telegram guardadas en este dispositivo, más ${localCount} canción(es) solo locales protegidas. ${storageText}</p>
       ${(() => {
         const auto = L.sanitizeAutoCacheSettings(S.settings);
         const entries = autoCacheEntries();
@@ -3774,7 +4279,7 @@ function viewSettings() {
         Las que descargas tú a mano quedan fijadas y nunca se expulsan. Una descarga manual siempre va antes que la automática.</p>`;
       })()}
       <button class="btn secondary" data-act="downloads-clear" ${downloadedCount ? "" : "disabled"}>Borrar solo las descargas</button>
-      <p class="muted small">No borra biblioteca, listas, letras ni portadas. Podrás descargarlas otra vez desde Telegram.</p>
+      <p class="muted small">Solo borra descargas de Telegram. No borra biblioteca, listas, letras, portadas ni canciones solo en este dispositivo. Las de Telegram podrás descargarlas otra vez.</p>
     </div>
     <div class="card"><h2>Portadas, artistas y letras</h2>
       <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes. Nunca la miniatura de Telegram. Artistas: foto oficial, género y biografía de Apple Music vía tu relay v2, cruzando tus canciones para no poner homónimos; Deezer queda de respaldo y la foto manual manda siempre. Si Apple bloquea o cambia su página, la ficha degrada a Deezer sin borrar lo guardado. MusicHoarders solo manual desde el menú de la canción. Letras de LRCLIB.</p>
@@ -3802,7 +4307,7 @@ function viewSettings() {
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></details></div>
     <div class="card"><h2>Copia de seguridad</h2>
-      <p class="muted small">Exporta biblioteca, favoritas, listas, letras, sesión/cola y ajustes. Los archivos de descarga no viajan en el JSON: la copia guarda sus ids para saber qué volver a bajar, sin marcar nada como descargado. <strong>El token no va incluido</strong> salvo que lo pidas expresamente. Al importar se fusiona con lo local —lo manual y tu sesión actual mandan— y un relay o token solo entra si lo confirmas aparte.</p>
+      <p class="muted small">Exporta biblioteca, favoritas, listas, letras, sesión/cola y ajustes. Los archivos no viajan en el JSON: la copia guarda qué descargas de Telegram volver a bajar y qué canciones locales quedan pendientes de reponer desde Archivos, sin marcar nada como descargado. <strong>El token no va incluido</strong> salvo que lo pidas expresamente. Al importar se fusiona con lo local —lo manual y tu sesión actual mandan— y un relay o token solo entra si lo confirmas aparte.</p>
       <label class="small"><input type="checkbox" id="export-token"> Incluir también el token (trátalo como una contraseña)</label>
       <div class="row row-mt">
         <button class="btn secondary" data-act="export">Exportar copia</button>
@@ -3847,6 +4352,7 @@ function viewOnboarding() {
     </div>
     <p class="muted small">El enlace compartido no lleva token, biblioteca ni ajustes: quien lo abra conectará su propio bot.</p>
     ${environmentNotice()}
+    ${localUploadHtml()}
     <div class="card"><h2>Empieza en este orden</h2>
       <ol class="guide">
         <li><strong>Abre MusicP3 en ${CLIENT_ENV.ios ? "Safari" : CLIENT_ENV.android ? "Chrome" : "tu navegador"}</strong>, no dentro de Instagram, Telegram u otra app.</li>
@@ -3958,7 +4464,7 @@ function playerView() {
       </div>
       <div class="player-main-col">
         <h2>${esc(t.title)}</h2>
-        <p class="artist">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</p>
+        <p class="artist">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}${t.source === "local" ? " · Solo en este dispositivo" : ""}</p>
         ${(() => { const name = L.primaryArtist(t.artist); const key = L.normalize(name);
           const entry = artistKeys().get(key); if (!entry) return "";
           return `<button type="button" class="player-artist-chip" data-act="open-artist" data-id="${esc(key)}"
@@ -4090,6 +4596,10 @@ function menuView() {
   if (!menuTrackId) return "";
   const t = trackById(menuTrackId); if (!t) return "";
   const artists = L.parseArtists(t.artist);
+  const localPlan = t.source === "local" ? L.telegramSendPlan(t, {
+    chatId: L.knownTelegramChatId(S.tracks), hasToken: !!S.token,
+    online: navigator.onLine,
+  }) : null;
   const item = (act, ic, label, extra) =>
     `<button class="item" data-act="${act}" data-id="${esc(t.id)}" ${extra || ""}>${icon(ic)}<span>${label}</span></button>`;
   return `<div class="menu" data-act="menu-close"><div class="sheet" role="dialog" aria-modal="true" aria-label="Opciones de ${esc(t.title)}">
@@ -4098,11 +4608,22 @@ function menuView() {
     ${item("play-next", "next", "Reproducir siguiente")}
     ${item("queue-add", "plus", "Añadir a la cola")}
     ${item("fav", t.favorite ? "heartFill" : "heart", t.favorite ? "Quitar de favoritas" : "Añadir a favoritas")}
-    ${S.downloaded.has(tid(t))
-      ? item("download-remove", "downloaded", "Eliminar descarga")
-      : S.downloading.has(t.id)
-        ? item("download", "download", esc(S.downloading.get(t.id).label || "Descargando…"))
-        : item("download", "download", "Descargar para sin conexión")}
+    ${t.source === "local" ? `<div class="local-menu-note">
+        <strong>Solo en este dispositivo.</strong>
+        <span>${S.downloaded.has(tid(t))
+          ? "El audio está guardado aquí y suena sin conexión. Borrar descargas no lo toca."
+          : "Falta el archivo local: repónlo desde Archivos para escucharlo."}</span>
+        ${localPlan.viable
+          ? item("local-send-telegram", "share",
+              S.sendingLocalIds.has(tid(t)) ? "Enviando a tu canal…" : "Enviar a mi canal de Telegram",
+              S.sendingLocalIds.has(tid(t)) ? "disabled" : "")
+          : `<span class="muted small">No se promete sincronización: ${esc(localPlan.reason)}</span>`}
+      </div>`
+      : S.downloaded.has(tid(t))
+        ? item("download-remove", "downloaded", "Eliminar descarga")
+        : S.downloading.has(t.id)
+          ? item("download", "download", esc(S.downloading.get(t.id).label || "Descargando…"))
+          : item("download", "download", "Descargar para sin conexión")}
     ${item("metadata-edit", "library", "Editar metadatos")}
     ${metadataEditId === tid(t) ? `<div class="metadata-form" aria-label="Editar metadatos de ${esc(t.title)}">
       <p class="muted small">Lo que guardes aquí queda protegido: «Reparar todo», Deezer y las etiquetas no lo pisarán.</p>
@@ -4134,7 +4655,7 @@ function menuView() {
     ${t.artwork === "manual" ? item("track-art-remove", "trash", "Quitar portada manual") : ""}
     ${artists.map((a) => `<button class="item" data-act="open-artist" data-id="${esc(L.normalize(a))}">${icon("artists")}<span>Ver a ${esc(a)}</span></button>`).join("")}
     ${S.playlists.map((p) => `<button class="item" data-act="playlist-add" data-id="${esc(p.id)}" data-track="${esc(t.id)}">${icon("playlists")}<span>Añadir a «${esc(p.name)}»</span></button>`).join("")}
-    <button class="item danger-item" data-act="track-delete" data-id="${esc(t.id)}">${icon("trash")}<span>Quitar de la biblioteca local</span></button>
+    <button class="item danger-item" data-act="track-delete" data-id="${esc(t.id)}">${icon("trash")}<span>${t.source === "local" ? "Borrar de este dispositivo" : "Quitar de la biblioteca local"}</span></button>
     <button class="item cancel-item" data-act="menu-close">${icon("close")}<span>Cancelar</span></button>
   </div></div>`;
 }
@@ -4389,8 +4910,14 @@ async function importBackup(file) {
     ]);
     S.pendingDownloadIds = [...new Set([...(S.pendingDownloadIds || []),
       ...merged.pendingDownloadIds].map(tid))]
-      .filter((id) => trackById(id) && !S.downloaded.has(id));
+      .filter((id) => trackById(id) && trackById(id).source !== "local" &&
+        !S.downloaded.has(id));
     await kvSet("pendingDownloadIds", S.pendingDownloadIds).catch(() => {});
+    S.pendingLocalIds = [...new Set([...(S.pendingLocalIds || []),
+      ...(merged.pendingLocalIds || [])].map(tid))]
+      .filter((id) => trackById(id) && trackById(id).source === "local" &&
+        !S.downloaded.has(id));
+    await kvSet("pendingLocalIds", S.pendingLocalIds).catch(() => {});
     await kvSet("settings", S.settings); applyAccent();
     refreshTrackIndex();
     S.healthLyrics = null;
@@ -4428,6 +4955,8 @@ async function importBackup(file) {
       `${st.addedLyrics + st.mergedLyrics} letras` +
       (merged.pendingDownloadIds.length
         ? `. ${merged.pendingDownloadIds.length} descarga(s) de la copia hay que volver a bajarlas` : "") +
+      ((merged.pendingLocalIds || []).length
+        ? `. ${(merged.pendingLocalIds || []).length} canción(es) locales quedan pendientes de reponer desde Archivos` : "") +
       `. Lo local manual y tu sesión actual mandan.${tokenNote}`);
     replaceRoute({ view: "home", arg: null, player: false, menu: null }); enrichAll();
   } catch (e) { toast("No se pudo importar: " + e.message); }
@@ -4497,10 +5026,42 @@ function bind(root) {
       renderMainView();
     });
   }
+  scope.querySelectorAll("[data-local-field]").forEach((input) => {
+    if (input.dataset.boundLocalField) return;
+    input.dataset.boundLocalField = "1";
+    input.addEventListener("input", () => {
+      const item = S.localUpload.items[Number(input.dataset.localItem)];
+      if (!item || !item.draft) return;
+      const fieldName = input.dataset.localField;
+      item.draft[fieldName] = input.value;
+      if (!item.editedFields.includes(fieldName)) item.editedFields.push(fieldName);
+      item.draft.duplicates = L.findLocalDuplicates(item.draft, [
+        ...S.tracks,
+        ...S.localUpload.items.filter((other) => other !== item && other.draft && !other.savedTrackId)
+          .map((other) => ({ ...other.draft, id: "draft", source: "local" })),
+      ]);
+    });
+  });
+  scope.querySelectorAll("[data-local-check]").forEach((input) => {
+    if (input.dataset.boundLocalCheck) return;
+    input.dataset.boundLocalCheck = "1";
+    input.addEventListener("change", () => {
+      const item = S.localUpload.items[Number(input.dataset.localItem)];
+      if (!item) return;
+      if (input.dataset.localCheck === "duplicate") item.duplicateConfirmed = input.checked;
+      if (input.dataset.localCheck === "send") item.sendToTelegram = input.checked;
+    });
+  });
   scope.querySelectorAll("[data-act-file]").forEach((input) => {
     if (input.dataset.boundFile) return;
     input.dataset.boundFile = "1";
     input.addEventListener("change", async () => {
+      if (input.dataset.actFile === "local-audio") {
+        const files = [...(input.files || [])];
+        input.value = "";
+        await prepareLocalUploads(files);
+        return;
+      }
       const file = input.files && input.files[0]; if (!file) return;
       if (input.dataset.actFile === "import") importBackup(file);
       if (input.dataset.actFile === "track-art") {
@@ -4554,6 +5115,29 @@ document.addEventListener("click", async (ev) => {
         : "Usa el menú del navegador: Instalar app o Añadir a pantalla de inicio.");
       break; }
     case "downloads-clear": removeAllDownloads(); break;
+    case "local-upload-save": saveLocalUploads(); break;
+    case "local-upload-cancel":
+      if (!S.localUpload.preparing && !S.localUpload.saving) {
+        S.localUpload = { items: [], preparing: false, saving: false,
+          done: 0, total: 0, summary: "" };
+        renderUploadSurface();
+      }
+      break;
+    case "local-upload-remove": {
+      if (S.localUpload.preparing || S.localUpload.saving) break;
+      S.localUpload.items.splice(Number(id), 1);
+      S.localUpload.total = S.localUpload.items.length;
+      S.localUpload.done = Math.min(S.localUpload.done, S.localUpload.total);
+      renderUploadSurface();
+      break; }
+    case "local-send-telegram": {
+      const t = trackById(id); if (!t) break;
+      try {
+        await sendLocalTrackToTelegram(t);
+        replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
+        renderMainView(); if (playerOpen) renderPlayerSlot();
+      } catch (e) { toast(e.message); renderMenuSlot(); }
+      break; }
     case "repair-all": repairAllLibrary(); break;
     case "repair-cancel":
       S.repair.cancelled = true;
@@ -4778,7 +5362,9 @@ document.addEventListener("click", async (ev) => {
       if (t) { toast("Rehaciendo portada desde el archivo…"); enqueueArtwork(t, 0, true); } break; }
     case "track-delete": {
       const t = trackById(id);
-      if (t && confirm(`¿Quitar «${t.title}» de la biblioteca local? Seguirá en tu canal de Telegram.`)) {
+      if (t && confirm(t.source === "local"
+        ? `¿Borrar «${t.title}» de este dispositivo? Se borrará también su audio local; no está en Telegram salvo que lo hayas enviado antes.`
+        : `¿Quitar «${t.title}» de la biblioteca local? Seguirá en tu canal de Telegram.`)) {
         const wasPlaying = !audio.paused;
         const cleaned = L.removeTrackReferences(
           { queue: S.queue, qIndex: S.qIndex, playlists: S.playlists,
@@ -4796,6 +5382,8 @@ document.addEventListener("click", async (ev) => {
         S.downloaded.delete(tid(id)); S.downloadedOpaque.delete(tid(id)); S.opaqueCached.delete(tid(id));
         S.pendingDownloadIds = (S.pendingDownloadIds || []).filter((x) => tid(x) !== tid(id));
         kvSet("pendingDownloadIds", S.pendingDownloadIds).catch(() => {});
+        S.pendingLocalIds = (S.pendingLocalIds || []).filter((x) => tid(x) !== tid(id));
+        kvSet("pendingLocalIds", S.pendingLocalIds).catch(() => {});
         delete S.opaqueVerified[tid(id)]; clearArtUrl(id);
         if (cleaned.wasCurrent) {
           const nextTrack = cleaned.nextId ? trackById(cleaned.nextId) : null;
@@ -4807,7 +5395,9 @@ document.addEventListener("click", async (ev) => {
           }
         }
         await saveSession();
-        toast("Quitada de este dispositivo, de la cola y de tus listas.");
+        toast(t.source === "local"
+          ? "Canción local y su audio borrados de este dispositivo."
+          : "Quitada de este dispositivo, de la cola y de tus listas.");
         replaceRoute({ menu: null, player: playerOpen }, { scroll: window.scrollY || 0 });
       }
       break; }
@@ -5024,11 +5614,13 @@ async function searchExternalArtworkAll() {
 /* ---------- Arranque ---------- */
 (async function boot() {
   try {
-    const [token, bot, offset, offsetByBot, settings, lastSync, session, diagnostic, artDiagnostic, playbackDiagnostic, pendingDownloadIds] = await Promise.all([
-      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("offsetByBot"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"), kvGet("lastArtworkDiagnostic"), kvGet("lastPlaybackDiagnostic"), kvGet("pendingDownloadIds"),
+    const [token, bot, offset, offsetByBot, settings, lastSync, session, diagnostic, artDiagnostic, playbackDiagnostic, pendingDownloadIds, pendingLocalIds] = await Promise.all([
+      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("offsetByBot"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"), kvGet("lastArtworkDiagnostic"), kvGet("lastPlaybackDiagnostic"), kvGet("pendingDownloadIds"), kvGet("pendingLocalIds"),
     ]);
     S.pendingDownloadIds = Array.isArray(pendingDownloadIds)
       ? pendingDownloadIds.map(tid).filter(Boolean) : [];
+    S.pendingLocalIds = Array.isArray(pendingLocalIds)
+      ? pendingLocalIds.map(tid).filter(Boolean) : [];
     S.token = token || null; S.bot = bot || null;
     S.offsetByBot = offsetByBot && typeof offsetByBot === "object" ? offsetByBot : {};
     if (S.bot && S.offsetByBot[L.telegramBotKey(S.bot)] == null && offset) {
@@ -5046,7 +5638,10 @@ async function searchExternalArtworkAll() {
       trackIds: (pl.trackIds || []).map(tid) }));
     S.artists = new Map(artists.map((a) => [a.key, a]));
     refreshTrackIndex();
-    S.pendingDownloadIds = S.pendingDownloadIds.filter((id) => trackById(id));
+    S.pendingDownloadIds = S.pendingDownloadIds.filter((id) =>
+      trackById(id) && trackById(id).source !== "local");
+    S.pendingLocalIds = S.pendingLocalIds.filter((id) =>
+      trackById(id) && trackById(id).source === "local");
     {
       const durations = {};
       for (const t of S.tracks) durations[tid(t)] = t.duration || 0;
@@ -5083,6 +5678,8 @@ async function searchExternalArtworkAll() {
     const background = async () => {
       await ensureServiceWorker().catch(() => null);
       await refreshDownloaded().catch(() => {});
+      S.pendingLocalIds = pendingLocalSet();
+      kvSet("pendingLocalIds", S.pendingLocalIds).catch(() => {});
       // Fuente lista pero pausada, en la posición guardada. Si el usuario ya
       // tocó reproducir, la generación anti-carreras descarta esta carga.
       const restoredTrack = current();

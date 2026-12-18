@@ -444,3 +444,27 @@ select{margin-bottom:8px}
 .metadata-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
 .metadata-grid>span{min-width:0}
 @media (max-width:560px){.metadata-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}}
+
+
+/* Arreglo 19: subir música desde Archivos */
+.local-upload{border-color:rgba(255,122,41,.45)}
+.local-upload progress{width:100%;height:12px;accent-color:var(--accent);margin:12px 0 4px}
+.local-upload-list{display:flex;flex-direction:column;gap:12px;margin-top:14px}
+.local-upload-item{background:var(--surface2);border:1px solid var(--line);border-radius:14px;
+  padding:14px;min-width:0}
+.local-upload-head{display:flex;align-items:flex-start;gap:10px;min-width:0}
+.local-upload-head .meta{flex:1;min-width:0}
+.local-upload-head .t,.local-upload-head .s{display:block;overflow-wrap:anywhere}
+.local-upload-head .t{font-weight:800}
+.local-upload-head .s{color:var(--muted);font-size:.88rem;margin-top:2px}
+.local-upload-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.local-upload-grid>span{min-width:0}
+.local-upload-grid label{margin-top:8px}
+.local-upload-grid input{width:100%;min-width:0;background:var(--surface);border:1px solid var(--line);
+  color:var(--text);border-radius:12px;padding:12px 13px;font-size:16px;min-height:48px}
+.local-check{display:flex;align-items:flex-start;gap:4px;line-height:1.45;margin:12px 0}
+.local-check input{flex:0 0 auto;margin-top:1px}
+.local-menu-note{display:flex;flex-direction:column;gap:6px;background:var(--surface2);
+  border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:10px 0;line-height:1.45}
+.local-menu-note .item{border-bottom:0!important}
+@media (max-width:560px){.local-upload-grid{grid-template-columns:1fr}}

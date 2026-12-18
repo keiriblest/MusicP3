@@ -413,12 +413,22 @@
       lyrics: ((state && state.lyrics) || []).map(sanitizeImportedLyrics).filter(Boolean),
       // Solo ids: los blobs de descarga no viajan en JSON. Sirven para saber
       // qué volver a bajar; importar nunca marca nada como descargado.
-      downloadedIds: [...new Set(((state && state.downloadedIds) || []).map(normalizeId).filter(Boolean))],
+      downloadedIds: [...new Set(((state && state.downloadedIds) || []).map(normalizeId)
+        .filter((id) => {
+          const track = tracks.find((t) => normalizeId(t && t.id) === id);
+          return id && (!track || track.source !== "local");
+        }))],
+      // El audio local no viaja en JSON: estos ids quedan pendientes de
+      // reponer desde Archivos en otro dispositivo, nunca descargados.
+      localTrackIds: [...new Set(tracks.filter((t) => t && t.source === "local")
+        .map((t) => normalizeId(t.id)).filter(Boolean))],
+      pendingLocalIds: [...new Set(tracks.filter((t) => t && t.source === "local")
+        .map((t) => normalizeId(t.id)).filter(Boolean))],
     };
     if (includeToken && state && state.token) out.token = state.token;
     return out;
   }
-  const IMPORT_LIMITS = { tracks: 10000, playlists: 1000, artists: 5000, playlistTracks: 10000, lyrics: 10000, downloadedIds: 10000 };
+  const IMPORT_LIMITS = { tracks: 10000, playlists: 1000, artists: 5000, playlistTracks: 10000, lyrics: 10000, downloadedIds: 10000, localTrackIds: 10000, pendingLocalIds: 10000 };
   function cleanString(value, max) {
     return typeof value === "string" ? value.slice(0, max || 500) : "";
   }
@@ -470,7 +480,7 @@
       title, artist, album: cleanString(raw.album, 500),
       genre: cleanString(raw.genre, 200),
       duration: cleanNumber(raw.duration, 0, 86400),
-      size: cleanNumber(raw.size, 0, MAX_FILE_BYTES * 4),
+      size: cleanNumber(raw.size, 0, 100 * 1024 * 1024),
       mime: cleanString(raw.mime, 100) || "audio/mpeg",
       trackNumber: raw.trackNumber == null ? null : cleanNumber(raw.trackNumber, 0, 10000) || null,
       discNumber: raw.discNumber == null ? null : cleanNumber(raw.discNumber, 0, 1000) || null,
@@ -489,8 +499,13 @@
       externalCheckedAt: cleanNumber(raw.externalCheckedAt, 0),
       artworkError: cleanString(raw.artworkError, 500),
       artworkBroken: false, artworkBrokenAt: 0,
-      autoCached: raw.autoCached === true,
-      autoCachedAt: cleanNumber(raw.autoCachedAt, 0),
+      autoCached: source !== "local" && raw.autoCached === true,
+      autoCachedAt: source !== "local" ? cleanNumber(raw.autoCachedAt, 0) : 0,
+      localOnly: source === "local" || raw.localOnly === true && source !== "telegram",
+      localFileName: cleanString(raw.localFileName, 500),
+      localFingerprint: cleanString(raw.localFingerprint, 500),
+      localAddedAt: cleanNumber(raw.localAddedAt, 0),
+      telegramSentAt: cleanNumber(raw.telegramSentAt, 0),
     };
   }
   function sanitizeImportedArtist(raw) {
@@ -530,6 +545,10 @@
           data.lyrics.length > IMPORT_LIMITS.lyrics)) ||
         (data.downloadedIds != null && (!Array.isArray(data.downloadedIds) ||
           data.downloadedIds.length > IMPORT_LIMITS.downloadedIds)) ||
+        (data.localTrackIds != null && (!Array.isArray(data.localTrackIds) ||
+          data.localTrackIds.length > IMPORT_LIMITS.localTrackIds)) ||
+        (data.pendingLocalIds != null && (!Array.isArray(data.pendingLocalIds) ||
+          data.pendingLocalIds.length > IMPORT_LIMITS.pendingLocalIds)) ||
         (data.session != null && (typeof data.session !== "object" ||
           Array.isArray(data.session)))) {
       throw new Error("El archivo no es una copia válida de MusicP3.");
@@ -582,6 +601,12 @@
       lyrics,
       downloadedIds: [...new Set((data.downloadedIds || [])
         .map((x) => normalizeId(x).slice(0, 200)).filter(Boolean))],
+      localTrackIds: [...new Set([...(data.localTrackIds || []),
+        ...tracks.filter((t) => t.source === "local").map((t) => t.id)]
+        .map((x) => normalizeId(x).slice(0, 200)).filter(Boolean))],
+      pendingLocalIds: [...new Set([...(data.pendingLocalIds || []),
+        ...tracks.filter((t) => t.source === "local").map((t) => t.id)]
+        .map((x) => normalizeId(x).slice(0, 200)).filter(Boolean))],
       importMeta: {
         hasProxy: !!proxyUrl, proxyUrl: proxyUrl || "",
         hasToken: !!token, skippedTracks,
@@ -610,7 +635,8 @@
       const before = JSON.stringify(local);
       local.manualFields = sanitizeManualFields(local.manualFields);
       const incomingManual = sanitizeManualFields(incoming.manualFields);
-      for (const field of ["fileId", "fileUniqueId", "album", "genre", "artworkSource",
+      for (const field of ["fileId", "fileUniqueId", "messageId", "chatId",
+        "localFileName", "localFingerprint", "album", "genre", "artworkSource",
         "artworkFallbackSource"])
         if (!local[field] && incoming[field] && !local.manualFields.includes(field)) {
           local[field] = incoming[field];
@@ -622,6 +648,14 @@
           if (incomingManual.includes(field)) local.manualFields.push(field);
         }
       local.manualFields = sanitizeManualFields(local.manualFields);
+      if (local.source === "local" && incoming.source === "telegram" && incoming.fileId) {
+        local.source = "telegram"; local.localOnly = false;
+        local.telegramSentAt = incoming.telegramSentAt || local.telegramSentAt || 0;
+      } else if (local.source === "telegram") local.localOnly = false;
+      else if (incoming.source === "local") local.localOnly = true;
+      local.localAddedAt = Math.min(...[local.localAddedAt, incoming.localAddedAt]
+        .map(Number).filter((n) => n > 0), Infinity);
+      if (!isFinite(local.localAddedAt)) local.localAddedAt = 0;
       local.favorite = !!(local.favorite || incoming.favorite);
       local.playCount = Math.max(Number(local.playCount) || 0, Number(incoming.playCount) || 0);
       local.lastPlayedAt = Math.max(Number(local.lastPlayedAt) || 0, Number(incoming.lastPlayedAt) || 0);
@@ -697,7 +731,14 @@
       settings: { ...(cur.settings || {}), ...(inc.settings || {}) },
       session, stats,
       pendingDownloadIds: [...new Set((inc.downloadedIds || []).map(normalizeId)
-        .filter((id) => id && tracksById.has(id) && !currentDownloaded.has(id)))],
+        .filter((id) => id && tracksById.has(id) && !currentDownloaded.has(id) &&
+          tracksById.get(id).source !== "local"))],
+      pendingLocalIds: [...new Set([...(inc.pendingLocalIds || []),
+        ...(inc.localTrackIds || []),
+        ...tracks.filter((t) => t.source === "local").map((t) => t.id)]
+        .map(normalizeId)
+        .filter((id) => id && tracksById.has(id) &&
+          tracksById.get(id).source === "local" && !currentDownloaded.has(id)))],
     };
   }
 
@@ -2558,6 +2599,192 @@ export default {
     if (!title || !artist) throw new Error("El título y el artista no pueden quedar vacíos.");
     return applyMetadataPatch(track, { ...values, title, artist }, { manual: true, at });
   }
+
+  /* ---------- Paquete C: subir música desde el dispositivo ---------- */
+  const MAX_LOCAL_FILE_BYTES = 100 * 1024 * 1024;
+  const MAX_LOCAL_FILES = 50;
+  const MAX_LOCAL_BATCH_BYTES = 500 * 1024 * 1024;
+  const LOCAL_AUDIO_TYPES = {
+    mp3: "audio/mpeg", m4a: "audio/mp4", aac: "audio/aac", wav: "audio/wav",
+    flac: "audio/flac", ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/opus",
+    aif: "audio/aiff", aiff: "audio/aiff", caf: "audio/x-caf", mp4: "audio/mp4",
+  };
+  function localAudioExtension(name) {
+    const m = String(name || "").toLowerCase().match(/\.([a-z0-9]{2,5})$/);
+    return m ? m[1] : "";
+  }
+  function validateLocalAudioFile(file) {
+    const name = String((file && file.name) || "").trim();
+    const size = Number(file && file.size) || 0;
+    const type = String((file && file.type) || "").toLowerCase().split(";")[0].trim();
+    const extension = localAudioExtension(name);
+    const knownMime = LOCAL_AUDIO_TYPES[extension] || "";
+    if (!name) return { ok: false, error: "Archivo sin nombre.", extension, mime: type };
+    if (!size) return { ok: false, error: "El archivo está vacío.", extension, mime: type };
+    if (size > MAX_LOCAL_FILE_BYTES) return { ok: false,
+      error: "Pesa " + formatBytes(size) + "; el máximo local por canción es " +
+        formatBytes(MAX_LOCAL_FILE_BYTES) + ".", extension, mime: type || knownMime };
+    const audioMime = type.startsWith("audio/") || type === "application/ogg";
+    if (!knownMime && !audioMime) return { ok: false,
+      error: "No parece un archivo de audio compatible (MP3, M4A, AAC, WAV, FLAC, OGG u OPUS).",
+      extension, mime: type };
+    // iOS Archivos a veces entrega type vacío o genérico: manda la extensión.
+    const mime = audioMime && type !== "audio/x-m4a" ? type : (knownMime || type || "audio/mpeg");
+    return { ok: true, error: "", extension, mime: mime === "audio/x-wav" ? "audio/wav" : mime };
+  }
+  function localFileFingerprint(file) {
+    return [String((file && file.name) || "").toLowerCase(),
+      Number(file && file.size) || 0, Number(file && file.lastModified) || 0].join("|");
+  }
+  function filenameMetadata(name) {
+    const base = String(name || "").replace(/\.[a-z0-9]{2,5}$/i, "")
+      .replace(/[_]+/g, " ").replace(/\s+/g, " ").trim();
+    const numbered = base.replace(/^\d{1,3}\s*[-.)]\s*/, "");
+    const cut = numbered.indexOf(" - ");
+    if (cut > 0) return { artist: numbered.slice(0, cut).trim(),
+      title: numbered.slice(cut + 3).trim() };
+    return { artist: "", title: numbered };
+  }
+  function findLocalDuplicates(candidate, tracks) {
+    const c = candidate || {};
+    const title = normalize(cleanLyricsTitle(c.title || ""));
+    const artist = normalize(primaryArtist(c.artist || ""));
+    const duration = Number(c.duration) || 0;
+    const fingerprint = String(c.localFingerprint || c.fingerprint || "");
+    const fileName = String(c.localFileName || c.fileName || c.name || "").toLowerCase();
+    const size = Number(c.size) || 0;
+    return (tracks || []).filter((track) => {
+      if (!track) return false;
+      if (fingerprint && track.localFingerprint === fingerprint) return true;
+      if (fileName && size && String(track.localFileName || "").toLowerCase() === fileName &&
+          Number(track.size) === size) return true;
+      if (!title || !artist || !duration) return false;
+      return normalize(cleanLyricsTitle(track.title || "")) === title &&
+        normalize(primaryArtist(track.artist || "")) === artist &&
+        Math.abs((Number(track.duration) || 0) - duration) <= 2;
+    }).map((track) => ({ id: normalizeId(track.id), title: track.title,
+      artist: track.artist, duration: Number(track.duration) || 0,
+      source: track.source || "telegram" }));
+  }
+  function localTrackDraft(file, parsed, duration, existingTracks) {
+    const check = validateLocalAudioFile(file);
+    const tags = (parsed && parsed.tags) || {};
+    const fromName = filenameMetadata(file && file.name);
+    const draft = {
+      fileName: String((file && file.name) || ""),
+      localFileName: String((file && file.name) || ""),
+      localFingerprint: localFileFingerprint(file),
+      size: Number(file && file.size) || 0,
+      mime: check.mime || "audio/mpeg",
+      duration: Math.round(Number(duration) || 0),
+      title: metadataValue("title", tags.title) || fromName.title || "Sin título",
+      artist: metadataValue("artist", tags.artist) || fromName.artist || "Artista desconocido",
+      album: metadataValue("album", tags.album) || "",
+      trackNumber: metadataValue("trackNumber", tags.trackNumber),
+      discNumber: metadataValue("discNumber", tags.discNumber),
+      genre: metadataValue("genre", tags.genre) || "",
+      year: metadataValue("year", tags.year),
+      artworkState: parsed && parsed.artwork ? "found" :
+        parsed && parsed.state === "missing" ? "missing" : "unknown",
+      valid: check.ok, error: check.error || "",
+    };
+    draft.duplicates = check.ok ? findLocalDuplicates(draft, existingTracks || []) : [];
+    draft.duplicate = draft.duplicates.length > 0;
+    return draft;
+  }
+  function buildLocalTrack(draft, id, now, editedFields) {
+    const d = draft || {};
+    const title = metadataValue("title", d.title);
+    const artist = metadataValue("artist", d.artist);
+    if (!title || !artist) throw new Error("El título y el artista no pueden quedar vacíos.");
+    const at = Number(now) || Date.now();
+    return {
+      id: normalizeId(id), source: "local", localOnly: true,
+      fileId: null, fileUniqueId: null, messageId: null, chatId: null,
+      title, artist, album: metadataValue("album", d.album) || "",
+      genre: metadataValue("genre", d.genre) || "",
+      duration: Math.round(Number(d.duration) || 0),
+      size: Number(d.size) || 0, mime: String(d.mime || "audio/mpeg"),
+      trackNumber: metadataValue("trackNumber", d.trackNumber),
+      discNumber: metadataValue("discNumber", d.discNumber),
+      year: metadataValue("year", d.year),
+      manualFields: sanitizeManualFields(editedFields || []),
+      addedAt: at, localAddedAt: at,
+      localFileName: String(d.localFileName || d.fileName || "").slice(0, 500),
+      localFingerprint: String(d.localFingerprint || "").slice(0, 500),
+      favorite: false, playCount: 0, lastPlayedAt: 0,
+      artwork: d.artworkState === "found" ? "embedded" : null,
+      artworkUrl: null, artworkFallbackUrl: null, artworkSource: "",
+      artworkFallbackSource: "",
+      embeddedState: d.artworkState === "found" ? "found" :
+        d.artworkState === "missing" ? "missing" : null,
+      embeddedRetryAt: 0, artworkRetryAt: 0, artworkCheckedAt: at,
+      externalCheckedAt: 0, artworkError: "", artworkBroken: false,
+      autoCached: false, autoCachedAt: 0, telegramSentAt: 0,
+    };
+  }
+  function knownTelegramChatId(tracks) {
+    const rows = new Map();
+    for (const track of tracks || []) {
+      if (!track || track.chatId == null || track.chatId === "") continue;
+      const id = String(track.chatId);
+      const row = rows.get(id) || { id, count: 0, latest: 0 };
+      row.count++; row.latest = Math.max(row.latest, Number(track.addedAt) || 0);
+      rows.set(id, row);
+    }
+    // Si hay más de un canal en la biblioteca, no adivinamos destino.
+    if (rows.size !== 1) return null;
+    return [...rows.values()][0].id;
+  }
+  function telegramSendPlan(track, options) {
+    const o = options || {};
+    const chatId = o.chatId == null || o.chatId === "" ? null : String(o.chatId);
+    const size = Number(track && track.size) || 0;
+    const extension = localAudioExtension(track && (track.localFileName || ""));
+    const mime = String((track && track.mime) || "").toLowerCase();
+    const method = ["mp3", "m4a"].includes(extension) ||
+      ["audio/mpeg", "audio/mp4", "audio/x-m4a"].includes(mime)
+      ? "sendAudio" : "sendDocument";
+    let reason = "";
+    if (!track || track.source !== "local") reason = "Solo se envían canciones locales.";
+    else if (!o.hasToken) reason = "Conecta primero tu bot.";
+    else if (!chatId) reason = "No se conoce el canal: sincroniza primero una canción del canal.";
+    else if (o.online === false) reason = "Sin conexión.";
+    else if (!size) reason = "No se conoce el tamaño del archivo local.";
+    else if (size > MAX_FILE_BYTES) reason = "Pesa " + formatBytes(size) +
+      "; para enlazarla con Telegram debe pesar 20 MB o menos. Se queda local.";
+    return { viable: !reason, reason, method,
+      field: method === "sendAudio" ? "audio" : "document", chatId,
+      maxBytes: MAX_FILE_BYTES };
+  }
+  function parseTelegramSentMessage(result) {
+    const message = result && typeof result === "object" ? result : null;
+    const file = message && (message.audio || message.document);
+    if (!message || !file || !file.file_id) return null;
+    return {
+      fileId: String(file.file_id),
+      fileUniqueId: String(file.file_unique_id || file.file_id),
+      messageId: message.message_id == null ? null : Number(message.message_id),
+      chatId: message.chat && message.chat.id != null ? String(message.chat.id) : null,
+      size: Number(file.file_size) || 0,
+      mime: String(file.mime_type || ""),
+      duration: Number(file.duration) || 0,
+      title: String(file.title || ""), performer: String(file.performer || ""),
+    };
+  }
+  function linkLocalTrackToTelegram(track, sent, at) {
+    const parsed = sent && sent.fileId ? sent : parseTelegramSentMessage(sent);
+    if (!track || !parsed) throw new Error("Telegram no devolvió el archivo enviado.");
+    track.source = "telegram"; track.localOnly = false;
+    track.fileId = parsed.fileId; track.fileUniqueId = parsed.fileUniqueId;
+    track.messageId = parsed.messageId; track.chatId = parsed.chatId || track.chatId || null;
+    if (parsed.size) track.size = parsed.size;
+    if (parsed.mime) track.mime = parsed.mime;
+    if (!track.duration && parsed.duration) track.duration = parsed.duration;
+    track.telegramSentAt = Number(at) || Date.now();
+    track.autoCached = false; track.autoCachedAt = 0;
+    return track;
+  }
   function duplicateTrackGroups(tracks) {
     const buckets = new Map();
     for (const track of tracks || []) {
@@ -2598,9 +2825,18 @@ export default {
       : new Map((o.savedArtists || []).map((a) => [a && a.key, a]));
     const entries = o.artistEntries || [];
     const downloaded = new Set((o.downloadedIds || []).map(normalizeId));
+    const trackByIdHealth = new Map(tracks.map((t) => [normalizeId(t.id), t]));
     const pending = [...new Set((o.pendingDownloadIds || []).map(normalizeId))]
-      .filter((id) => id && !downloaded.has(id));
-    const broken = [...new Set((o.brokenDownloadIds || []).map(normalizeId))].filter(Boolean);
+      .filter((id) => id && !downloaded.has(id) &&
+        (!trackByIdHealth.has(id) || trackByIdHealth.get(id).source !== "local"));
+    const broken = [...new Set((o.brokenDownloadIds || []).map(normalizeId))]
+      .filter((id) => id && (!trackByIdHealth.has(id) ||
+        trackByIdHealth.get(id).source !== "local"));
+    const localTracks = tracks.filter((t) => t.source === "local");
+    const pendingLocal = [...new Set([...(o.pendingLocalIds || []),
+      ...localTracks.map((t) => t.id)].map(normalizeId))]
+      .filter((id) => id && trackByIdHealth.has(id) &&
+        trackByIdHealth.get(id).source === "local" && !downloaded.has(id));
     const idsWhere = (fn) => tracks.filter(fn).map((t) => normalizeId(t.id));
     const missing = {
       album: idsWhere((t) => !String(t.album || "").trim()),
@@ -2613,6 +2849,7 @@ export default {
         return !row || !(row.synced || row.plain);
       }),
       artwork: idsWhere((t) => !t.artwork && !t.artworkUrl),
+      localRestore: pendingLocal,
     };
     const duplicates = duplicateTrackGroups(tracks);
     const artistsWithoutPhoto = entries.filter((entry) => {
@@ -2635,14 +2872,19 @@ export default {
       downloaded: downloaded.size,
       pendingDownloads: pending.length,
       brokenDownloads: broken.length,
+      localOnly: localTracks.length,
+      localPendingRestore: pendingLocal.length,
+      localBytes: localTracks.reduce((n, t) => n + (Number(t.size) || 0), 0),
     };
     const issueTracks = new Set([
       ...missing.album, ...missing.trackNumber, ...missing.genre, ...missing.year,
       ...missing.duration, ...missing.lyrics, ...missing.artwork,
       ...duplicates.flatMap((g) => g.trackIds), ...pending, ...broken,
+      ...pendingLocal,
     ]);
     return { counts, missing, duplicates, artistsWithoutPhoto,
       pendingDownloadIds: pending, brokenDownloadIds: broken,
+      pendingLocalIds: pendingLocal,
       storage: o.storage || {}, issueTrackIds: [...issueTracks],
       healthy: issueTracks.size === 0 && artistsWithoutPhoto.length === 0 };
   }
@@ -2677,6 +2919,11 @@ export default {
     return {
       tracks: tracks.length, artists: artistMap.size, albums: albumKeys.size,
       favorites: tracks.filter((t) => t.favorite).length,
+      localTracks: tracks.filter((t) => t.source === "local").length,
+      localBytes: tracks.filter((t) => t.source === "local")
+        .reduce((n, t) => n + (Number(t.size) || 0), 0),
+      localDownloaded: tracks.filter((t) => t.source === "local" &&
+        downloaded.has(normalizeId(t.id))).length,
       downloaded: downloaded.size,
       downloadedBytes: tracks.filter((t) => downloaded.has(normalizeId(t.id)))
         .reduce((n, t) => n + (Number(t.size) || 0), 0),
@@ -2812,7 +3059,12 @@ export default {
     pickDeezerMetadataCandidate, metadataFromDeezerAlbum,
     APPLE_ARTIST_RETRY_MS, relayHealthInfo, appleArtistSamples,
     appleArtistMetadataUrl, applePhotoUrl1200, sanitizeAppleArtistMetadata,
-    pickAppleArtistCandidate, artistAppleRefreshDue, mergeAppleArtistMetadata };
+    pickAppleArtistCandidate, artistAppleRefreshDue, mergeAppleArtistMetadata,
+    MAX_LOCAL_FILE_BYTES, MAX_LOCAL_FILES, MAX_LOCAL_BATCH_BYTES,
+    LOCAL_AUDIO_TYPES, localAudioExtension, validateLocalAudioFile,
+    localFileFingerprint, filenameMetadata, findLocalDuplicates,
+    localTrackDraft, buildLocalTrack, knownTelegramChatId, telegramSendPlan,
+    parseTelegramSentMessage, linkLocalTrackToTelegram };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
