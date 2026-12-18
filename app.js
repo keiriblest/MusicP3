@@ -91,12 +91,14 @@ const blobDel = (k) => tx("blobs", "readwrite", (s) => s.delete(k));
 /* ---------- Estado ---------- */
 const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
-  settings: { accent: "#ff7a29" }, view: "home", viewArg: null, query: "",
+  settings: { accent: "#ff7a29", proxyUrl: "" }, view: "home", viewArg: null, query: "",
   queue: [], qIndex: -1, shuffle: false, repeat: "off", sleepUntil: 0,
-  downloaded: new Set(), downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
+  downloaded: new Set(), downloadedOpaque: new Set(), downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   lastDownloadDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null,
   syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
 };
+const IS_IOS = L.isIOSPlatform({ userAgent: navigator.userAgent, platform: navigator.platform,
+  maxTouchPoints: navigator.maxTouchPoints });
 const audio = new Audio();
 audio.preload = "auto";
 let objectUrl = null;
@@ -138,7 +140,8 @@ async function tg(method, params, timeoutMs) {
 async function tgFileInfo(fileId) {
   const f = await tg("getFile", { file_id: fileId });
   const path = String(f.file_path || "").split("/").map(encodeURIComponent).join("/");
-  return { url: "https://api.telegram.org/file/bot" + S.token + "/" + path,
+  const proxy = L.validProxyUrl(S.settings && S.settings.proxyUrl);
+  return { url: (proxy || "https://api.telegram.org") + "/file/bot" + S.token + "/" + path,
     size: Number(f.file_size) || 0, path: f.file_path || "" };
 }
 async function tgFileUrl(fileId) { return (await tgFileInfo(fileId)).url; }
@@ -242,15 +245,58 @@ async function fetchRange(url, opts) {
   } finally { clearTimeout(timer); }
 }
 
+let jsonpSeq = 0;
+function jsonp(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const name = "__musicp3Jsonp" + (++jsonpSeq) + "_" + Date.now().toString(36);
+    const script = document.createElement("script");
+    const timer = setTimeout(() => { cleanup(); reject(new Error("JSONP timeout")); }, timeoutMs || 15000);
+    const cleanup = () => { clearTimeout(timer); try { delete window[name]; } catch { window[name] = undefined; } if (script.remove) script.remove(); };
+    window[name] = (data) => { cleanup(); resolve(data); };
+    script.onerror = () => { cleanup(); reject(new TypeError("Load failed")); };
+    script.src = url + (url.includes("?") ? "&" : "?") + "callback=" + encodeURIComponent(name);
+    document.head.appendChild(script);
+  });
+}
 async function itunesSearch(term, entity, limit, country) {
+  // En iOS, itunes.apple.com redirige a musics:// y fetch/JSONP mueren con
+  // "Load failed": ni se intenta. Deezer/Cover Art Archive cubren iOS.
+  if (IS_IOS) return [];
   const url = "https://itunes.apple.com/search?term=" + encodeURIComponent(term) +
     "&entity=" + entity + "&limit=" + (limit || 5) + "&country=" + (country || "ES") + "&media=music";
-  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 15000);
-  try {
-    const r = await fetch(url, { signal: ctrl.signal, credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
-    if (!r.ok) throw new Error("iTunes HTTP " + r.status);
-    return (await r.json()).results || [];
-  } finally { clearTimeout(timer); }
+  const data = await jsonp(url, 15000);
+  return (data && data.results) || [];
+}
+async function deezerSearch(kind, query) {
+  // Deezer no manda CORS para fetch, pero su JSONP oficial sí funciona en iOS.
+  return jsonp(L.deezerSearchUrl(kind, query, ""), 15000);
+}
+async function deezerCover(track, diag) {
+  const artist = L.primaryArtist(track.artist);
+  const searches = [];
+  if (track.album) searches.push(["album", artist + " " + track.album]);
+  searches.push(["track", artist + " " + track.title]);
+  if (!track.album) searches.push(["album", artist + " " + track.title]);
+  let lastError = null;
+  for (const [kind, q] of searches) {
+    try {
+      const data = await deezerSearch(kind, q);
+      const hit = L.pickCoverCandidate(L.deezerCoverCandidates(data, kind), track);
+      if (!hit) continue;
+      if (!track.album && hit.album) track.album = hit.album;
+      try {
+        const blob = await fetchImageBlob(hit.url, "Deezer portada");
+        diag.deezer = "ok " + kind;
+        return { blob, source: "Deezer", url: hit.url };
+      } catch (e) {
+        diag.deezer = "ok URL " + kind + " (blob: " + (e.message || e) + ")";
+        return { blob: null, source: "Deezer", url: hit.url };
+      }
+    } catch (e) { lastError = e; }
+  }
+  diag.deezer = lastError ? "error: " + (lastError.message || lastError) : "sin coincidencia válida";
+  if (lastError) throw lastError;
+  return null;
 }
 const bigArt = (u) => L.itunesArtworkUrl(u, 600);
 
@@ -281,6 +327,15 @@ async function readEmbedded(track) {
   }
   if (track.source !== "telegram" || !track.fileId || !S.token) {
     return { state: "missing", format: "none", artwork: null, tags: {} };
+  }
+  if (!L.validProxyUrl(S.settings && S.settings.proxyUrl)) {
+    // Telegram no deja LEER los bytes del archivo desde el navegador (CORS):
+    // el <audio> lo reproduce, pero fetch/XHR mueren con "Load failed".
+    // No quemar reintentos: queda pendiente y manda la externa provisional.
+    // Se extraerá si el audio queda legible en local o con tu proxy propio.
+    const e = new Error("Telegram no deja leer el archivo desde el navegador (CORS); incrustada pendiente");
+    e.code = "blocked-cors";
+    throw e;
   }
   const url = await tgFileUrl(track.fileId);
   let buf;
@@ -365,9 +420,21 @@ async function musicBrainzCover(track, diag) {
   let lastError = null;
   for (const item of queries) {
     try {
-      await musicBrainzWait();
-      const data = await fetchJson("https://musicbrainz.org/ws/2/" + item.kind + "/?query=" +
-        encodeURIComponent(item.q) + "&fmt=json&limit=8", "MusicBrainz", 15000);
+      let data = null;
+      for (let mbTry = 1; mbTry <= 3; mbTry++) {
+        await musicBrainzWait();
+        try {
+          data = await fetchJson("https://musicbrainz.org/ws/2/" + item.kind + "/?query=" +
+            encodeURIComponent(item.q) + "&fmt=json&limit=8&client=MusicP3-1.5", "MusicBrainz", 15000);
+          break;
+        } catch (e) {
+          const status = Number(String(e.message || "").match(/HTTP (\d+)/)?.[1]) || 0;
+          const wait = L.musicBrainzRetryMs(status, mbTry);
+          if (!wait || mbTry === 3) throw e;
+          diag.caa = "MusicBrainz HTTP " + status + "; reintentando…";
+          await new Promise((r) => setTimeout(r, wait));
+        }
+      }
       const rows = item.kind === "release" ? (data.releases || []) : (data.recordings || []);
       for (const row of rows) {
         const releases = item.kind === "release" ? [row] : (row.releases || []);
@@ -405,6 +472,7 @@ async function musicBrainzCover(track, diag) {
   return null;
 }
 async function itunesCover(track, diag) {
+  if (IS_IOS) { diag.itunes = "omitido en iOS (redirige a musics://); mandan Deezer/CAA"; return null; }
   const artist = L.primaryArtist(track.artist);
   const searches = [];
   if (track.album) searches.push(["album", artist + " " + track.album, "ES"], ["album", artist + " " + track.album, "US"]);
@@ -450,23 +518,22 @@ async function saveExternalCover(track, found) {
   return true;
 }
 async function externalCover(track, diag, onProvisional) {
-  // iTunes suele responder antes: se pinta provisional en cuanto llega.
-  // Cover Art Archive manda sobre iTunes si también encuentra: sustituye.
-  // MusicHoarders no permite automatizar su API interna: solo manual.
-  const itunesP = itunesCover(track, diag)
+  // Orden: Deezer (JSONP, funciona en iOS) > Cover Art Archive > iTunes
+  // (solo fuera de iOS). La primera que llegue se pinta provisional; la
+  // ganadora final sustituye. MusicHoarders: solo manual.
+  const wrap = (key, fn) => fn(track, diag)
     .then(async (found) => { if (found && onProvisional) await onProvisional(found); return found; })
-    .catch((e) => { diag.itunes = diag.itunes || ("error: " + (e.message || e)); return null; });
-  const caaP = musicBrainzCover(track, diag)
-    .catch((e) => { diag.caa = diag.caa || ("error: " + (e.message || e)); return null; });
-  const [caa, itunes] = await Promise.all([caaP, itunesP]);
-  return caa || itunes || null;
+    .catch((e) => { diag[key] = diag[key] || ("error: " + (e.message || e)); return null; });
+  const [deezer, caa, itunes] = await Promise.all([
+    wrap("deezer", deezerCover), wrap("caa", musicBrainzCover), wrap("itunes", itunesCover)]);
+  return deezer || caa || itunes || null;
 }
 async function saveArtworkDiagnostic(track, diag) {
   const d = { at: new Date().toISOString(), title: track ? track.title : "",
-    embedded: diag.embedded || "", caa: diag.caa || "", itunes: diag.itunes || "",
+    embedded: diag.embedded || "", deezer: diag.deezer || "", caa: diag.caa || "", itunes: diag.itunes || "",
     counts: L.artworkStats(S.tracks) };
   S.lastArtworkDiagnostic = d;
-  if (track) track.artworkDiag = { embedded: d.embedded, caa: d.caa, itunes: d.itunes, at: d.at };
+  if (track) track.artworkDiag = { embedded: d.embedded, deezer: d.deezer, caa: d.caa, itunes: d.itunes, at: d.at };
   await kvSet("lastArtworkDiagnostic", d).catch(() => {});
   return d;
 }
@@ -476,7 +543,7 @@ async function enrichTrackArtwork(track, force, opts) {
   if (artInFlight.has(track.id) && !force && !options.forceExternal) return artInFlight.get(track.id);
   const job = (async () => {
     if (track.artwork === "manual") { updateArtworkDom(track); return true; }
-    const diag = { embedded: "", caa: "", itunes: "" };
+    const diag = { embedded: "", deezer: "", caa: "", itunes: "" };
     const action = L.artworkAction(track, Date.now(), !!force);
     if (action === "done" && !options.forceExternal) {
       const blob = await blobGet("art:" + track.id).catch(() => null);
@@ -494,7 +561,10 @@ async function enrichTrackArtwork(track, force, opts) {
         diag.embedded = "error: " + (e && e.message || e);
         S.lastArtworkError = "Incrustada «" + track.title + "»: " + (e && e.message || e);
         track.artworkError = S.lastArtworkError;
-        track.embeddedRetryAt = Date.now() + 2 * 60000;
+        if (e && e.code === "blocked-cors") {
+          track.embeddedState = "blocked-cors";
+          track.embeddedRetryAt = Date.now() + NEG_TTL;
+        } else track.embeddedRetryAt = Date.now() + 2 * 60000;
         await putOf("tracks", track).catch(() => {});
         // NO se devuelve aquí: abajo se busca externa provisional ya.
       }
@@ -527,7 +597,8 @@ async function enrichTrackArtwork(track, force, opts) {
         }
       }
     } else {
-      diag.embedded = track.embeddedState === "missing" ? "sin foto en el archivo"
+      diag.embedded = track.embeddedState === "blocked-cors" ? "pendiente: Telegram bloquea leer bytes (CORS)"
+        : track.embeddedState === "missing" ? "sin foto en el archivo"
         : track.embeddedRetryAt && Date.now() < track.embeddedRetryAt ? "esperando reintento" : "sin comprobar";
     }
 
@@ -653,6 +724,18 @@ async function enrichArtist(entry, force) {
       if (hit) { saved.genre = saved.genre || hit.primaryGenreName || ""; saved.appleUrl = hit.artistViewUrl || saved.appleUrl; }
     }
     if (identity) saved.appleUrl = identity.artistViewUrl || saved.appleUrl;
+    if (!saved.photoUrl) {
+      // Deezer JSONP también en iOS: foto de artista sin iTunes.
+      try {
+        const data = await jsonp("https://api.deezer.com/search/artist?q=" +
+          encodeURIComponent(entry.name), 15000);
+        const hit = ((data && data.data) || []).find((r) => L.normalize(r.name) === entry.key);
+        if (hit && (hit.picture_xl || hit.picture_big)) {
+          saved.photoUrl = hit.picture_xl || hit.picture_big;
+          saved.photoKind = "deezer"; saved.source = saved.source || "Deezer";
+        }
+      } catch {}
+    }
     /* Foto oficial y biografía de Apple Music: la página pública no permite
        lectura desde el navegador (sin CORS), así que se intenta y, si el
        navegador la bloquea, queda la identidad de iTunes + foto manual.
@@ -734,9 +817,71 @@ async function getLyrics(track, force) {
 }
 
 /* ---------- Reproducción, caché y descargas ---------- */
+const offlineAudioUrl = (id) => new URL(L.offlineAudioPath(id), location.href).href;
+async function ensureServiceWorker() {
+  if (!("serviceWorker" in navigator)) return null;
+  try {
+    await navigator.serviceWorker.register("sw.js");
+    const reg = await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await Promise.race([
+        new Promise((r) => navigator.serviceWorker.addEventListener("controllerchange", r, { once: true })),
+        new Promise((r) => setTimeout(r, 3000))]);
+    }
+    return reg;
+  } catch { return null; }
+}
+function swMessage(message, timeoutMs) {
+  return new Promise(async (resolve, reject) => {
+    const reg = await ensureServiceWorker();
+    const target = (navigator.serviceWorker && navigator.serviceWorker.controller) ||
+      (reg && (reg.active || reg.waiting || reg.installing));
+    if (!target) return reject(new Error("opaque-cache: service worker no activo"));
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => reject(new Error("opaque-cache: timeout guardando")), timeoutMs || 180000);
+    channel.port1.onmessage = (e) => { clearTimeout(timer); resolve(e.data); };
+    target.postMessage(message, [channel.port2]);
+  });
+}
+async function cacheOpaqueAudio(track, url) {
+  // Telegram no permite leer bytes (CORS): respuesta opaca no-cors a Cache
+  // API, clave interna sin token. No se puede verificar tamaño ni trocear.
+  try {
+    const res = await swMessage({ type: "CACHE_OPAQUE_AUDIO", id: track.id, url });
+    if (!res || !res.ok) throw new Error((res && res.error) || "opaque-cache: fallo");
+    return "service-worker";
+  } catch (e) {
+    if (!("caches" in window)) throw e;
+    const res = await fetch(url, { mode: "no-cors", credentials: "omit",
+      cache: "no-store", referrerPolicy: "no-referrer" });
+    const cache = await caches.open(L.OFFLINE_AUDIO_CACHE);
+    await cache.put(offlineAudioUrl(track.id), res);
+    if (!(await cache.match(offlineAudioUrl(track.id))))
+      throw new Error("opaque-cache: no quedó guardada");
+    return "cache-api";
+  }
+}
+async function deleteOpaqueAudio(id) {
+  S.downloadedOpaque.delete(id);
+  try { await swMessage({ type: "DELETE_OPAQUE_AUDIO", id }, 10000); } catch {}
+  if ("caches" in window) {
+    const cache = await caches.open(L.OFFLINE_AUDIO_CACHE).catch(() => null);
+    if (cache) await cache.delete(offlineAudioUrl(id)).catch(() => {});
+  }
+}
 async function refreshDownloaded() {
   const keys = await tx("blobs", "readonly", (s) => s.getAllKeys());
   S.downloaded = new Set((keys || []).filter((k) => String(k).startsWith("audio:")).map((k) => String(k).slice(6)));
+  S.downloadedOpaque = new Set();
+  if ("caches" in window) {
+    try {
+      const cache = await caches.open(L.OFFLINE_AUDIO_CACHE);
+      for (const req of await cache.keys()) {
+        const id = L.offlineAudioIdFromUrl(req.url);
+        if (id) { S.downloadedOpaque.add(id); S.downloaded.add(id); }
+      }
+    } catch {}
+  }
 }
 async function artUrl(track) {
   const cached = S.artUrls.get(track.id);
@@ -811,6 +956,10 @@ async function loadAndPlay(track) {
     if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
     const blob = await blobGet("audio:" + track.id).catch(() => null);
     if (blob) { objectUrl = URL.createObjectURL(blob); audio.src = objectUrl; }
+    else if (S.downloadedOpaque.has(track.id)) {
+      await ensureServiceWorker();
+      audio.src = offlineAudioUrl(track.id); // opaca same-origin vía SW
+    }
     else if (track.source === "telegram" && track.fileId) {
       if (!navigator.onLine) { toast("Esta canción no está descargada y no hay conexión."); return; }
       audio.src = await tgFileUrl(track.fileId); // streaming directo; el navegador pide rangos
@@ -1057,29 +1206,69 @@ async function finishDownloadExtras(track) {
   try { await getLyrics(track); } catch {}
   render();
 }
+async function probeCorsChunk(track, info) {
+  // Una sola prueba rápida: si Telegram deja leer un trozo (CORS), se baja
+  // legible por trozos; si muere con Load failed, a caché opaca sin quemar
+  // cinco intentos. El trozo probado se guarda y se reanuda desde ahí.
+  const total = info.size || track.size || 0;
+  if (!total) return false;
+  const end = Math.min(total, L.DOWNLOAD_CHUNK_BYTES) - 1;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
+  try {
+    const r = await fetch(info.url, { headers: { Range: "bytes=0-" + end }, signal: ctrl.signal,
+      cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" });
+    if (r.status !== 206) { try { if (r.body) await r.body.cancel(); } catch {} return false; }
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    if (bytes.length !== end + 1) return false;
+    await kvSet("download:" + track.id, { total, chunkSize: L.DOWNLOAD_CHUNK_BYTES, at: Date.now() }).catch(() => {});
+    await blobSet(partKey(track.id, 0), new Blob([bytes], { type: track.mime || "audio/mpeg" }));
+    return true;
+  } catch { return false; }
+  finally { clearTimeout(timer); }
+}
 async function downloadTrackInner(track, silent) {
   const stage = { name: "caché local", bytes: 0, expected: track.size || 0, mime: track.mime || "",
     method: "", chunk: "", receivedBytes: "", status: "", contentRange: "", contentType: "", attempt: "" };
   const existing = await blobGet("audio:" + track.id).catch(() => null);
-  if (existing && existing.size > 1024) {
+  if ((existing && existing.size > 1024) || S.downloadedOpaque.has(track.id)) {
     S.downloaded.add(track.id);
     await clearDownloadParts(track);
     await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "caché local",
       result: "ya estaba guardada; marcada descargada sin red", code: "cache-hit",
-      bytes: existing.size, expected: track.size || "", mime: existing.type || track.mime || "",
-      method: "caché local" });
+      bytes: existing ? existing.size : "", expected: track.size || "",
+      mime: (existing && existing.type) || track.mime || "",
+      method: S.downloadedOpaque.has(track.id) ? "opaque-cache" : "caché local" });
     if (!silent) toast("Ya estaba en tu dispositivo: marcada como descargada.");
-    render();
-    finishDownloadExtras(track);
+    render(); finishDownloadExtras(track);
     return true;
   }
   if (track.source !== "telegram" || !track.fileId) return false;
   if (!navigator.onLine) throw new Error("Sin conexión: la descarga espera a que vuelva la red.");
-  setDownloadState(track, 0, "Descargando trozos 0%");
-  let lastErr = null;
-  // Dos sesiones: la segunda reanuda desde los trozos guardados con getFile nuevo.
-  for (let session = 1; session <= 2; session++) {
-    try {
+  const fail = async (e) => {
+    const info = L.downloadErrorInfo(e);
+    await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: stage.name,
+      result: info.message, code: info.kind + (e && e.code ? "/" + e.code : ""),
+      detail: String((e && e.name) || "") + " " + String((e && e.message) || e),
+      bytes: stage.bytes, expected: stage.expected, mime: stage.mime,
+      method: stage.method, chunk: stage.chunk, receivedBytes: stage.receivedBytes,
+      status: stage.status, contentRange: stage.contentRange, contentType: stage.contentType,
+      attempt: stage.attempt });
+    setDownloadState(track, null);
+    const err = new Error(info.message + " (etapa: " + stage.name + "; diagnóstico en Ajustes)");
+    err.kind = info.kind; err.stage = stage.name;
+    return err;
+  };
+  try {
+    stage.name = "getFile";
+    const info = await tgFileInfo(track.fileId);
+    stage.expected = info.size || track.size || 0;
+    const proxy = L.validProxyUrl(S.settings && S.settings.proxyUrl);
+    stage.name = "prueba CORS";
+    setDownloadState(track, 0, "Comprobando descarga…");
+    const readable = proxy ? true : await probeCorsChunk(track, info);
+    if (readable) {
+      stage.name = "descarga por trozos";
       const blob = await downloadAudioChunked(track, (pct, d) =>
         setDownloadState(track, pct, "Descargando " + pct + "% · trozo " + (d && d.chunk || "")), stage);
       stage.name = "guardado";
@@ -1090,40 +1279,46 @@ async function downloadTrackInner(track, silent) {
       S.downloaded.add(track.id);
       setDownloadState(track, null);
       await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "guardado",
-        result: "descargada por trozos en la sesión " + session, code: "ok",
-        bytes: saved.size, expected: stage.expected, mime: saved.type || stage.mime,
-        method: stage.method, chunk: stage.chunk, receivedBytes: stage.receivedBytes,
-        status: stage.status, contentRange: stage.contentRange, contentType: stage.contentType,
-        attempt: stage.attempt });
-      if (!silent) toast("Descargada para sin conexión: " + track.title);
-      render();
-      finishDownloadExtras(track);
-      return true;
-    } catch (e) {
-      lastErr = e;
-      const d = (e && e.diagnostic) || {};
-      Object.assign(stage, { method: d.method || stage.method, chunk: d.chunk || stage.chunk,
-        attempt: d.attempt || stage.attempt, status: d.status || stage.status,
-        contentRange: d.contentRange || stage.contentRange, contentType: d.contentType || stage.contentType,
-        receivedBytes: d.receivedBytes != null ? d.receivedBytes : stage.receivedBytes });
-      const info = L.downloadErrorInfo(e);
-      await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: stage.name,
-        result: info.message, code: info.kind + (e && e.code ? "/" + e.code : ""),
-        detail: String((e && e.name) || "") + " " + String((e && e.message) || e),
-        bytes: stage.bytes, expected: stage.expected, mime: stage.mime,
-        method: stage.method, chunk: stage.chunk, receivedBytes: stage.receivedBytes,
-        status: stage.status, contentRange: stage.contentRange, contentType: stage.contentType,
-        attempt: stage.attempt });
-      if (!info.retryable || session === 2 || !navigator.onLine) break;
-      setDownloadState(track, 0, "Reanudando desde los trozos guardados…");
-      await new Promise((r) => setTimeout(r, 1200));
+        result: proxy ? "descargada legible vía tu proxy propio" : "descargada legible por trozos",
+        code: "ok", bytes: saved.size, expected: stage.expected, mime: saved.type || stage.mime,
+        method: stage.method, chunk: stage.chunk, attempt: stage.attempt });
+    } else {
+      // Camino principal en iOS: opaca. Sin progreso de bytes (no se pueden
+      // leer), estado indeterminado honesto.
+      stage.name = "opaque-cache"; stage.method = "opaque-cache";
+      setDownloadState(track, 0, "Guardando para sin conexión…");
+      const via = await cacheOpaqueAudio(track, info.url);
+      S.downloadedOpaque.add(track.id); S.downloaded.add(track.id);
+      await clearDownloadParts(track);
+      setDownloadState(track, null);
+      await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "opaque-cache",
+        result: "guardada opaca vía " + via + " (Telegram no deja leer bytes por CORS; tamaño no verificable)",
+        code: "ok-opaque", bytes: "", expected: stage.expected, mime: track.mime || "",
+        method: "opaque-cache" });
     }
+    if (!silent) toast("Descargada para sin conexión: " + track.title);
+    render(); finishDownloadExtras(track);
+    return true;
+  } catch (e) {
+    // Si el camino legible se corta a mitad, último recurso opaco una vez.
+    if (stage.name !== "opaque-cache" && navigator.onLine && L.downloadErrorInfo(e).kind === "network") {
+      try {
+        stage.name = "opaque-cache"; stage.method = "opaque-cache";
+        setDownloadState(track, 0, "Guardando para sin conexión…");
+        const info = await tgFileInfo(track.fileId);
+        await cacheOpaqueAudio(track, info.url);
+        S.downloadedOpaque.add(track.id); S.downloaded.add(track.id);
+        setDownloadState(track, null);
+        await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: "opaque-cache",
+          result: "guardada opaca tras fallar la lectura por CORS", code: "ok-opaque",
+          bytes: "", expected: stage.expected, mime: track.mime || "", method: "opaque-cache" });
+        if (!silent) toast("Descargada para sin conexión: " + track.title);
+        render(); finishDownloadExtras(track);
+        return true;
+      } catch (e2) { throw await fail(e2); }
+    }
+    throw await fail(e);
   }
-  setDownloadState(track, null);
-  const info = L.downloadErrorInfo(lastErr);
-  const err = new Error(info.message + " (etapa: " + stage.name + "; diagnóstico en Ajustes)");
-  err.kind = info.kind; err.stage = stage.name;
-  throw err;
 }
 function downloadTrack(track, silent) {
   if (!track) return Promise.resolve(false);
@@ -1146,6 +1341,7 @@ function downloadTrack(track, silent) {
 async function cacheInBackground(track) {
   // Oportunista y en la misma cola: jamás compite con una descarga pedida.
   if (S.downloaded.has(track.id) || track.source !== "telegram" || !navigator.onLine) return;
+  if (!L.validProxyUrl(S.settings && S.settings.proxyUrl)) return; // opaca solo si la pides
   if (explicitDownloadActive || downloadInFlight.size) return;
   try { await downloadTrack(track, true); } catch { /* la caché es oportunista */ }
 }
@@ -1165,7 +1361,8 @@ async function downloadMany(ids, label) {
   render();
 }
 async function removeDownload(track) {
-  await blobDel("audio:" + track.id); await clearDownloadParts(track); S.downloaded.delete(track.id);
+  await blobDel("audio:" + track.id); await clearDownloadParts(track);
+  await deleteOpaqueAudio(track.id); S.downloaded.delete(track.id);
   toast("Descarga eliminada de este dispositivo."); render();
 }
 function preloadNext() {
@@ -1200,7 +1397,8 @@ audio.addEventListener("ended", async () => {
 });
 audio.addEventListener("error", () => {
   const t = current();
-  if (t && t.source === "telegram" && navigator.onLine && !S.downloaded.has(t.id)) {
+  if (t && t.source === "telegram" && navigator.onLine &&
+      (!S.downloaded.has(t.id) || S.downloadedOpaque.has(t.id))) {
     // El enlace de Telegram caduca: se renueva una vez.
     tgFileUrl(t.fileId).then((url) => { const at = audio.currentTime; audio.src = url; audio.currentTime = at; return audio.play(); })
       .catch(() => toast("Error de audio. Prueba a sincronizar de nuevo."));
@@ -1581,9 +1779,10 @@ function viewSettings() {
         <span class="accent-preview-text">Texto de detalle</span>
         <span class="muted small">y texto secundario sobre negro</span></div></div>
     <div class="card"><h2>Portadas, artistas y letras</h2>
-      <p class="muted small">Orden de portada: manual, foto incrustada en tu archivo, Cover Art Archive y iTunes. Nunca la miniatura de Telegram. Si la incrustada falla por red, la externa se pinta provisional y la incrustada la sustituye cuando llegue. MusicHoarders no deja automatizar su buscador: desde el menú de cada canción puedes abrirlo prellenado y subir la elegida como manual. Artistas desde Apple Music/iTunes, sin Wikipedia. Letras de LRCLIB.</p>
+      <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes (iTunes no funciona dentro de iOS: redirige a su app). Nunca la miniatura de Telegram. Ojo, honesto: Telegram no deja leer los bytes de tu archivo desde el navegador (CORS), así que sin proxy propio la incrustada queda pendiente y manda la externa; con tu proxy se extrae de verdad. MusicHoarders no deja automatizar su buscador: ábrelo prellenado desde el menú y sube la elegida como manual. Letras de LRCLIB.</p>
       ${(() => { const a = L.artworkStats(S.tracks); return `<div class="stats">
         <div class="stat"><div class="n">${a.embedded}</div><div class="l">incrustadas</div></div>
+        <div class="stat"><div class="n">${a.deezer}</div><div class="l">Deezer</div></div>
         <div class="stat"><div class="n">${a.caa}</div><div class="l">Cover Art Archive</div></div>
         <div class="stat"><div class="n">${a.itunes}</div><div class="l">iTunes</div></div>
         <div class="stat"><div class="n">${a.manual}</div><div class="l">manuales</div></div>
@@ -1591,12 +1790,19 @@ function viewSettings() {
         <div class="stat"><div class="n">${a.failed}</div><div class="l">fallidas</div></div></div>`; })()}
       ${S.lastArtworkError ? `<p class="error small">Último fallo de portada: ${esc(S.lastArtworkError)}</p>` : ""}
       <div class="row row-mt"><button class="btn secondary" data-act="artwork-reprocess">Rehacer portadas desde los archivos</button>
-      <button class="btn secondary" data-act="artwork-external">Buscar portadas en iTunes y Cover Art Archive</button>
+      <button class="btn secondary" data-act="artwork-external">Buscar portadas en Deezer, Cover Art Archive e iTunes</button>
       <button class="btn secondary" data-act="enrich">Revisar artistas</button>
       <button class="btn secondary" data-act="demo">Cargar demo</button></div>
       <p class="muted small" id="artwork-progress" aria-live="polite"></p>
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></div>
+    <div class="card"><h2>Descargas y proxy propio (opcional)</h2>
+      <p class="muted small">Sin proxy, «Descargar» guarda la canción en caché opaca del navegador: suena sin conexión, pero no se puede verificar el tamaño ni sacar la portada incrustada, y adelantar dentro de la canción puede fallar en Safari. Si despliegas <strong>tu</strong> Cloudflare Worker gratuito (plantilla en <code>docs/worker.js</code> del repo), pega aquí su dirección <code>https://….workers.dev</code>: la descarga pasa a ser legible por trozos y la incrustada se extrae. Tu token solo va a Telegram y a tu propio worker, nunca a un tercero. No pegues el worker de otra persona.</p>
+      <label for="proxy-input">URL de tu proxy (workers.dev)</label>
+      <input type="url" id="proxy-input" autocomplete="off" placeholder="https://musicp3.tu-cuenta.workers.dev" value="${esc(S.settings.proxyUrl || "")}">
+      <div class="row row-mt"><button class="btn secondary" data-act="proxy-save">Guardar proxy</button>
+      <button class="btn secondary" data-act="proxy-clear">Quitar proxy</button></div>
+      <p class="muted small">${L.validProxyUrl(S.settings.proxyUrl) ? "Proxy activo: descarga legible e incrustada real." : "Sin proxy: descarga opaca sin servidor."}</p></div>
     <div class="card"><h2>Diagnóstico de descarga</h2>
       <p class="muted small">Si una descarga falla, copia esto y pásalo tal cual. No lleva token ni enlaces.</p>
       <pre class="diag" id="download-diagnostic">${esc(L.diagnosticText(S.lastDownloadDiagnostic))}</pre>
@@ -1963,6 +2169,16 @@ document.addEventListener("click", async (ev) => {
     case "enrich": toast("Revisando artistas…"); enrichAll({ forceRetry: true }); break;
     case "artwork-reprocess": reprocessAllArtwork(); break;
     case "artwork-external": searchExternalArtworkAll(); break;
+    case "proxy-save": {
+      const v = ($("#proxy-input") || {}).value || "";
+      const ok = L.validProxyUrl(v);
+      if (v.trim() && !ok) { toast("Esa URL no vale: debe ser https://…workers.dev de tu propio worker."); break; }
+      S.settings.proxyUrl = ok || ""; await kvSet("settings", S.settings);
+      toast(ok ? "Proxy guardado. Las próximas descargas serán legibles." : "Proxy quitado.");
+      render(); break; }
+    case "proxy-clear":
+      S.settings.proxyUrl = ""; await kvSet("settings", S.settings);
+      toast("Proxy quitado: descarga opaca sin servidor."); render(); break;
     case "copy-artwork-diagnostic": {
       const text = L.artworkDiagnosticText(S.lastArtworkDiagnostic);
       try { await navigator.clipboard.writeText(text); toast("Diagnóstico de portadas copiado."); }
@@ -1987,6 +2203,7 @@ document.addEventListener("click", async (ev) => {
     case "wipe":
       if (confirm("¿Borrar token, biblioteca, descargas y ajustes de este dispositivo? Tu canal de Telegram no se toca.")) {
         audio.pause();
+        if ("caches" in window) await caches.delete(L.OFFLINE_AUDIO_CACHE).catch(() => {});
         await new Promise((res) => { const rq = indexedDB.deleteDatabase(DB_NAME); rq.onsuccess = rq.onerror = rq.onblocked = () => res(); });
         location.reload();
       } break;
@@ -2144,7 +2361,7 @@ async function reprocessAllArtwork() {
   let done = 0, embedded = 0, external = 0, missing = 0, failed = 0;
   const say = () => {
     const el = $("#artwork-progress");
-    const msg = `Portadas: ${done}/${pending.length} revisadas · ${embedded} incrustadas · ${external} externas (CAA/iTunes) · ${missing} sin foto en el archivo${failed ? " · " + failed + " fallaron (se reintentan solas)" : ""}`;
+    const msg = `Portadas: ${done}/${pending.length} revisadas · ${embedded} incrustadas · ${external} externas (Deezer/CAA/iTunes) · ${missing} sin foto en el archivo${failed ? " · " + failed + " fallaron (se reintentan solas)" : ""}`;
     if (el) el.textContent = msg;
     return msg;
   };
@@ -2178,20 +2395,21 @@ async function searchExternalArtworkAll() {
   if (!pending.length) { toast("Todas tus portadas ya son incrustadas o manuales."); return; }
   if (!navigator.onLine) { toast("Sin conexión: las portadas externas esperan a que vuelva la red."); return; }
   searchingExternalArt = true;
-  let done = 0, caa = 0, itunes = 0, failed = 0;
+  let done = 0, deezer = 0, caa = 0, itunes = 0, failed = 0;
   const say = () => {
     const el = $("#artwork-progress");
     const msg = `iTunes/Cover Art Archive: ${done}/${pending.length} revisadas · ${caa} de Cover Art Archive · ${itunes} de iTunes${failed ? " · " + failed + " sin portada externa" : ""}`;
     if (el) el.textContent = msg;
     return msg;
   };
-  toast("Buscando portadas en iTunes y Cover Art Archive: 0/" + pending.length + "…");
+  toast("Buscando portadas en Deezer, Cover Art Archive e iTunes: 0/" + pending.length + "…");
   for (let i = 0; i < pending.length; i += 2) {
     await Promise.all(pending.slice(i, i + 2).map(async (t) => {
       t.artworkRetryAt = 0;
       await enrichTrackArtwork(t, false, { externalOnly: true, forceExternal: true }).catch(() => {});
       done++;
-      if (t.artwork === "external" && /cover art/i.test(t.artworkSource || "")) caa++;
+      if (t.artwork === "external" && /deezer/i.test(t.artworkSource || "")) deezer++;
+      else if (t.artwork === "external" && /cover art/i.test(t.artworkSource || "")) caa++;
       else if (t.artwork === "external" || t.artwork === "itunes") itunes++;
       else failed++;
     }));
@@ -2243,9 +2461,7 @@ async function searchExternalArtworkAll() {
     }
     render();
     writeHistory(true);
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("sw.js").catch(() => {});
-    }
+    ensureServiceWorker().then(() => refreshDownloaded()).then(() => render()).catch(() => {});
     if (S.token && navigator.onLine) syncTelegram(false);
     else enrichAll();
   } catch (e) {

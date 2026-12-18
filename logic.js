@@ -387,7 +387,7 @@
     // externa provisional NO queda bloqueada: se busca/pinta ya y, cuando la
     // incrustada llegue, la sustituye.
     if (track.embeddedRetryAt && now < track.embeddedRetryAt) return hasExternal ? "wait" : "external";
-    if (track.embeddedState === "missing") return hasExternal ? "done" : "external";
+    if (track.embeddedState === "missing" || track.embeddedState === "blocked-cors") return hasExternal ? "done" : "external";
     return "check-embedded";
   }
 
@@ -521,14 +521,15 @@
       "&country=es&sources=deezer,tidal,applemusic,itunes,musicbrainz,bandcamp,amazonmusic,discogs,qobuz";
   }
   function artworkStats(tracks) {
-    const out = { embedded: 0, external: 0, caa: 0, itunes: 0, manual: 0, missing: 0, failed: 0, pending: 0, total: 0 };
+    const out = { embedded: 0, external: 0, deezer: 0, caa: 0, itunes: 0, manual: 0, missing: 0, failed: 0, pending: 0, total: 0 };
     for (const t of tracks || []) {
       out.total++;
       if (t.artwork === "manual") out.manual++;
       else if (t.artwork === "embedded" || t.embeddedState === "found") out.embedded++;
       else if (t.artwork === "external" || t.artwork === "itunes") {
         out.external++;
-        if (/cover art|musicbrainz/i.test(t.artworkSource || "")) out.caa++;
+        if (/deezer/i.test(t.artworkSource || "")) out.deezer++;
+        else if (/cover art|musicbrainz/i.test(t.artworkSource || "")) out.caa++;
         else if (/itunes/i.test(t.artworkSource || "") || t.artwork === "itunes") out.itunes++;
       }
       else if (t.artworkError) out.failed++;
@@ -589,12 +590,63 @@
       "fecha: " + clean(d.at || ""),
       "canción ejemplo: " + clean(d.title || ""),
       "incrustada: " + clean(d.embedded || ""),
+      "Deezer: " + clean(d.deezer || ""),
       "Cover Art Archive: " + clean(d.caa || ""),
       "iTunes: " + clean(d.itunes || ""),
-      "conteos: incrustadas " + (c.embedded || 0) + " · CAA " + (c.caa || 0) +
+      "conteos: incrustadas " + (c.embedded || 0) + " · Deezer " + (c.deezer || 0) + " · CAA " + (c.caa || 0) +
         " · iTunes " + (c.itunes || 0) + " · manuales " + (c.manual || 0) +
         " · sin portada " + ((c.missing || 0) + (c.pending || 0)) + " · fallidas " + (c.failed || 0),
     ].join("\n");
+  }
+
+  /* Plataforma: en iOS, iTunes Search redirige a musics:// y fetch/JSONP
+     fallan; Deezer JSONP sí funciona. iPad moderno se anuncia como Mac. */
+  function isIOSPlatform(info) {
+    const o = info || {};
+    const ua = String(o.userAgent || ""), platform = String(o.platform || "");
+    return /iPhone|iPad|iPod/i.test(ua) || /iPhone|iPad|iPod/i.test(platform) ||
+      (platform === "MacIntel" && Number(o.maxTouchPoints || 0) > 1);
+  }
+  /* Deezer JSONP: api.deezer.com/search/{album,track}?q=...&output=jsonp.
+     Candidatos normalizados para pickCoverCandidate (artista obligatorio). */
+  function deezerSearchUrl(kind, query, callback) {
+    return "https://api.deezer.com/search/" + (kind === "track" ? "track" : "album") +
+      "?q=" + encodeURIComponent(query || "") + "&limit=10&output=jsonp" +
+      (callback ? "&callback=" + encodeURIComponent(callback) : "");
+  }
+  function deezerCoverCandidates(data, kind) {
+    const rows = (data && data.data) || [];
+    return rows.map((r) => {
+      const album = kind === "track" ? (r.album || {}) : r;
+      return { title: r.title || album.title, album: album.title || r.title,
+        artist: (r.artist && r.artist.name) || "",
+        score: 85, url: album.cover_xl || album.cover_big || album.cover_medium || album.cover || null,
+        raw: r };
+    }).filter((c) => c.url);
+  }
+  /* MusicBrainz 503/429: transitorio, reintentar con pausa; nunca definitivo. */
+  function musicBrainzRetryMs(status, attempt, retryAfterSec) {
+    if (status !== 503 && status !== 429) return 0;
+    if (retryAfterSec) return Math.min(30000, Math.max(1100, retryAfterSec * 1000));
+    return Math.min(15000, 1600 * Math.pow(2, Math.max(0, (attempt || 1) - 1)));
+  }
+  /* Caché opaca offline: clave interna same-origin SIN token ni URL de
+     Telegram. El service worker sirve esta ruta desde Cache API. */
+  const OFFLINE_AUDIO_CACHE = "musicp3-offline-audio-v1";
+  function offlineAudioPath(id) { return "__offline_audio__/" + encodeURIComponent(String(id)); }
+  function offlineAudioIdFromUrl(url) {
+    const m = String(url || "").match(/__offline_audio__\/([^/?#]+)/);
+    if (!m) return null;
+    try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+  }
+  /* Proxy propio opcional: solo https en *.workers.dev (CSP lo permite sin
+     abrir connect-src a todo internet). Nunca un proxy de terceros. */
+  function validProxyUrl(value) {
+    try {
+      const u = new URL(String(value || "").trim());
+      if (u.protocol !== "https:" || !/\.workers\.dev$/i.test(u.hostname)) return null;
+      return u.origin;
+    } catch { return null; }
   }
   /* Salto de letra: solo líneas con marca de tiempo; clampa a la duración. */
   function lyricSeekTarget(lines, index, duration) {
@@ -790,7 +842,7 @@
     return { method, totalChunks: plan.length, receivedBytes, diagnostic: { ...diag, method, receivedBytes } };
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime };
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, offlineAudioPath, offlineAudioIdFromUrl, validProxyUrl };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
