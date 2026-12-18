@@ -427,3 +427,20 @@ input[type=url]{width:100%;min-width:0;background:var(--surface2);border:1px sol
 
 input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent);vertical-align:-5px;margin-right:8px}
 select{margin-bottom:8px}
+
+/* Arreglo 17: biblioteca sana y editable */
+.health-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:8px;margin:14px 0}
+.health-row{display:flex;justify-content:space-between;gap:14px;align-items:center;background:var(--surface2);
+  border:1px solid var(--line);border-radius:12px;padding:11px 13px;min-width:0}
+.health-row span{min-width:0}.health-row strong{flex:0 0 auto;color:var(--accent)}
+.repair-progress{width:100%;height:12px;accent-color:var(--accent);margin-top:14px}
+.stats-head{margin:20px 0 8px}
+.track-number{flex:0 0 auto;min-width:2ch;text-align:center;color:var(--muted);font-weight:850;
+  font-variant-numeric:tabular-nums}
+.metadata-form{background:var(--surface2);border:1px solid var(--line);border-radius:14px;
+  padding:14px;margin:8px 0 12px}
+.metadata-form label{margin-top:10px}
+.metadata-form input{width:100%}
+.metadata-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.metadata-grid>span{min-width:0}
+@media (max-width:560px){.metadata-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}}

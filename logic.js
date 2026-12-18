@@ -473,6 +473,9 @@
       size: cleanNumber(raw.size, 0, MAX_FILE_BYTES * 4),
       mime: cleanString(raw.mime, 100) || "audio/mpeg",
       trackNumber: raw.trackNumber == null ? null : cleanNumber(raw.trackNumber, 0, 10000) || null,
+      discNumber: raw.discNumber == null ? null : cleanNumber(raw.discNumber, 0, 1000) || null,
+      year: raw.year == null ? null : cleanNumber(raw.year, 0, 9999) || null,
+      manualFields: sanitizeManualFields(raw.manualFields),
       addedAt: cleanNumber(raw.addedAt, 0), favorite: raw.favorite === true,
       playCount: cleanNumber(raw.playCount, 0, 100000000),
       lastPlayedAt: cleanNumber(raw.lastPlayedAt, 0),
@@ -602,11 +605,20 @@
       const local = tracksById.get(incoming.id);
       if (!local) { tracksById.set(incoming.id, incoming); stats.addedTracks++; continue; }
       const before = JSON.stringify(local);
+      local.manualFields = sanitizeManualFields(local.manualFields);
+      const incomingManual = sanitizeManualFields(incoming.manualFields);
       for (const field of ["fileId", "fileUniqueId", "album", "genre", "artworkSource",
         "artworkFallbackSource"])
-        if (!local[field] && incoming[field]) local[field] = incoming[field];
-      for (const field of ["duration", "size", "trackNumber"])
-        if (!local[field] && incoming[field]) local[field] = incoming[field];
+        if (!local[field] && incoming[field] && !local.manualFields.includes(field)) {
+          local[field] = incoming[field];
+          if (incomingManual.includes(field)) local.manualFields.push(field);
+        }
+      for (const field of ["duration", "size", "trackNumber", "discNumber", "year"])
+        if (!local[field] && incoming[field] && !local.manualFields.includes(field)) {
+          local[field] = incoming[field];
+          if (incomingManual.includes(field)) local.manualFields.push(field);
+        }
+      local.manualFields = sanitizeManualFields(local.manualFields);
       local.favorite = !!(local.favorite || incoming.favorite);
       local.playCount = Math.max(Number(local.playCount) || 0, Number(incoming.playCount) || 0);
       local.lastPlayedAt = Math.max(Number(local.lastPlayedAt) || 0, Number(incoming.lastPlayedAt) || 0);
@@ -809,7 +821,8 @@
       } else if (frame.length > 1) {
         const names = { TIT2: "title", TT2: "title", TPE1: "artist", TP1: "artist",
           TALB: "album", TAL: "album", TRCK: "trackNumber", TRK: "trackNumber",
-          TCON: "genre", TCO: "genre", TYER: "year", TDRC: "year", TYE: "year" };
+          TCON: "genre", TCO: "genre", TYER: "year", TDRC: "year", TYE: "year",
+          TPOS: "discNumber", TPA: "discNumber" };
         if (names[id]) out.tags[names[id]] = decodeTagText(frame.subarray(1), frame[0]);
       }
       p = end;
@@ -843,8 +856,8 @@
             if (key === "METADATA_BLOCK_PICTURE") {
               const bin = atob(value.replace(/\s/g, ""));
               out.artwork = parsePictureBlock(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
-            } else if (["TITLE", "ARTIST", "ALBUM", "TRACKNUMBER", "GENRE", "DATE"].includes(key)) {
-              out.tags[key === "TRACKNUMBER" ? "trackNumber" : key === "DATE" ? "year" : key.toLowerCase()] = value;
+            } else if (["TITLE", "ARTIST", "ALBUM", "TRACKNUMBER", "DISCNUMBER", "GENRE", "DATE"].includes(key)) {
+              out.tags[key === "TRACKNUMBER" ? "trackNumber" : key === "DISCNUMBER" ? "discNumber" : key === "DATE" ? "year" : key.toLowerCase()] = value;
             }
           }
         } catch { /* comentario ilegible: no invalida el resto */ }
@@ -1810,10 +1823,320 @@ export default {
   }
 
 
+  /* ---------- Paquete A: biblioteca sana y editable ---------- */
+  const METADATA_FIELDS = ["title", "artist", "album", "trackNumber", "discNumber", "genre", "year"];
+  function sanitizeManualFields(value) {
+    return [...new Set((Array.isArray(value) ? value : [])
+      .filter((field) => METADATA_FIELDS.includes(field)))];
+  }
+  function metadataValue(field, value) {
+    if (["trackNumber", "discNumber"].includes(field)) {
+      const n = parseInt(String(value == null ? "" : value).split("/")[0], 10);
+      return isFinite(n) && n > 0 && n <= 10000 ? n : null;
+    }
+    if (field === "year") {
+      const m = String(value == null ? "" : value).match(/(?:19|20)\d{2}/);
+      return m ? Number(m[0]) : null;
+    }
+    if (field === "genre") {
+      const raw = String(value == null ? "" : value).trim();
+      const id3 = raw.match(/^\((\d+)\)$/);
+      const genres = {0:"Blues",8:"Jazz",13:"Pop",14:"R&B",15:"Rap",16:"Reggae",17:"Rock",32:"Clásica",41:"Bass",43:"Punk",52:"Electrónico",80:"Folk",89:"Bluegrass",116:"Balada",132:"Britpop",144:"Thrash metal",147:"Synthpop"};
+      if (id3 && genres[Number(id3[1])]) return genres[Number(id3[1])];
+      return raw.replace(/^\(\d+\)\s*/, "").slice(0, 200);
+    }
+    return String(value == null ? "" : value).trim().slice(0, 500);
+  }
+  function isMetadataProtected(track, field) {
+    return sanitizeManualFields(track && track.manualFields).includes(field);
+  }
+  /* Aplica metadatos sin pisar campos editados a mano. En modo automático
+     solo rellena huecos (o placeholders de título/artista); en edición
+     manual manda la persona y los campos guardados quedan protegidos. */
+  function applyMetadataPatch(track, patch, options) {
+    if (!track || !patch) return [];
+    const opts = options || {}, manual = !!opts.manual;
+    const changed = [];
+    for (const field of METADATA_FIELDS) {
+      if (!(field in patch)) continue;
+      if (!manual && isMetadataProtected(track, field)) continue;
+      const value = metadataValue(field, patch[field]);
+      if (manual && ["title", "artist"].includes(field) && !value) continue;
+      if (!manual) {
+        const current = track[field];
+        const placeholder = ["title", "artist"].includes(field) &&
+          /^(sin título|artista desconocido|unknown artist|unknown title)$/i.test(String(current || "").trim());
+        if (current != null && current !== "" && !placeholder) continue;
+        if (value == null || value === "") continue;
+      }
+      if (track[field] !== value) { track[field] = value; changed.push(field); }
+    }
+    if (manual) {
+      const supplied = METADATA_FIELDS.filter((field) => field in patch &&
+        !( ["title", "artist"].includes(field) && !metadataValue(field, patch[field]) ));
+      track.manualFields = sanitizeManualFields([...(track.manualFields || []), ...supplied]);
+      track.metadataEditedAt = Number(opts.at) || Date.now();
+    }
+    return changed;
+  }
+  function editTrackMetadata(track, values, at) {
+    const title = metadataValue("title", values && values.title);
+    const artist = metadataValue("artist", values && values.artist);
+    if (!title || !artist) throw new Error("El título y el artista no pueden quedar vacíos.");
+    return applyMetadataPatch(track, { ...values, title, artist }, { manual: true, at });
+  }
+  function duplicateTrackGroups(tracks) {
+    const buckets = new Map();
+    for (const track of tracks || []) {
+      const duration = Number(track && track.duration) || 0;
+      if (!track || duration <= 0) continue;
+      const key = cleanLyricsTitle(track.title).toLowerCase() + "|" +
+        normalize(primaryArtist(track.artist));
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(track);
+    }
+    const groups = [];
+    for (const rows of buckets.values()) {
+      if (rows.length < 2) continue;
+      const sorted = [...rows].sort((a, b) => a.duration - b.duration);
+      let cluster = [sorted[0]];
+      const flush = () => {
+        if (cluster.length > 1) groups.push({
+          title: cluster[0].title, artist: primaryArtist(cluster[0].artist),
+          duration: Math.round(cluster.reduce((n, t) => n + Number(t.duration || 0), 0) / cluster.length),
+          trackIds: cluster.map((t) => normalizeId(t.id)), count: cluster.length,
+        });
+      };
+      for (const track of sorted.slice(1)) {
+        if (Math.abs(Number(track.duration) - Number(cluster[cluster.length - 1].duration)) <= 2)
+          cluster.push(track);
+        else { flush(); cluster = [track]; }
+      }
+      flush();
+    }
+    return groups.sort((a, b) => b.count - a.count || String(a.title).localeCompare(String(b.title)));
+  }
+  function libraryHealth(input) {
+    const o = input || {}, tracks = o.tracks || [];
+    const lyrics = new Map();
+    if (o.lyrics instanceof Map) for (const [id, row] of o.lyrics) lyrics.set(normalizeId(id), row);
+    else for (const row of o.lyrics || []) lyrics.set(normalizeId(row && (row.trackId || row.id)), row);
+    const savedArtists = o.savedArtists instanceof Map ? o.savedArtists
+      : new Map((o.savedArtists || []).map((a) => [a && a.key, a]));
+    const entries = o.artistEntries || [];
+    const downloaded = new Set((o.downloadedIds || []).map(normalizeId));
+    const pending = [...new Set((o.pendingDownloadIds || []).map(normalizeId))]
+      .filter((id) => id && !downloaded.has(id));
+    const broken = [...new Set((o.brokenDownloadIds || []).map(normalizeId))].filter(Boolean);
+    const idsWhere = (fn) => tracks.filter(fn).map((t) => normalizeId(t.id));
+    const missing = {
+      album: idsWhere((t) => !String(t.album || "").trim()),
+      trackNumber: idsWhere((t) => !Number(t.trackNumber)),
+      genre: idsWhere((t) => !String(t.genre || "").trim()),
+      year: idsWhere((t) => !Number(t.year)),
+      duration: idsWhere((t) => !(Number(t.duration) > 0)),
+      lyrics: idsWhere((t) => {
+        const row = lyrics.get(normalizeId(t.id));
+        return !row || !(row.synced || row.plain);
+      }),
+      artwork: idsWhere((t) => !t.artwork && !t.artworkUrl),
+    };
+    const duplicates = duplicateTrackGroups(tracks);
+    const artistsWithoutPhoto = entries.filter((entry) => {
+      const saved = savedArtists.get(entry.key) || {};
+      return !saved.manualPhoto && !saved.photoUrl && !saved.photoBlob;
+    }).map((entry) => entry.key);
+    const counts = {
+      tracks: tracks.length,
+      missingAlbum: missing.album.length,
+      missingTrackNumber: missing.trackNumber.length,
+      missingGenre: missing.genre.length,
+      missingYear: missing.year.length,
+      missingDuration: missing.duration.length,
+      missingLyrics: missing.lyrics.length,
+      missingArtwork: missing.artwork.length,
+      duplicateGroups: duplicates.length,
+      duplicateTracks: duplicates.reduce((n, g) => n + g.count, 0),
+      artists: entries.length,
+      artistsWithoutPhoto: artistsWithoutPhoto.length,
+      downloaded: downloaded.size,
+      pendingDownloads: pending.length,
+      brokenDownloads: broken.length,
+    };
+    const issueTracks = new Set([
+      ...missing.album, ...missing.trackNumber, ...missing.genre, ...missing.year,
+      ...missing.duration, ...missing.lyrics, ...missing.artwork,
+      ...duplicates.flatMap((g) => g.trackIds), ...pending, ...broken,
+    ]);
+    return { counts, missing, duplicates, artistsWithoutPhoto,
+      pendingDownloadIds: pending, brokenDownloadIds: broken,
+      storage: o.storage || {}, issueTrackIds: [...issueTracks],
+      healthy: issueTracks.size === 0 && artistsWithoutPhoto.length === 0 };
+  }
+  function libraryStats(input) {
+    const o = input || {}, tracks = o.tracks || [];
+    const downloaded = new Set((o.downloadedIds || []).map(normalizeId));
+    const albumKeys = new Set(tracks.filter((t) => t.album)
+      .map((t) => normalize(primaryArtist(t.artist)) + "|" + normalize(t.album)));
+    const artistMap = new Map();
+    for (const track of tracks) {
+      for (const [index, name] of parseArtists(track.artist).entries()) {
+        const key = normalize(name);
+        if (!artistMap.has(key)) artistMap.set(key, { key, name, tracks: 0, mainTracks: 0,
+          collabTracks: 0, plays: 0, listeningSeconds: 0 });
+        const row = artistMap.get(key);
+        row.tracks++; if (index === 0) row.mainTracks++; else row.collabTracks++;
+        row.plays += Number(track.playCount) || 0;
+        row.listeningSeconds += (Number(track.duration) || 0) * (Number(track.playCount) || 0);
+      }
+    }
+    const librarySeconds = tracks.reduce((n, t) => n + (Number(t.duration) || 0), 0);
+    const listeningSeconds = tracks.reduce((n, t) =>
+      n + (Number(t.duration) || 0) * (Number(t.playCount) || 0), 0);
+    const topTracks = [...tracks].filter((t) => Number(t.playCount) > 0)
+      .sort((a, b) => (b.playCount - a.playCount) || (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0))
+      .slice(0, 10).map((t) => ({ id: normalizeId(t.id), title: t.title, artist: t.artist,
+        plays: Number(t.playCount) || 0,
+        listeningSeconds: (Number(t.duration) || 0) * (Number(t.playCount) || 0) }));
+    const topArtists = [...artistMap.values()]
+      .sort((a, b) => b.plays - a.plays || b.listeningSeconds - a.listeningSeconds || b.tracks - a.tracks)
+      .slice(0, 10);
+    return {
+      tracks: tracks.length, artists: artistMap.size, albums: albumKeys.size,
+      favorites: tracks.filter((t) => t.favorite).length,
+      downloaded: downloaded.size,
+      downloadedBytes: tracks.filter((t) => downloaded.has(normalizeId(t.id)))
+        .reduce((n, t) => n + (Number(t.size) || 0), 0),
+      librarySeconds, libraryMinutes: Math.round(librarySeconds / 60),
+      plays: tracks.reduce((n, t) => n + (Number(t.playCount) || 0), 0),
+      listeningSeconds, listeningMinutes: Math.round(listeningSeconds / 60),
+      topTracks, topArtists,
+    };
+  }
+  function filterArtistEntries(entries, filter) {
+    const rows = [...(entries || [])];
+    if (filter === "main") return rows.filter((e) => (e.main || []).length > 0);
+    if (filter === "collab") return rows.filter((e) => !(e.main || []).length && (e.collab || []).length > 0);
+    return rows;
+  }
+  function artistSummary(entry) {
+    const main = (entry && entry.main) || [], collab = (entry && entry.collab) || [];
+    const all = [...main, ...collab];
+    const unique = [...new Map(all.map((t) => [normalizeId(t.id), t])).values()];
+    const albums = new Map();
+    for (const track of main) {
+      if (!track.album) continue;
+      const key = normalize(primaryArtist(track.artist)) + "|" + normalize(track.album);
+      if (!albums.has(key)) albums.set(key, { key, name: track.album,
+        artist: primaryArtist(track.artist), tracks: [] });
+      albums.get(key).tracks.push(track);
+    }
+    for (const album of albums.values())
+      album.tracks.sort((a, b) => (a.discNumber || 1) - (b.discNumber || 1) ||
+        (a.trackNumber || 99) - (b.trackNumber || 99) || String(a.title).localeCompare(String(b.title)));
+    return {
+      tracks: unique.length, mainTracks: main.length, collabTracks: collab.length,
+      plays: unique.reduce((n, t) => n + (Number(t.playCount) || 0), 0),
+      listeningSeconds: unique.reduce((n, t) =>
+        n + (Number(t.duration) || 0) * (Number(t.playCount) || 0), 0),
+      listeningMinutes: Math.round(unique.reduce((n, t) =>
+        n + (Number(t.duration) || 0) * (Number(t.playCount) || 0), 0) / 60),
+      topTracks: [...unique].sort((a, b) => (b.playCount || 0) - (a.playCount || 0) ||
+        (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0)).slice(0, 10),
+      albums: [...albums.values()].sort((a, b) => String(a.name).localeCompare(String(b.name))),
+      allTrackIds: unique.map((t) => normalizeId(t.id)),
+    };
+  }
+  const DEEZER_GENRES = {85:"Alternativo",98:"Clásica",106:"Electrónico",113:"Dance",116:"Rap/Hip Hop",129:"Jazz",132:"Pop",144:"Reggae",152:"Rock",165:"R&B",169:"Soul & Funk",197:"Latino",222:"Reggae",235:"Jazz",244:"Blues",248:"Country",252:"Folk",264:"Clásica",266:"Infantil",268:"World",272:"Alternativo",284:"Electrónico",298:"New Age",306:"Gospel",314:"Asian",318:"Brazilian",322:"Indian",326:"Middle East",330:"Tropical",338:"Soundtrack",342:"Musical",6139:"Urbano latino"};
+  function deezerGenreName(album) {
+    const genres = album && album.genres && Array.isArray(album.genres.data) ? album.genres.data : [];
+    if (genres[0] && genres[0].name) return String(genres[0].name);
+    return DEEZER_GENRES[Number(album && album.genre_id)] || "";
+  }
+  function deezerAlbumUrl(id) {
+    return "https://api.deezer.com/album/" + encodeURIComponent(String(id || "")) + "?output=jsonp";
+  }
+  function deezerAlbumTracksUrl(id) {
+    return "https://api.deezer.com/album/" + encodeURIComponent(String(id || "")) + "/tracks?limit=200&output=jsonp";
+  }
+  function deezerMetadataCandidates(data, kind) {
+    return ((data && data.data) || []).map((row) => {
+      const album = kind === "track" ? (row.album || {}) : row;
+      return {
+        kind, id: row.id, albumId: album.id || (kind === "album" ? row.id : null),
+        title: row.title || "", album: album.title || "",
+        artist: (row.artist && row.artist.name) || "",
+        duration: Number(row.duration) || 0,
+        trackNumber: Number(row.track_position) || null,
+        discNumber: Number(row.disk_number) || null,
+        year: metadataValue("year", row.release_date || album.release_date),
+        genre: deezerGenreName(album),
+        raw: row,
+      };
+    }).filter((c) => c.albumId && c.artist && (c.title || c.album));
+  }
+  function pickDeezerMetadataCandidate(candidates, track) {
+    const artist = primaryArtist((track && track.artist) || "");
+    let best = null, bestScore = -1;
+    for (const c of candidates || []) {
+      const artistScore = coverTextScore(c.artist, artist);
+      if (artistScore < 42) continue; // homónimo fuera
+      const titleScore = c.kind === "track" ? coverTextScore(c.title, track && track.title) : 0;
+      const albumScore = track && track.album ? coverTextScore(c.album, track.album) : 0;
+      if (c.kind === "track" && titleScore < 42) continue;
+      if (c.kind === "album" && track && track.album && albumScore < 42) continue;
+      if (c.kind === "album" && !(track && track.album)) continue;
+      let score = artistScore + titleScore + albumScore;
+      const expected = Number(track && track.duration) || 0;
+      if (expected && c.duration) {
+        const diff = Math.abs(expected - c.duration);
+        if (diff > 8) continue;
+        score += Math.max(0, 20 - diff * 2);
+      }
+      if (score > bestScore) { bestScore = score; best = c; }
+    }
+    return best;
+  }
+  function metadataFromDeezerAlbum(album, trackRows, track) {
+    if (!album) return null;
+    const artist = (album.artist && album.artist.name) || "";
+    if (coverTextScore(artist, primaryArtist((track && track.artist) || "")) < 42) return null;
+    if (track && track.album && coverTextScore(album.title, track.album) < 42) return null;
+    const rows = Array.isArray(trackRows) ? trackRows : ((trackRows && trackRows.data) || []);
+    let best = null, bestScore = -1;
+    for (const row of rows) {
+      const titleScore = coverTextScore(row.title, track && track.title);
+      if (titleScore < 42) continue;
+      let score = titleScore;
+      const expected = Number(track && track.duration) || 0;
+      if (expected && row.duration) {
+        const diff = Math.abs(expected - Number(row.duration));
+        if (diff > 8) continue;
+        score += Math.max(0, 20 - diff * 2);
+      }
+      if (score > bestScore) { bestScore = score; best = row; }
+    }
+    if (!best && track && track.album) return null;
+    return {
+      album: album.title || "",
+      trackNumber: best ? Number(best.track_position) || null : null,
+      discNumber: best ? Number(best.disk_number) || null : null,
+      genre: deezerGenreName(album),
+      year: metadataValue("year", album.release_date),
+      duration: best ? Number(best.duration) || null : null,
+    };
+  }
+
+
   const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
     advanceShuffle, previousShuffle, streamRetryDecision, opaquePlaybackErrorAction,
     imageFailureAction, AUTO_CACHE_LIMITS_MB, sanitizeAutoCacheSettings,
-    selectAutoCacheEvictions, sanitizeImportedLyrics, mergeImportedData };
+    selectAutoCacheEvictions, sanitizeImportedLyrics, mergeImportedData,
+    METADATA_FIELDS, sanitizeManualFields, isMetadataProtected, metadataValue,
+    applyMetadataPatch, editTrackMetadata, duplicateTrackGroups, libraryHealth,
+    libraryStats, filterArtistEntries, artistSummary, deezerGenreName,
+    deezerAlbumUrl, deezerAlbumTracksUrl, deezerMetadataCandidates,
+    pickDeezerMetadataCandidate, metadataFromDeezerAlbum };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

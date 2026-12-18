@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.16.0";
-const SW_VERSION = "v17";
+const APP_VERSION = "1.17.0";
+const SW_VERSION = "v18";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -104,6 +104,8 @@ const S = {
   syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
   relayTestOnlyStatus: "", storageRequested: false,
   offsetByBot: {}, syncLimitReached: false, booted: false,
+  artistFilter: "all", healthLyrics: null, healthLyricsLoading: false,
+  pendingDownloadIds: [], repair: { running:false, cancelled:false, done:0, total:0, label:"", summary:"" },
 };
 const IS_IOS = L.isIOSPlatform({ userAgent: navigator.userAgent, platform: navigator.platform,
   maxTouchPoints: navigator.maxTouchPoints });
@@ -394,7 +396,7 @@ async function deezerCover(track, diag) {
       const data = await deezerSearch(kind, q);
       const hit = L.pickCoverCandidate(L.deezerCoverCandidates(data, kind), track);
       if (!hit) continue;
-      if (!track.album && hit.album) track.album = hit.album;
+      L.applyMetadataPatch(track, { album: hit.album || "" });
       try {
         const blob = await fetchImageBlob(hit.url, "Deezer portada");
         diag.deezer = "ok " + kind;
@@ -412,10 +414,14 @@ async function deezerCover(track, diag) {
 const bigArt = (u) => L.itunesArtworkUrl(u, 600);
 
 function applyEmbeddedTags(track, tags) {
-  if (!tags) return;
-  if (tags.album && !track.album) { track.album = tags.album; albumsCache = null; }
-  if (tags.trackNumber && !track.trackNumber) track.trackNumber = parseInt(tags.trackNumber, 10) || null;
-  if (tags.genre && !track.genre) track.genre = tags.genre;
+  if (!tags) return [];
+  const changed = L.applyMetadataPatch(track, {
+    title: tags.title || "", artist: tags.artist || "", album: tags.album || "",
+    trackNumber: tags.trackNumber || null, discNumber: tags.discNumber || null,
+    genre: tags.genre || "", year: tags.year || null,
+  });
+  if (changed.length) { albumsCache = null; artistKeysCache = null; trackSearchText.delete(track); }
+  return changed;
 }
 
 /* Lee solo lo necesario del archivo y devuelve el parseo. Lanza en fallo de red. */
@@ -646,7 +652,7 @@ async function itunesCover(track, diag) {
         score: 80, url: bigArt(r.artworkUrl100), raw: r }));
       const hit = L.pickCoverCandidate(candidates, track);
       if (!hit) continue;
-      if (!track.album && hit.raw.collectionName) track.album = hit.raw.collectionName;
+      L.applyMetadataPatch(track, { album: hit.raw.collectionName || "" });
       try {
         const blob = await fetchImageBlob(hit.url, "iTunes portada");
         diag.itunes = "ok " + entity + "/" + country;
@@ -2657,6 +2663,7 @@ function pumpDownloadQueue() {
     try {
       const result = await downloadTrackInner(job.track, job.silent,
         { ...(job.opts || {}), job });
+      if (result && result.ok) markPendingDownloadDone(job.track);
       job.resolve(result);
     } catch (e) { job.reject(e); }
     finally {
@@ -2945,6 +2952,7 @@ let playerOpen = false, playerTab = "cover", lyricLines = [], lyricTrackId = nul
 let lyricState = "idle", lyricLoadKey = "", lyricEls = null, lyricGapEls = null; // idle|loading|ready|missing|error
 let lyricFollow = true, lyricProgrammaticUntil = 0; // seguir la línea actual; el scroll manual lo apaga
 let menuTrackId = null;
+let metadataEditId = null;
 let navStack = [{ view: "home", arg: null, player: false, menu: null, query: "", scroll: 0 }];
 let navIndex = 0;
 const routeNow = () => navStack[navIndex];
@@ -2959,6 +2967,7 @@ function syncRoute(route) {
   S.query = route.query || "";
   playerOpen = !!route.player;
   menuTrackId = route.menu || null;
+  if (!menuTrackId) metadataEditId = null;
 }
 function writeHistory(replace) {
   try {
@@ -3021,6 +3030,7 @@ function goBack(fallbackPatch) {
   replaceRoute({ player: false, menu: null, ...(fallbackPatch || {}) }, { scroll: 0 });
 }
 function closeMenu() {
+  metadataEditId = null;
   if (!menuTrackId) return;
   if (navIndex > 0 && routeNow().menu) history.back();
   else replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
@@ -3063,14 +3073,247 @@ function routeFromHash() {
   return null;
 }
 
+
+/* ---------- Salud, estadísticas y reparación (paquete A) ---------- */
+function pendingDownloadSet() {
+  return [...new Set([...(S.pendingDownloadIds || []).map(tid),
+    ...[...downloadInFlight.keys()].map(tid)])]
+    .filter((id) => trackById(id) && !S.downloaded.has(id));
+}
+function brokenDownloadSet() {
+  return [...new Set([...(S.lostOpaqueDownloads || []).map(tid),
+    ...[...(S.opaqueBroken || [])].map(tid)])].filter((id) => trackById(id));
+}
+function markPendingDownloadDone(track) {
+  const id = tid(track);
+  if (!(S.pendingDownloadIds || []).includes(id)) return;
+  S.pendingDownloadIds = S.pendingDownloadIds.filter((x) => tid(x) !== id);
+  kvSet("pendingDownloadIds", S.pendingDownloadIds).catch(() => {});
+}
+async function refreshHealthLyrics(force) {
+  if (S.healthLyricsLoading || (S.healthLyrics && !force)) return S.healthLyrics;
+  S.healthLyricsLoading = true;
+  try {
+    const rows = await allLyricsForBackup();
+    S.healthLyrics = new Map(rows.map((r) => [tid(r.trackId), r]));
+  } catch { S.healthLyrics = S.healthLyrics || new Map(); }
+  finally { S.healthLyricsLoading = false; }
+  if (S.view === "settings" && !playerOpen) renderMainView();
+  return S.healthLyrics;
+}
+function currentHealth() {
+  const h = L.libraryHealth({
+    tracks: S.tracks,
+    lyrics: S.healthLyrics || new Map(),
+    artistEntries: [...artistKeys().values()],
+    savedArtists: [...S.artists.values()],
+    downloadedIds: [...S.downloaded],
+    pendingDownloadIds: pendingDownloadSet(),
+    brokenDownloadIds: brokenDownloadSet(),
+    storage: S.storageInfo || {},
+  });
+  return {
+    ...h.counts,
+    missingAlbumIds: h.missing.album,
+    missingTrackNumberIds: h.missing.trackNumber,
+    missingGenreIds: h.missing.genre,
+    missingYearIds: h.missing.year,
+    missingDurationIds: h.missing.duration,
+    missingLyricsIds: h.missing.lyrics,
+    duplicateGroups: h.duplicates,
+    artistsWithoutPhoto: h.artistsWithoutPhoto.map((key) => ({ key })),
+    artistsWithoutPhotoCount: h.counts.artistsWithoutPhoto,
+    pendingDownloadIds: h.pendingDownloadIds,
+    brokenDownloadIds: h.brokenDownloadIds,
+    storage: h.storage, healthy: h.healthy,
+  };
+}
+function currentStats() {
+  const stats = L.libraryStats({
+    tracks: S.tracks, downloadedIds: [...S.downloaded],
+  });
+  return {
+    ...stats,
+    downloadedCount: stats.downloaded,
+    topTracks: stats.topTracks.map((row) => trackById(row.id)).filter(Boolean),
+    topArtists: stats.topArtists.map((row) => ({
+      ...row, listeningMinutes: Math.round((row.listeningSeconds || 0) / 60),
+    })),
+  };
+}
+function metadataNeedsRepair(track) {
+  return !track.album || !track.trackNumber || !track.genre || !track.year ||
+    !track.duration ||
+    /^(sin título|unknown title)$/i.test(String(track.title || "").trim()) ||
+    /^(artista desconocido|unknown artist)$/i.test(String(track.artist || "").trim());
+}
+const deezerAlbumCache = new Map();
+async function deezerAlbumData(albumId) {
+  const key = String(albumId);
+  if (deezerAlbumCache.has(key)) return deezerAlbumCache.get(key);
+  const job = (async () => {
+    const [album, tracks] = await Promise.all([
+      jsonp(L.deezerAlbumUrl(key, ""), 15000).catch(() => null),
+      jsonp(L.deezerAlbumTracksUrl(key, ""), 15000).catch(() => null),
+    ]);
+    return { album, tracks };
+  })();
+  deezerAlbumCache.set(key, job);
+  try { return await job; }
+  catch (e) { deezerAlbumCache.delete(key); throw e; }
+}
+async function deezerMetadataPatch(track) {
+  if (!navigator.onLine) return null;
+  const artist = L.primaryArtist(track.artist);
+  const searches = [["track", artist + " " + L.cleanLyricsTitle(track.title)]];
+  if (track.album) searches.push(["album", artist + " " + track.album]);
+  for (const [kind, query] of searches) {
+    let data = null;
+    try { data = await deezerSearch(kind, query); } catch { continue; }
+    const candidate = L.pickDeezerMetadataCandidate(
+      L.deezerMetadataCandidates(data, kind), track);
+    if (!candidate) continue;
+    if (candidate.albumId) {
+      const detail = await deezerAlbumData(candidate.albumId).catch(() => null);
+      const patch = detail && detail.album
+        ? L.metadataFromDeezerAlbum(detail.album, detail.tracks, track) : null;
+      if (patch && Object.keys(patch).length) return patch;
+    }
+    const patch = {};
+    if (candidate.album) patch.album = candidate.album;
+    if (candidate.duration) patch.duration = candidate.duration;
+    if (Object.keys(patch).length) return patch;
+  }
+  return null;
+}
+async function repairTrackMetadata(track) {
+  let changed = [];
+  // 1) Etiquetas incrustadas: archivo local o bytes legibles vía relay.
+  //    Sin relay Telegram bloquea leer bytes (CORS) y se sigue con Deezer.
+  try {
+    const parsed = await readEmbedded(track);
+    if (parsed && parsed.tags) changed = changed.concat(applyEmbeddedTags(track, parsed.tags));
+  } catch { /* Deezer es el respaldo honesto en iOS sin relay */ }
+  // 2) Deezer con matching seguro solo si aún faltan datos.
+  if (metadataNeedsRepair(track)) {
+    const patch = await deezerMetadataPatch(track).catch(() => null);
+    if (patch) {
+      const applied = L.applyMetadataPatch(track, patch);
+      if (applied.length) {
+        albumsCache = null; artistKeysCache = null; trackSearchText.delete(track);
+        changed = changed.concat(applied);
+      }
+    }
+  }
+  if (changed.length) await putOf("tracks", track).catch(() => {});
+  return [...new Set(changed)];
+}
+function artworkNeedsRepair(track) {
+  if (track.artwork === "manual" || track.artwork === "embedded" ||
+      track.embeddedState === "found") return false;
+  return !track.artwork || track.artworkBroken || S.brokenArtwork.has(tid(track));
+}
+function updateRepairDom() {
+  const bar = $("#repair-progress-bar");
+  const text = $("#repair-progress-text");
+  const r = S.repair;
+  if (bar) { bar.max = Math.max(1, r.total); bar.value = r.done; }
+  if (text) text.textContent = r.running
+    ? "Reparando " + r.done + "/" + r.total + (r.label ? " · " + r.label : "")
+    : (r.summary || "");
+}
+async function repairAllLibrary() {
+  if (S.repair.running) return;
+  await refreshHealthLyrics(true).catch(() => {});
+  await refreshDownloaded().catch(() => {});
+  const health = currentHealth();
+  const metadataIds = [...new Set([...health.missingAlbumIds, ...health.missingTrackNumberIds,
+    ...health.missingGenreIds, ...health.missingYearIds, ...health.missingDurationIds])];
+  const artworkIds = S.tracks.filter(artworkNeedsRepair).map(tid);
+  const lyricIds = health.missingLyricsIds;
+  const artistEntries = health.artistsWithoutPhoto
+    .map((a) => artistKeys().get(a.key)).filter(Boolean)
+    .filter((e) => { const saved = S.artists.get(e.key); return !saved || !saved.manualPhoto; });
+  const downloadIds = [...new Set([...health.pendingDownloadIds, ...health.brokenDownloadIds])];
+  const steps = [];
+  metadataIds.forEach((id) => steps.push(["metadatos", id]));
+  artworkIds.forEach((id) => steps.push(["portada", id]));
+  lyricIds.forEach((id) => steps.push(["letra", id]));
+  artistEntries.forEach((e) => steps.push(["foto de artista", e.key]));
+  downloadIds.forEach((id) => steps.push(["descarga", id]));
+  if (!steps.length) {
+    S.repair = { running:false, cancelled:false, done:0, total:0, label:"",
+      summary:"Nada que reparar: la biblioteca está sana." };
+    toast(S.repair.summary); renderMainView(); return;
+  }
+  S.repair = { running:true, cancelled:false, done:0, total:steps.length,
+    label:"preparando tandas", summary:"" };
+  renderMainView(); updateRepairDom();
+  const counts = { metadata:0, artwork:0, lyrics:0, artists:0, downloads:0, failed:0 };
+  // Tandas secuenciales: progreso visible, cancelable entre pasos y sin
+  // martillar Deezer/LRCLIB/Telegram con cientos de peticiones a la vez.
+  for (const [kind, id] of steps) {
+    if (S.repair.cancelled) break;
+    const track = kind === "foto de artista" ? null : trackById(id);
+    S.repair.label = kind + (track ? " · " + track.title : "");
+    updateRepairDom();
+    try {
+      if (kind === "metadatos" && track) {
+        if ((await repairTrackMetadata(track)).length) counts.metadata++;
+      } else if (kind === "portada" && track) {
+        if (await enrichTrackArtwork(track, true)) counts.artwork++;
+      } else if (kind === "letra" && track) {
+        const got = await getLyrics(track, true);
+        if (got && (got.synced || got.plain)) counts.lyrics++;
+      } else if (kind === "foto de artista") {
+        const entry = artistKeys().get(id);
+        if (entry) {
+          const saved = await enrichArtist(entry, true);
+          if (saved && (saved.photoUrl || saved.photoBlob)) counts.artists++;
+          updateArtistPhotoDom(id);
+        }
+      } else if (kind === "descarga" && track) {
+        const result = await downloadTrack(track, true, { manual:true, priority:"manual" });
+        if (result && result.ok) counts.downloads++;
+      }
+    } catch { counts.failed++; }
+    S.repair.done++;
+    updateRepairDom();
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  const wasCancelled = S.repair.cancelled;
+  S.repair.running = false; S.repair.label = "";
+  S.repair.summary = (wasCancelled ? "Reparación cancelada. " : "Reparación terminada. ") +
+    counts.metadata + " metadatos · " + counts.artwork + " portadas · " +
+    counts.lyrics + " letras · " + counts.artists + " fotos de artista · " +
+    counts.downloads + " descargas" +
+    (counts.failed ? " · " + counts.failed + " fallaron" : "") +
+    ". Lo editado a mano y las fotos/portadas manuales no se han tocado.";
+  await refreshHealthLyrics(true).catch(() => {});
+  await refreshDownloaded().catch(() => {});
+  toast(S.repair.summary);
+  if (S.view === "settings") renderMainView();
+}
+async function saveTrackMetadataEdit(track, values) {
+  const beforeArtist = track.artist, beforeAlbum = track.album;
+  L.editTrackMetadata(track, values);
+  albumsCache = null; artistKeysCache = null; trackSearchText.delete(track);
+  await putOf("tracks", track);
+  refreshTrackIndex();
+  if (beforeArtist !== track.artist || beforeAlbum !== track.album)
+    enrichAll();
+  return track;
+}
+
 /* ---------- Vistas ---------- */
-function trackRow(t, queueKey, playlistId, index, total) {
+function trackRow(t, queueKey, playlistId, index, total, opts) {
   const isCur = current() && tid(current()) === tid(t);
   const downloaded = S.downloaded.has(tid(t));
   return `<div class="track-row ${isCur ? "playing" : ""}">
     <button class="track-main" data-act="play" data-id="${esc(t.id)}" data-queue-key="${esc(queueKey || "")}"
       aria-label="Reproducir ${esc(t.title)} de ${esc(t.artist)}">
       ${artImg(t)}
+      ${opts && opts.showTrackNumber ? `<span class="track-number" aria-label="${t.trackNumber ? "Pista " + esc(t.trackNumber) : "Sin número de pista"}">${t.discNumber && t.discNumber > 1 ? esc(t.discNumber) + "·" : ""}${t.trackNumber ? esc(t.trackNumber) : "–"}</span>` : ""}
       <span class="meta"><span class="t">${esc(t.title)}</span>
       <span class="s">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</span></span>
       ${downloaded ? `<span class="dl-badge" title="Descargada">${icon("downloaded")}</span>` : ""}
@@ -3087,11 +3330,11 @@ function trackRow(t, queueKey, playlistId, index, total) {
     <button class="iconbtn" data-act="menu" data-id="${esc(t.id)}" aria-label="Opciones de ${esc(t.title)}">${icon("dots")}</button>
   </div>`;
 }
-function trackList(list, playlistId) {
+function trackList(list, playlistId, opts) {
   if (!list.length) return `<p class="muted">Nada por aquí todavía.</p>`;
   const queueKey = registerViewQueue(list.map((x) => x.id));
   return `<div class="track-list">${list.map((t, i) =>
-    trackRow(t, queueKey, playlistId, i, list.length)).join("")}</div>`;
+    trackRow(t, queueKey, playlistId, i, list.length, opts)).join("")}</div>`;
 }
 function tile(t, queueKey) {
   return `<button class="tile" data-act="play" data-id="${esc(t.id)}" data-queue-key="${esc(queueKey || "")}" aria-label="Reproducir ${esc(t.title)}">${artImg(t)}
@@ -3109,7 +3352,7 @@ function albums() {
     if (!map.has(key)) map.set(key, { key, name: t.album, artist: L.primaryArtist(t.artist), tracks: [] });
     map.get(key).tracks.push(t);
   }
-  for (const a of map.values()) a.tracks.sort((x, y) => (x.trackNumber || 99) - (y.trackNumber || 99) || x.title.localeCompare(y.title));
+  for (const a of map.values()) a.tracks.sort((x, y) => (x.discNumber || 1) - (y.discNumber || 1) || (x.trackNumber || 999) - (y.trackNumber || 999) || x.title.localeCompare(y.title));
   albumsCache = [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
   albumsCacheSource = S.tracks; albumsCacheLength = S.tracks.length;
   return albumsCache;
@@ -3180,13 +3423,13 @@ function viewAlbums() {
       <div class="row row-mb">
         <button class="btn small" data-act="play-list" ${queueKeyAttr(a.tracks.map((t) => t.id))}>${icon("play")}<span>Reproducir en orden</span></button>
         <button class="btn small secondary" data-act="download-many" data-label="el álbum" ${queueKeyAttr(a.tracks.map((t) => t.id))}>${icon("download")}<span>Descargar álbum</span></button>
-      </div>${trackList(a.tracks)}</div>`;
+      </div>${trackList(a.tracks, null, { showTrackNumber:true })}</div>`;
   }
   const albs = albums();
   return `<div class="wrap"><div class="section"><h2>Álbumes</h2><span class="muted">${albs.length}</span></div>
     ${albs.length ? `<div class="grid">${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">
       ${artImg(a.tracks[0])}<span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)} · ${a.tracks.length}</span></button>`).join("")}</div>`
-    : `<p class="muted">Aún no hay álbumes: se completan solos desde las etiquetas y iTunes al sincronizar.</p>`}</div>`;
+    : `<p class="muted">Aún no hay álbumes. Se completan desde las etiquetas incrustadas (con tu relay) y Deezer en Ajustes → Salud de la biblioteca → «Reparar todo». Honesto en iOS: iTunes no funciona dentro de la app porque redirige a su propia app; por eso aquí mandan etiquetas y Deezer.</p>`}</div>`;
 }
 function artistPhoto(entry, cls) {
   const saved = S.artists.get(entry.key);
@@ -3207,7 +3450,8 @@ function artistPhoto(entry, cls) {
 function artistsResultsHtml(map) {
   const artists = map || artistKeys();
   const q = L.normalize(S.query);
-  const list = [...artists.values()].filter((a) => !q || L.normalize(a.name).includes(q))
+  const list = L.filterArtistEntries([...artists.values()], S.artistFilter)
+    .filter((a) => !q || L.normalize(a.name).includes(q))
     .sort((a, b) => (b.main.length + b.collab.length) - (a.main.length + a.collab.length));
   return `<div class="grid grid-mt">${list.map((a) => `<button class="tile" data-act="open-artist" data-id="${esc(a.key)}">
       ${artistPhoto(a)}<span class="t">${esc(a.name)}</span>
@@ -3217,14 +3461,20 @@ function viewArtists() {
   const map = artistKeys();
   if (S.viewArg && map.has(S.viewArg)) {
     const e = map.get(S.viewArg); const saved = S.artists.get(e.key) || {};
-    const plays = [...e.main, ...e.collab].reduce((n, t) => n + (t.playCount || 0), 0);
+    const summary = L.artistSummary(e);
+    const allIds = summary.allTrackIds;
     return `<div class="wrap">${backButton("Artistas")}
       <div class="card"><div class="artisthead">${artistPhoto(e)}
         <div><h2 class="artist-name">${esc(e.name)}</h2>
-        <p class="muted">${esc(saved.genre || "")}${saved.genre ? " · " : ""}${e.main.length} canciones · ${e.collab.length} colaboraciones · ${plays} escuchas tuyas</p>
+        <p class="muted">${esc(saved.genre || "")}${saved.genre ? " · " : ""}${e.main.length} canciones · ${e.collab.length} colaboraciones · ${summary.plays} escuchas tuyas · ${summary.listeningMinutes} min escuchados aprox.</p>
         ${saved.source ? `<p class="small muted">Fuente: ${esc(saved.source)}</p>` : ""}
         ${saved.appleUrl ? `<p class="small"><a href="${esc(saved.appleUrl)}" target="_blank" rel="noopener noreferrer">Ver en Apple Music</a></p>` : ""}
         <div class="row">
+          <button class="btn small" data-act="play-list" ${queueKeyAttr(allIds)}>${icon("play")}<span>Reproducir</span></button>
+          <button class="btn small secondary" data-act="shuffle-list" ${queueKeyAttr(allIds)}>${icon("shuffle")}<span>Aleatorio</span></button>
+          <button class="btn small secondary" data-act="download-many" data-label="este artista" ${queueKeyAttr(allIds)}>${icon("download")}<span>Descargar</span></button>
+        </div>
+        <div class="row row-mt">
           <label class="btn small secondary btn-label">Subir foto
             <input type="file" accept="image/*" data-act-file="artist-photo" data-id="${esc(e.key)}" hidden></label>
           ${saved.manualPhoto ? `<button class="btn small secondary" data-act="artist-photo-remove" data-id="${esc(e.key)}">Quitar foto manual</button>` : ""}
@@ -3232,11 +3482,21 @@ function viewArtists() {
         </div></div></div>
       ${saved.bio ? `<p class="bio">${esc(saved.bio)}</p>` : `<p class="muted small">Sin biografía todavía. La foto que subas a mano manda siempre sobre la automática.</p>`}
       </div>
+      ${summary.topTracks.length ? `<div class="section"><h2>Más escuchadas</h2></div>${trackList(summary.topTracks)}` : ""}
+      ${summary.albums.length ? `<div class="section"><h2>Álbumes</h2></div>
+        <div class="grid">${summary.albums.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">
+          ${artImg(a.tracks[0])}<span class="t">${esc(a.name)}</span>
+          <span class="s">${a.tracks.length} canciones</span></button>`).join("")}</div>` : ""}
       ${e.main.length ? `<div class="section"><h2>Sus canciones</h2></div>${trackList(e.main)}` : ""}
       ${e.collab.length ? `<div class="section"><h2>En colaboración</h2></div>${trackList(e.collab)}` : ""}
     </div>`;
   }
+  const filterBtn = (id, label) => `<button class="btn small ${S.artistFilter === id ? "" : "secondary"}"
+    data-act="artist-filter" data-id="${id}" aria-pressed="${S.artistFilter === id}">${label}</button>`;
   return `<div class="wrap"><div class="section"><h2>Artistas</h2><span class="muted">${map.size} contando colaboraciones</span></div>
+    <div class="row row-mb" role="group" aria-label="Filtrar artistas">
+      ${filterBtn("all", "Todos")}${filterBtn("main", "Principales")}${filterBtn("collab", "Solo en colaboración")}
+    </div>
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar artista…" value="${esc(S.query)}" aria-label="Buscar artista" autocomplete="off"></div>
     <div id="search-results">${artistsResultsHtml(map)}</div></div>`;
 }
@@ -3295,6 +3555,16 @@ function viewSettings() {
   const topArtist = [...artistKeys().values()]
     .map((a) => ({ name: a.name, plays: [...a.main, ...a.collab].reduce((n, t) => n + (t.playCount || 0), 0) }))
     .sort((a, b) => b.plays - a.plays)[0];
+  if (!S.healthLyrics && !S.healthLyricsLoading)
+    setTimeout(() => refreshHealthLyrics(false), 0);
+  const health = currentHealth();
+  const stats = currentStats();
+  const healthRow = (label, n) => `<div class="health-row"><span>${label}</span><strong>${n}</strong></div>`;
+  const dupText = health.duplicateGroups.length
+    ? health.duplicateGroups.slice(0, 5).map((g) =>
+        esc(g.title) + " · " + esc(g.artist) + " (" + g.count + " copias)").join("<br>")
+    : "Sin duplicadas por título, artista y duración.";
+  const repair = S.repair;
   return `<div class="wrap"><div class="section"><h2>Ajustes</h2></div>
     <div class="stats">
       <div class="stat"><div class="n">${S.tracks.length}</div><div class="l">canciones</div></div>
@@ -3311,6 +3581,46 @@ function viewSettings() {
         <button class="btn secondary" data-act="copy-app-link">Copiar enlace</button>
       </div>
       <p class="muted small">El enlace no lleva tu token ni tu biblioteca: cada persona conecta su propio bot y su propio relay.</p>
+    </div>
+    <div class="card" id="library-health"><h2>Salud de la biblioteca</h2>
+      <p class="muted small">Revisión local de huecos y descargas. «Reparar todo» trabaja por tandas, con progreso y cancelación: etiquetas incrustadas vía tu relay o archivo local, álbum/tracklist/número/género/año desde Deezer con coincidencia segura, portadas, fotos de artistas, letras y descargas pendientes o rotas. Nunca pisa una portada/foto manual ni metadatos editados a mano. En iOS, iTunes no funciona dentro de la app porque redirige a su app; aquí mandan etiquetas y Deezer.</p>
+      <div class="health-grid">
+        ${healthRow("Sin álbum", health.missingAlbum)}
+        ${healthRow("Sin número de pista", health.missingTrackNumber)}
+        ${healthRow("Sin género", health.missingGenre)}
+        ${healthRow("Sin año", health.missingYear)}
+        ${healthRow("Sin duración", health.missingDuration)}
+        ${healthRow("Duplicadas", health.duplicateTracks)}
+        ${healthRow("Sin letra guardada", S.healthLyrics ? health.missingLyrics : "…")}
+        ${healthRow("Artistas sin foto", health.artistsWithoutPhotoCount)}
+        ${healthRow("Descargas pendientes", health.pendingDownloads)}
+        ${healthRow("Descargas rotas", health.brokenDownloads)}
+      </div>
+      <p class="muted small">${storageText} Descargas guardadas: ${stats.downloadedCount} (${L.formatBytes(stats.downloadedBytes)} aprox.).</p>
+      <p class="muted small"><strong class="text-strong">Duplicadas:</strong><br>${dupText}</p>
+      <div class="row">
+        <button class="btn" data-act="repair-all" ${repair.running ? "disabled" : ""}>Reparar todo</button>
+        ${repair.running ? `<button class="btn secondary" data-act="repair-cancel">Cancelar reparación</button>` : ""}
+      </div>
+      <progress id="repair-progress-bar" class="repair-progress" max="${Math.max(1, repair.total)}" value="${repair.done}" ${repair.running || repair.summary ? "" : "hidden"}></progress>
+      <p class="muted small" id="repair-progress-text" aria-live="polite">${repair.running
+        ? "Reparando " + repair.done + "/" + repair.total + (repair.label ? " · " + esc(repair.label) : "")
+        : esc(repair.summary || "")}</p>
+    </div>
+    <div class="card"><h2>Estadísticas</h2>
+      <div class="stats">
+        <div class="stat"><div class="n">${stats.libraryMinutes}</div><div class="l">minutos de biblioteca</div></div>
+        <div class="stat"><div class="n">${stats.listeningMinutes}</div><div class="l">minutos escuchados aprox.</div></div>
+        <div class="stat"><div class="n">${stats.albums}</div><div class="l">álbumes</div></div>
+        <div class="stat"><div class="n">${stats.favorites}</div><div class="l">favoritas</div></div>
+        <div class="stat"><div class="n">${stats.downloadedCount}</div><div class="l">descargas · ${L.formatBytes(stats.downloadedBytes)}</div></div>
+        <div class="stat"><div class="n">${stats.plays}</div><div class="l">escuchas</div></div>
+      </div>
+      ${stats.topTracks.length ? `<h3 class="stats-head">Canciones más escuchadas</h3>${trackList(stats.topTracks.slice(0, 5))}` : ""}
+      ${stats.topArtists.length ? `<h3 class="stats-head">Artistas más escuchados</h3>
+        <div class="health-grid">${stats.topArtists.slice(0, 5).map((a) =>
+          `<div class="health-row"><span>${esc(a.name)}</span><strong>${a.plays} · ${a.listeningMinutes} min</strong></div>`).join("")}</div>` : ""}
+      <p class="muted small">Los minutos escuchados son aproximados: escuchas completas por duración de cada canción.</p>
     </div>
     <div class="card"><h2>Tu bot de Telegram</h2>
       ${S.token ? `<p>Conectado como <strong>@${esc(S.bot?.username || "tu bot")}</strong>. El token vive solo en este dispositivo.</p>
@@ -3701,6 +4011,30 @@ function menuView() {
       : S.downloading.has(t.id)
         ? item("download", "download", esc(S.downloading.get(t.id).label || "Descargando…"))
         : item("download", "download", "Descargar para sin conexión")}
+    ${item("metadata-edit", "library", "Editar metadatos")}
+    ${metadataEditId === tid(t) ? `<div class="metadata-form" aria-label="Editar metadatos de ${esc(t.title)}">
+      <p class="muted small">Lo que guardes aquí queda protegido: «Reparar todo», Deezer y las etiquetas no lo pisarán.</p>
+      <label for="meta-title">Título</label>
+      <input type="text" id="meta-title" value="${esc(t.title)}">
+      <label for="meta-artist">Artista</label>
+      <input type="text" id="meta-artist" value="${esc(t.artist)}">
+      <label for="meta-album">Álbum</label>
+      <input type="text" id="meta-album" value="${esc(t.album || "")}">
+      <div class="metadata-grid">
+        <span><label for="meta-track">Pista</label>
+        <input type="number" id="meta-track" min="1" max="999" value="${t.trackNumber || ""}"></span>
+        <span><label for="meta-disc">Disco</label>
+        <input type="number" id="meta-disc" min="1" max="99" value="${t.discNumber || ""}"></span>
+        <span><label for="meta-year">Año</label>
+        <input type="number" id="meta-year" min="1900" max="2100" value="${t.year || ""}"></span>
+      </div>
+      <label for="meta-genre">Género</label>
+      <input type="text" id="meta-genre" value="${esc(t.genre || "")}">
+      <div class="row row-mt">
+        <button class="btn small" data-act="metadata-save" data-id="${esc(t.id)}">Guardar metadatos</button>
+        <button class="btn small secondary" data-act="metadata-cancel" data-id="${esc(t.id)}">Cancelar edición</button>
+      </div>
+    </div>` : ""}
     ${item("artwork-redo", "image", "Rehacer portada desde el archivo")}
     <a class="item item-link" href="${esc(L.musicHoardersUrl(t))}" target="_blank" rel="noopener noreferrer">${icon("search")}<span>Buscar portada en MusicHoarders</span></a>
     <label class="item item-label">${icon("image")}<span>Subir portada manual</span>
@@ -3960,8 +4294,13 @@ async function importBackup(file) {
         st.put({ synced: row.synced, plain: row.plain,
           missing: row.missing, at: row.at }, row.trackId)).catch(() => {})),
     ]);
+    S.pendingDownloadIds = [...new Set([...(S.pendingDownloadIds || []),
+      ...merged.pendingDownloadIds].map(tid))]
+      .filter((id) => trackById(id) && !S.downloaded.has(id));
+    await kvSet("pendingDownloadIds", S.pendingDownloadIds).catch(() => {});
     await kvSet("settings", S.settings); applyAccent();
     refreshTrackIndex();
+    S.healthLyrics = null;
     if (merged.stats.sessionImported) {
       S.queue = merged.session.queue; S.qIndex = merged.session.qIndex;
       S.shuffle = merged.session.shuffle; S.repeat = merged.session.repeat;
@@ -4122,6 +4461,33 @@ document.addEventListener("click", async (ev) => {
         : "Usa el menú del navegador: Instalar app o Añadir a pantalla de inicio.");
       break; }
     case "downloads-clear": removeAllDownloads(); break;
+    case "repair-all": repairAllLibrary(); break;
+    case "repair-cancel":
+      S.repair.cancelled = true;
+      toast("Cancelando la reparación al terminar el paso actual…");
+      updateRepairDom(); break;
+    case "artist-filter":
+      S.artistFilter = ["all", "main", "collab"].includes(id) ? id : "all";
+      renderMainView(); break;
+    case "metadata-edit":
+      metadataEditId = metadataEditId === tid(id) ? null : tid(id);
+      renderMenuSlot(); break;
+    case "metadata-cancel": metadataEditId = null; renderMenuSlot(); break;
+    case "metadata-save": {
+      const t = trackById(id); if (!t) break;
+      const val = (sel) => (($ (sel) || {}).value || "").trim();
+      const title = val("#meta-title"), artist = val("#meta-artist");
+      if (!title || !artist) { toast("El título y el artista no pueden quedar vacíos."); break; }
+      await saveTrackMetadataEdit(t, {
+        title, artist, album: val("#meta-album"),
+        trackNumber: val("#meta-track"), discNumber: val("#meta-disc"),
+        genre: val("#meta-genre"), year: val("#meta-year"),
+      });
+      metadataEditId = null;
+      toast("Metadatos guardados y protegidos. Artistas y álbumes recalculados.");
+      replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
+      renderMainView(); if (playerOpen) renderPlayerSlot();
+      break; }
     case "sync": syncTelegram(true); break;
     case "enrich": toast("Revisando artistas…"); enrichAll(); break;
     case "artist-photos": searchArtistPhotosAll(); break;
@@ -4323,6 +4689,8 @@ document.addEventListener("click", async (ev) => {
         await tx("lyrics", "readwrite", (st) => st.delete(t.id)).catch(() => {});
         await clearDownloadParts(t); await deleteOpaqueAudio(id);
         S.downloaded.delete(tid(id)); S.downloadedOpaque.delete(tid(id)); S.opaqueCached.delete(tid(id));
+        S.pendingDownloadIds = (S.pendingDownloadIds || []).filter((x) => tid(x) !== tid(id));
+        kvSet("pendingDownloadIds", S.pendingDownloadIds).catch(() => {});
         delete S.opaqueVerified[tid(id)]; clearArtUrl(id);
         if (cleaned.wasCurrent) {
           const nextTrack = cleaned.nextId ? trackById(cleaned.nextId) : null;
@@ -4551,9 +4919,11 @@ async function searchExternalArtworkAll() {
 /* ---------- Arranque ---------- */
 (async function boot() {
   try {
-    const [token, bot, offset, offsetByBot, settings, lastSync, session, diagnostic, artDiagnostic, playbackDiagnostic] = await Promise.all([
-      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("offsetByBot"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"), kvGet("lastArtworkDiagnostic"), kvGet("lastPlaybackDiagnostic"),
+    const [token, bot, offset, offsetByBot, settings, lastSync, session, diagnostic, artDiagnostic, playbackDiagnostic, pendingDownloadIds] = await Promise.all([
+      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("offsetByBot"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"), kvGet("lastArtworkDiagnostic"), kvGet("lastPlaybackDiagnostic"), kvGet("pendingDownloadIds"),
     ]);
+    S.pendingDownloadIds = Array.isArray(pendingDownloadIds)
+      ? pendingDownloadIds.map(tid).filter(Boolean) : [];
     S.token = token || null; S.bot = bot || null;
     S.offsetByBot = offsetByBot && typeof offsetByBot === "object" ? offsetByBot : {};
     if (S.bot && S.offsetByBot[L.telegramBotKey(S.bot)] == null && offset) {
@@ -4571,6 +4941,7 @@ async function searchExternalArtworkAll() {
       trackIds: (pl.trackIds || []).map(tid) }));
     S.artists = new Map(artists.map((a) => [a.key, a]));
     refreshTrackIndex();
+    S.pendingDownloadIds = S.pendingDownloadIds.filter((id) => trackById(id));
     {
       const durations = {};
       for (const t of S.tracks) durations[tid(t)] = t.duration || 0;
@@ -4616,6 +4987,7 @@ async function searchExternalArtworkAll() {
         renderPlaybackChange();
       }
       updateDownloadBadges();
+      refreshHealthLyrics(false).catch(() => {});
       await verifyLegacyOpaqueDownloads().catch(() => {});
       await recoverLostOpaqueDownloads().catch(() => {});
       await migrateOpaqueToReadable("arranque").catch(() => {});
