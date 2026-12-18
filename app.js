@@ -5,6 +5,42 @@
 const L = window.MusicP3Logic;
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+/* Iconos SVG propios: se ven igual en iOS, Android y PC (nada de emoji). */
+const ICON_PATHS = {
+  home: '<path d="M4 11.5 12 4l8 7.5"/><path d="M6.5 9.5V20h11V9.5"/><path d="M10 20v-5h4v5"/>',
+  library: '<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>',
+  albums: '<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/>',
+  artists: '<circle cx="12" cy="8" r="3.6"/><path d="M5 20c1.2-3.4 3.8-5 7-5s5.8 1.6 7 5"/>',
+  playlists: '<path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4.5" cy="6" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><circle cx="4.5" cy="18" r="1" fill="currentColor"/>',
+  settings: '<circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/>',
+  play: '<path d="M8 5.5v13l11-6.5z" fill="currentColor" stroke="none"/>',
+  pause: '<rect x="6.5" y="5" width="4" height="14" rx="1.2" fill="currentColor" stroke="none"/><rect x="13.5" y="5" width="4" height="14" rx="1.2" fill="currentColor" stroke="none"/>',
+  next: '<path d="M6 6.5v11l8-5.5z" fill="currentColor" stroke="none"/><rect x="16" y="5.5" width="2.6" height="13" rx="1" fill="currentColor" stroke="none"/>',
+  prev: '<path d="M18 6.5v11l-8-5.5z" fill="currentColor" stroke="none"/><rect x="5.4" y="5.5" width="2.6" height="13" rx="1" fill="currentColor" stroke="none"/>',
+  shuffle: '<path d="M4 7h4l8 10h4"/><path d="m17 14 3 3-3 3"/><path d="M4 17h4l2.5-3.1M13.5 10.1 16 7h4"/><path d="m17 4 3 3-3 3"/>',
+  repeat: '<path d="M17 3.5 20.5 7 17 10.5"/><path d="M20.5 7H8a4 4 0 0 0-4 4v1"/><path d="m7 20.5-3.5-3.5L7 13.5"/><path d="M3.5 17H16a4 4 0 0 0 4-4v-1"/>',
+  heart: '<path d="M12 20.3S4 15.4 4 9.6C4 6.7 6.1 4.8 8.6 4.8c1.4 0 2.7.7 3.4 1.8.7-1.1 2-1.8 3.4-1.8C17.9 4.8 20 6.7 20 9.6c0 5.8-8 10.7-8 10.7z"/>',
+  heartFill: '<path d="M12 20.3S4 15.4 4 9.6C4 6.7 6.1 4.8 8.6 4.8c1.4 0 2.7.7 3.4 1.8.7-1.1 2-1.8 3.4-1.8C17.9 4.8 20 6.7 20 9.6c0 5.8-8 10.7-8 10.7z" fill="currentColor"/>',
+  dots: '<circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none"/>',
+  back: '<path d="m14.5 5.5-6 6.5 6 6.5"/>',
+  chevronDown: '<path d="m5.5 9.5 6.5 6 6.5-6"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  download: '<path d="M12 4v11"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M5 20h14"/>',
+  downloaded: '<path d="M12 4v10"/><path d="m7 9.5 5 5 5-5"/><path d="M5 20h14"/><path d="m15.5 17.5 2 2 3.5-3.5"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
+  sync: '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3.5V8h-4.5"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  image: '<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m5 18 5-5 3 3 2.5-2.5L20 18"/>',
+  trash: '<path d="M4.5 6.5h15M9.5 6V4h5v2M6.5 6.5l1 13h9l1-13"/><path d="M10 10.5v6M14 10.5v6"/>',
+  queue: '<path d="M8 6h12M8 12h12"/><circle cx="4.5" cy="6" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><path d="m11 16.5 6 3.5-6 3.5z" fill="currentColor" stroke="none"/>',
+  clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  music: '<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>',
+};
+function icon(name, cls) {
+  return `<svg class="ic ${cls || ""}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICON_PATHS[name] || ICON_PATHS.music}</svg>`;
+}
+
 const ACCENTS = [["Mandarina", "#ff7a29"], ["Lima", "#b8e62e"], ["Ámbar", "#ffb020"], ["Rosa", "#ff5c8a"],
   ["Rojo", "#ff453a"], ["Violeta", "#a06bff"], ["Azul", "#3a9bff"], ["Turquesa", "#2ee6c8"]];
 const NEG_TTL = 14 * 86400000;
@@ -55,7 +91,7 @@ const S = {
   settings: { accent: "#ff7a29" }, view: "home", viewArg: null, query: "",
   queue: [], qIndex: -1, shuffle: false, repeat: "off", sleepUntil: 0,
   downloaded: new Set(), artUrls: new Map(), artistUrls: new Map(),
-  syncing: false, enriching: false, lastSync: null, online: navigator.onLine,
+  syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
 };
 const audio = new Audio();
 audio.preload = "auto";
@@ -147,51 +183,53 @@ async function syncTelegram(manual) {
   } finally { S.syncing = false; renderSyncPill(); }
 }
 
-/* ---------- Portadas: incrustada primero ---------- */
-function parseId3(buf) {
-  const b = new Uint8Array(buf); const out = {};
-  if (b.length < 10 || b[0] !== 0x49 || b[1] !== 0x44 || b[2] !== 0x33) return out;
-  const ver = b[3];
-  const size = ((b[6] & 127) << 21) | ((b[7] & 127) << 14) | ((b[8] & 127) << 7) | (b[9] & 127);
-  let p = 10; const end = Math.min(b.length, 10 + size);
-  const dec = (bytes, enc) => {
-    try {
-      if (enc === 1) return new TextDecoder("utf-16").decode(bytes).replace(/\0/g, "");
-      if (enc === 2) return new TextDecoder("utf-16be").decode(bytes).replace(/\0/g, "");
-      if (enc === 3) return new TextDecoder("utf-8").decode(bytes).replace(/\0/g, "");
-      return new TextDecoder("iso-8859-1").decode(bytes).replace(/\0/g, "");
-    } catch { return ""; }
-  };
-  while (p + 10 <= end) {
-    const id = String.fromCharCode(b[p], b[p + 1], b[p + 2], b[p + 3]);
-    if (!/^[A-Z0-9]{4}$/.test(id)) break;
-    let fsize;
-    if (ver >= 4) fsize = ((b[p + 4] & 127) << 21) | ((b[p + 5] & 127) << 14) | ((b[p + 6] & 127) << 7) | (b[p + 7] & 127);
-    else fsize = (b[p + 4] << 24) | (b[p + 5] << 16) | (b[p + 6] << 8) | b[p + 7];
-    if (fsize <= 0 || p + 10 + fsize > b.length) break;
-    const body = b.subarray(p + 10, p + 10 + fsize);
-    if (id === "APIC" && body.length > 4) {
-      const enc = body[0]; let q = 1;
-      while (q < body.length && body[q] !== 0) q++;
-      const mime = dec(body.subarray(1, q), 0) || "image/jpeg";
-      q += 2; // tipo de imagen
-      if (enc === 1 || enc === 2) { while (q + 1 < body.length && !(body[q] === 0 && body[q + 1] === 0)) q += 2; q += 2; }
-      else { while (q < body.length && body[q] !== 0) q++; q += 1; }
-      if (q < body.length) out.artwork = new Blob([body.subarray(q)], { type: mime });
-    } else if (["TIT2", "TPE1", "TALB", "TRCK", "TCON", "TYER", "TDRC"].includes(id)) {
-      out[id] = dec(body.subarray(1), body[0]).trim();
-    }
-    p += 10 + fsize;
-  }
-  return out;
-}
+/* ---------- Portadas: incrustada primero, rápida y sin bloquear ----------
+   Orden estricto: 1) foto incrustada en el archivo (solo el principio por
+   Range, o la cola en M4A con moov al final); 2) solo si el archivo no trae,
+   iTunes. La miniatura de Telegram es provisional mientras tanto. Una
+   portada externa jamás sustituye ni bloquea la incrustada, y un fallo de
+   red no se cachea como "sin portada": se reintenta con pausa. */
+const ART_HEAD_BYTES = 512 * 1024;
+const ART_MAX_BYTES = 8 * 1024 * 1024;
+const artInFlight = new Map();   // id -> Promise (dedupe)
+const artQueue = new Map();      // id -> {track, priority, force}
+const thumbUrls = new Map();     // id -> url provisional de Telegram
+let artActive = 0;
+const ART_CONCURRENCY = 3;
 
-async function fetchRange(url, bytes) {
-  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 25000);
+async function fetchRange(url, opts) {
+  const o = opts || {};
+  const limit = o.limit || ART_HEAD_BYTES;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), o.timeoutMs || 14000);
   try {
-    const r = await fetch(url, { headers: { Range: "bytes=0-" + (bytes - 1) }, signal: ctrl.signal });
+    const range = o.suffix ? "bytes=-" + o.suffix
+      : o.start != null ? "bytes=" + o.start + "-" + (o.start + limit - 1)
+      : "bytes=0-" + (limit - 1);
+    const r = await fetch(url, { headers: { Range: range }, signal: ctrl.signal });
     if (!r.ok && r.status !== 206) throw new Error("HTTP " + r.status);
-    return await r.arrayBuffer();
+    if (!r.body || !r.body.getReader) {
+      const buf = await r.arrayBuffer();
+      return buf.byteLength > limit ? buf.slice(0, limit) : buf;
+    }
+    // Leer en streaming y cortar al llegar al límite: si el servidor ignora
+    // Range y manda la canción entera, no la descargamos para una portada.
+    const reader = r.body.getReader();
+    const chunks = []; let total = 0;
+    while (total < limit) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value); total += value.byteLength;
+    }
+    try { await reader.cancel(); } catch {}
+    const out = new Uint8Array(Math.min(total, limit));
+    let at = 0;
+    for (const c of chunks) {
+      const take = Math.min(c.byteLength, out.length - at);
+      if (take <= 0) break;
+      out.set(c.subarray(0, take), at); at += take;
+    }
+    return out.buffer;
   } finally { clearTimeout(timer); }
 }
 
@@ -207,40 +245,177 @@ async function itunesSearch(term, entity, limit) {
 }
 const bigArt = (u) => (u ? u.replace(/\/\d+x\d+bb\./, "/1200x1200bb.") : null);
 
-async function enrichTrackArtwork(track, force) {
-  if (track.artwork === "embedded" && !force) return true;
-  if (!force && track.artworkCheckedAt && Date.now() - track.artworkCheckedAt < NEG_TTL && track.artwork) return false;
-  // 1) Incrustada en el archivo (solo el principio, no la canción entera)
-  if (track.source === "telegram" && track.fileId) {
-    try {
-      const url = await tgFileUrl(track.fileId);
-      const head = await fetchRange(url, 768 * 1024);
-      const tags = parseId3(head);
-      if (tags.TALB && !track.album) track.album = tags.TALB;
-      if (tags.TRCK && !track.trackNumber) track.trackNumber = parseInt(tags.TRCK, 10) || null;
-      if (tags.artwork) {
-        await blobSet("art:" + track.id, tags.artwork);
-        track.artwork = "embedded"; track.artworkCheckedAt = Date.now();
-        S.artUrls.delete(track.id); await putOf("tracks", track); return true;
-      }
-    } catch { /* sigue con iTunes; un fallo de red no se cachea como "sin portada" */ }
-  }
-  // 2) Solo si el archivo no trae: iTunes
-  try {
-    const res = await itunesSearch(L.primaryArtist(track.artist) + " " + track.title, "song", 5);
-    const hit = res.find((r) => L.normalize(r.trackName) === L.normalize(track.title)) || res[0];
-    if (hit) {
-      if (!track.album) track.album = hit.collectionName || "";
-      if (!track.trackNumber) track.trackNumber = hit.trackNumber || null;
-      if (!track.genre) track.genre = hit.primaryGenreName || "";
-      if (hit.artworkUrl100 && track.artwork !== "embedded") {
-        track.artworkUrl = bigArt(hit.artworkUrl100); track.artwork = "itunes";
-      }
+function applyEmbeddedTags(track, tags) {
+  if (!tags) return;
+  if (tags.album && !track.album) track.album = tags.album;
+  if (tags.trackNumber && !track.trackNumber) track.trackNumber = parseInt(tags.trackNumber, 10) || null;
+  if (tags.genre && !track.genre) track.genre = tags.genre;
+}
+
+/* Lee solo lo necesario del archivo y devuelve el parseo. Lanza en fallo de red. */
+async function readEmbedded(track) {
+  const local = await blobGet("audio:" + track.id).catch(() => null);
+  if (local) {
+    let buf = await local.slice(0, Math.min(local.size, ART_HEAD_BYTES)).arrayBuffer();
+    let parsed = L.parseEmbeddedMetadata(buf);
+    if (parsed.state === "incomplete" && parsed.tailWanted && local.size > ART_HEAD_BYTES) {
+      const tail = await local.slice(Math.max(0, local.size - 3 * 1024 * 1024)).arrayBuffer();
+      const tailParsed = L.parseEmbeddedMetadata(tail);
+      if (tailParsed.state === "found") return tailParsed;
     }
-    track.artworkCheckedAt = Date.now();
-    await putOf("tracks", track);
-    return !!track.artwork;
-  } catch { return false; }
+    if (parsed.state === "incomplete" && parsed.neededBytes > buf.byteLength &&
+        parsed.neededBytes <= ART_MAX_BYTES && local.size > buf.byteLength) {
+      buf = await local.slice(0, Math.min(local.size, parsed.neededBytes)).arrayBuffer();
+      parsed = L.parseEmbeddedMetadata(buf);
+    }
+    return parsed;
+  }
+  if (track.source !== "telegram" || !track.fileId || !S.token) {
+    return { state: "missing", format: "none", artwork: null, tags: {} };
+  }
+  const url = await tgFileUrl(track.fileId);
+  let buf = await fetchRange(url, { limit: ART_HEAD_BYTES });
+  let parsed = L.parseEmbeddedMetadata(buf);
+  if (parsed.state === "incomplete" && parsed.tailWanted && track.size > ART_HEAD_BYTES) {
+    // M4A con moov al final: pedir la cola, no la canción entera.
+    const tailBytes = Math.min(3 * 1024 * 1024, track.size);
+    let tail;
+    try { tail = await fetchRange(url, { suffix: tailBytes, limit: tailBytes }); }
+    catch { tail = await fetchRange(url, { start: track.size - tailBytes, limit: tailBytes }); }
+    const tailParsed = L.parseEmbeddedMetadata(tail);
+    if (tailParsed.state === "found") return tailParsed;
+    if (tailParsed.state === "missing") return tailParsed;
+  }
+  if (parsed.state === "incomplete" && parsed.neededBytes > buf.byteLength) {
+    const want = Math.min(parsed.neededBytes, ART_MAX_BYTES);
+    if (want > buf.byteLength) {
+      buf = await fetchRange(url, { limit: want, timeoutMs: 20000 });
+      parsed = L.parseEmbeddedMetadata(buf);
+    }
+  }
+  return parsed;
+}
+
+async function enrichTrackArtwork(track, force) {
+  if (!track) return false;
+  if (artInFlight.has(track.id) && !force) return artInFlight.get(track.id);
+  const job = (async () => {
+    const action = L.artworkAction(track, Date.now(), !!force);
+    if (action === "done") {
+      const blob = await blobGet("art:" + track.id).catch(() => null);
+      if (blob || track.artworkUrl) { updateArtworkDom(track); return true; }
+      // Dice "incrustada" pero el blob no está: hay que volver a leerla.
+      track.embeddedState = null; track.artwork = track.artworkUrl ? "itunes" : null;
+    } else if (action === "wait") return false;
+
+    if (action === "check-embedded" || force) {
+      let parsed = null;
+      try { parsed = await readEmbedded(track); }
+      catch {
+        // Red caída/timeout: no es "sin portada". Reintento con pausa y
+        // miniatura provisional si la hay; no se busca fuera todavía.
+        track.embeddedRetryAt = Date.now() + 10 * 60000;
+        await putOf("tracks", track).catch(() => {});
+        hydrateArtwork(document, [track.id]);
+        return false;
+      }
+      applyEmbeddedTags(track, parsed.tags);
+      if (parsed.state === "found" && parsed.artwork) {
+        const blob = new Blob([parsed.artwork.bytes], { type: parsed.artwork.mime });
+        await blobSet("art:" + track.id, blob);
+        track.artwork = "embedded"; track.embeddedState = "found";
+        track.embeddedCheckedAt = Date.now(); track.embeddedRetryAt = 0;
+        track.artworkCheckedAt = Date.now();
+        S.artUrls.delete(track.id);
+        await putOf("tracks", track);
+        updateArtworkDom(track);
+        const cur = current(); if (cur && cur.id === track.id) updateMediaSession(track);
+        return true;
+      }
+      if (parsed.state === "incomplete" || parsed.state === "unknown") {
+        track.embeddedRetryAt = Date.now() + 30 * 60000;
+        await putOf("tracks", track).catch(() => {});
+        hydrateArtwork(document, [track.id]);
+        return false;
+      }
+      // missing de verdad: el archivo no trae foto. Ahora sí, fuera.
+      track.embeddedState = "missing"; track.embeddedCheckedAt = Date.now(); track.embeddedRetryAt = 0;
+      await putOf("tracks", track).catch(() => {});
+    }
+
+    if (track.source === "demo") { updateArtworkDom(track); return false; }
+    if (!force && track.artwork === "itunes" && track.artworkUrl &&
+        track.artworkCheckedAt && Date.now() - track.artworkCheckedAt < NEG_TTL) {
+      updateArtworkDom(track); return true;
+    }
+    if (!navigator.onLine) return false;
+    try {
+      const res = await itunesSearch(L.primaryArtist(track.artist) + " " + track.title, "song", 5);
+      const hit = res.find((r) => L.normalize(r.trackName) === L.normalize(track.title)) || res[0];
+      // Si mientras tanto llegó la incrustada, la externa se descarta.
+      if (track.artwork === "embedded" || track.embeddedState === "found") { updateArtworkDom(track); return true; }
+      if (hit) {
+        if (!track.album) track.album = hit.collectionName || "";
+        if (!track.trackNumber) track.trackNumber = hit.trackNumber || null;
+        if (!track.genre) track.genre = hit.primaryGenreName || "";
+        if (hit.artworkUrl100) { track.artworkUrl = bigArt(hit.artworkUrl100); track.artwork = "itunes"; }
+      }
+      track.artworkCheckedAt = Date.now(); track.artworkRetryAt = 0;
+      await putOf("tracks", track);
+      updateArtworkDom(track);
+      return !!track.artwork;
+    } catch {
+      track.artworkRetryAt = Date.now() + 10 * 60000; // fallo de red: no cachear
+      await putOf("tracks", track).catch(() => {});
+      return false;
+    }
+  })();
+  artInFlight.set(track.id, job);
+  try { return await job; } finally { artInFlight.delete(track.id); }
+}
+
+/* Cola con prioridades: actual/siguiente > visibles > recientes > resto. */
+function enqueueArtwork(track, priority, force) {
+  if (!track) return;
+  const action = L.artworkAction(track, Date.now(), !!force);
+  if (action === "done" || action === "wait") { updateArtworkDom(track); return; }
+  const prev = artQueue.get(track.id);
+  artQueue.set(track.id, {
+    track, force: !!(force || (prev && prev.force)),
+    priority: Math.min(priority == null ? 60 : priority, prev ? prev.priority : 999),
+  });
+  pumpArtwork();
+}
+function pumpArtwork() {
+  while (artActive < ART_CONCURRENCY && artQueue.size && navigator.onLine) {
+    let bestId = null, best = null;
+    for (const [id, item] of artQueue) {
+      if (!best || item.priority < best.priority) { best = item; bestId = id; }
+    }
+    artQueue.delete(bestId);
+    artActive++;
+    enrichTrackArtwork(best.track, best.force)
+      .catch(() => {})
+      .finally(() => { artActive--; pumpArtwork(); });
+  }
+}
+function enqueueVisibleArtwork(root) {
+  const seen = new Set();
+  const vh = window.innerHeight || 800;
+  (root || document).querySelectorAll("[data-art-track]").forEach((el) => {
+    const id = el.dataset.artTrack;
+    if (seen.has(id)) return; seen.add(id);
+    const t = trackById(id); if (!t) return;
+    const r = el.getBoundingClientRect();
+    const visible = r.bottom > -80 && r.top < vh + 240;
+    enqueueArtwork(t, visible ? 10 : 45);
+  });
+  const cur = current();
+  if (cur) {
+    enqueueArtwork(cur, 0);
+    const next = nextIndex(false);
+    if (next != null && S.queue[next]) enqueueArtwork(trackById(S.queue[next]), 1);
+  }
 }
 
 /* ---------- Artistas: Apple Music/iTunes, nunca Wikipedia ---------- */
@@ -304,31 +479,35 @@ async function enrichArtist(entry, force) {
   } catch { return saved; }
 }
 
-/* Enriquecimiento por tandas cortas: nunca bloquea la interfaz. */
-let enrichQueue = [];
-async function enrichAll() {
-  if (S.enriching || !navigator.onLine) return;
+/* Enriquecimiento sin bloquear: portadas por prioridad y artistas en
+   segundo plano. Nada de re-renderizar la lista entera al completar tandas:
+   cada portada se pinta en su sitio cuando llega. */
+let artistEnrichRunning = false;
+async function enrichAll(opts) {
+  if (!navigator.onLine) return;
+  const forceRetry = !!(opts && opts.forceRetry);
+  enqueueVisibleArtwork(document);
+  const cur = current();
+  const sorted = [...S.tracks].sort((a, b) =>
+    ((b.playCount || 0) - (a.playCount || 0)) || ((b.addedAt || 0) - (a.addedAt || 0)));
+  sorted.forEach((t, i) => {
+    if (forceRetry && t.artwork !== "embedded") { t.embeddedRetryAt = 0; t.artworkRetryAt = 0; }
+    enqueueArtwork(t, cur && t.id === cur.id ? 0 : 60 + Math.min(i, 300) / 10);
+  });
+  if (artistEnrichRunning) return;
+  artistEnrichRunning = true;
   S.enriching = true;
   try {
-    const needArt = S.tracks.filter((t) => t.artwork !== "embedded" &&
-      (!t.artworkCheckedAt || Date.now() - t.artworkCheckedAt >= NEG_TTL || !t.artwork));
     const artists = [...artistKeys().values()]
       .filter((a) => { const s = S.artists.get(a.key); return !s || (!s.manualPhoto && (!s.checkedAt || Date.now() - s.checkedAt >= NEG_TTL)); })
       .sort((a, b) => (b.main.length + b.collab.length) - (a.main.length + a.collab.length));
-    enrichQueue = [
-      ...needArt.map((t) => () => enrichTrackArtwork(t)),
-      ...artists.map((a) => () => enrichArtist(a)),
-    ];
-    let done = 0;
-    while (enrichQueue.length && navigator.onLine) {
-      const batch = enrichQueue.splice(0, 4);
-      await Promise.allSettled(batch.map((fn) => fn()));
-      done += batch.length;
-      if (done % 12 === 0) render();
-      await new Promise((r) => setTimeout(r, 120));
+    // De dos en dos y cediendo el paso a las portadas visibles.
+    for (let i = 0; i < artists.length && navigator.onLine; i += 2) {
+      await Promise.allSettled(artists.slice(i, i + 2).map((a) => enrichArtist(a)));
+      hydrateArtistPhotos(document);
+      await new Promise((r) => setTimeout(r, 150));
     }
-    render();
-  } finally { S.enriching = false; }
+  } finally { artistEnrichRunning = false; S.enriching = false; }
 }
 
 /* ---------- Letras (LRCLIB), guardadas en el dispositivo ---------- */
@@ -360,32 +539,61 @@ async function refreshDownloaded() {
   S.downloaded = new Set((keys || []).filter((k) => String(k).startsWith("audio:")).map((k) => String(k).slice(6)));
 }
 async function artUrl(track) {
-  if (S.artUrls.has(track.id)) return S.artUrls.get(track.id);
+  const cached = S.artUrls.get(track.id);
+  if (cached) return cached;
   let url = null;
   const blob = await blobGet("art:" + track.id).catch(() => null);
-  if (blob) url = URL.createObjectURL(blob);
-  else if (track.artworkUrl) url = track.artworkUrl;
+  if (blob) url = URL.createObjectURL(blob);            // incrustada (o externa ya guardada)
+  else if (track.artworkUrl) url = track.artworkUrl;    // iTunes, solo si no hay incrustada
+  else if (thumbUrls.has(track.id)) url = thumbUrls.get(track.id);
   else if (track.thumbFileId && S.token && navigator.onLine) {
-    try { url = await tgFileUrl(track.thumbFileId); } catch { url = null; }
+    try { url = await tgFileUrl(track.thumbFileId); thumbUrls.set(track.id, url); } catch { url = null; }
   }
-  S.artUrls.set(track.id, url);
+  if (url) S.artUrls.set(track.id, url); // un null no se cachea: puede llegar luego
   return url;
 }
 function artImg(track, cls) {
   const cached = S.artUrls.get(track.id);
-  if (cached) return `<img class="${cls || ""}" src="${esc(cached)}" alt="">`;
-  if (track.artworkUrl) return `<img class="${cls || ""}" src="${esc(track.artworkUrl)}" alt="" loading="lazy">`;
-  return `<div class="ph ${cls || ""}" data-art="${esc(track.id)}">${esc((track.title || "♪").slice(0, 1).toUpperCase())}</div>`;
+  const src = cached || track.artworkUrl || thumbUrls.get(track.id) || "";
+  const initial = esc((track.title || "M").trim().slice(0, 1).toUpperCase() || "M");
+  return `<span class="art ${cls || ""}" data-art-track="${esc(track.id)}" aria-hidden="true">` +
+    (src ? `<img src="${esc(src)}" alt="" loading="lazy" decoding="async">` : "") +
+    `<span class="art-ph">${initial}</span></span>`;
 }
-async function hydrateArtwork(root) {
-  for (const el of (root || document).querySelectorAll("[data-art]")) {
-    const t = trackById(el.dataset.art); if (!t) continue;
-    const url = await artUrl(t);
-    if (url && el.isConnected) {
-      const img = document.createElement("img");
-      img.src = url; img.alt = ""; img.className = el.className.replace("ph", "").trim();
-      el.replaceWith(img);
-    }
+/* Pinta la portada ya resuelta en todos sus sitios sin re-renderizar. */
+async function updateArtworkDom(track) {
+  if (!track) return;
+  const url = await artUrl(track);
+  if (!url) return;
+  document.querySelectorAll("[data-art-track]").forEach((el) => {
+    if (el.dataset.artTrack !== track.id) return;
+    let img = el.querySelector("img");
+    if (!img) { img = document.createElement("img"); img.alt = ""; img.decoding = "async"; el.prepend(img); }
+    if (img.getAttribute("src") !== url) img.src = url;
+    el.classList.add("has-art");
+  });
+}
+let artObserver = null;
+async function hydrateArtwork(root, onlyIds) {
+  const els = [...(root || document).querySelectorAll("[data-art-track]")];
+  const ids = [...new Set(onlyIds || els.map((el) => el.dataset.artTrack))];
+  // En paralelo con límite: antes era una a una y las últimas tardaban siglos.
+  for (let i = 0; i < ids.length; i += 6) {
+    await Promise.allSettled(ids.slice(i, i + 6).map(async (id) => {
+      const t = trackById(id); if (t) await updateArtworkDom(t);
+    }));
+  }
+  enqueueVisibleArtwork(root || document);
+  if ("IntersectionObserver" in window) {
+    if (artObserver) artObserver.disconnect();
+    artObserver = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        const t = trackById(e.target.dataset.artTrack);
+        if (t) { enqueueArtwork(t, 8); updateArtworkDom(t); }
+      }
+    }, { rootMargin: "320px" });
+    els.forEach((el) => artObserver.observe(el));
   }
 }
 
@@ -394,7 +602,10 @@ async function playTrack(id, queueIds) {
   if (queueIds && queueIds.length) { S.queue = [...queueIds]; S.qIndex = S.queue.indexOf(id); }
   else if (!S.queue.includes(id)) { S.queue = [id]; S.qIndex = 0; }
   else S.qIndex = S.queue.indexOf(id);
+  enqueueArtwork(track, 0);
   await loadAndPlay(track);
+  const next = nextIndex(false);
+  if (next != null && S.queue[next]) enqueueArtwork(trackById(S.queue[next]), 1);
   saveSession(); render();
 }
 async function loadAndPlay(track) {
@@ -433,7 +644,7 @@ async function downloadTrack(track, silent) {
     // Una descarga solo está completa con portada y letra guardadas.
     await enrichTrackArtwork(track).catch(() => {});
     const art = await blobGet("art:" + track.id).catch(() => null);
-    if (!art && track.artworkUrl) {
+    if (!art && track.embeddedState === "missing" && track.artworkUrl) {
       try { const ir = await fetch(track.artworkUrl); if (ir.ok) await blobSet("art:" + track.id, await ir.blob()); } catch {}
     }
     await getLyrics(track).catch(() => {});
@@ -507,11 +718,12 @@ setInterval(() => {
   highlightLyric();
 }, 500);
 
-function updateMediaSession(track) {
+async function updateMediaSession(track) {
   if (!("mediaSession" in navigator)) return;
+  const art = S.artUrls.get(track.id) || track.artworkUrl || (await artUrl(track).catch(() => null));
   navigator.mediaSession.metadata = new MediaMetadata({
     title: track.title, artist: track.artist, album: track.album || "",
-    artwork: track.artworkUrl ? [{ src: track.artworkUrl, sizes: "1200x1200" }] : [],
+    artwork: art ? [{ src: art, sizes: "1200x1200" }] : [],
   });
   const set = (a, fn) => { try { navigator.mediaSession.setActionHandler(a, fn); } catch {} };
   set("play", () => audio.play()); set("pause", () => audio.pause());
@@ -567,30 +779,115 @@ async function loadDemo() {
   }
   await refreshDownloaded();
   toast("Demo cargada: 6 canciones de prueba, sin datos personales.");
-  S.view = "home"; render();
+  replaceRoute({ view: "home", arg: null, player: false, menu: null });
+}
+
+/* ---------- Navegación con historial y botón atrás ----------
+   Cada pantalla (pestaña, detalle, reproductor, menú) es una entrada de
+   historial: el botón/gesto atrás de Android y del navegador vuelve a la
+   anterior dentro de la app, y el botón "Volver" hace lo mismo. El scroll
+   de cada pantalla se guarda y se restaura al regresar. */
+let playerOpen = false, playerTab = "cover", lyricLines = [], lyricTrackId = null;
+let menuTrackId = null;
+let navStack = [{ view: "home", arg: null, player: false, menu: null, query: "", scroll: 0 }];
+let navIndex = 0;
+const routeNow = () => navStack[navIndex];
+function routeHash(route) {
+  if (route.player) return "#/reproductor";
+  const base = "#/" + (route.view || "home");
+  return route.arg ? base + "/" + encodeURIComponent(route.arg) : base;
+}
+function syncRoute(route) {
+  S.view = route.view || "home";
+  S.viewArg = route.arg || null;
+  S.query = route.query || "";
+  playerOpen = !!route.player;
+  menuTrackId = route.menu || null;
+}
+function writeHistory(replace) {
+  try {
+    const state = { musicp3: true, index: navIndex, route: routeNow() };
+    if (replace) history.replaceState(state, "", routeHash(routeNow()));
+    else history.pushState(state, "", routeHash(routeNow()));
+  } catch { /* file:// o navegador restrictivo: la pila interna sigue valiendo */ }
+}
+function navigate(patch, opts) {
+  const o = opts || {};
+  if (navStack[navIndex]) navStack[navIndex].scroll = window.scrollY || 0;
+  const route = { ...routeNow(), ...patch, scroll: o.scroll == null ? 0 : o.scroll };
+  if (o.replace) {
+    navStack[navIndex] = route;
+    writeHistory(true);
+  } else if (L.routeKey(route) === L.routeKey(routeNow())) {
+    navStack[navIndex] = route;
+    writeHistory(true);
+  } else {
+    navStack = navStack.slice(0, navIndex + 1);
+    navStack.push(route);
+    navIndex++;
+    writeHistory(false);
+  }
+  syncRoute(routeNow());
+  render({ scroll: route.scroll, focusBack: !!o.focusBack });
+}
+function replaceRoute(patch, opts) { navigate(patch, { ...(opts || {}), replace: true }); }
+function goBack(fallbackPatch) {
+  if (navIndex > 0) { history.back(); return; }
+  // Entrada directa (enlace/recarga): volver a la pantalla padre sin salir.
+  replaceRoute({ player: false, menu: null, ...(fallbackPatch || {}) }, { scroll: 0 });
+}
+function closeMenu() {
+  if (!menuTrackId) return;
+  if (navIndex > 0 && routeNow().menu) history.back();
+  else replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
+}
+window.addEventListener("popstate", (ev) => {
+  const st = ev.state;
+  if (!st || !st.musicp3) return;
+  if (navStack[navIndex]) navStack[navIndex].scroll = window.scrollY || 0;
+  navIndex = Math.max(0, Math.min(st.index || 0, navStack.length - 1));
+  if (st.route) navStack[navIndex] = st.route;
+  syncRoute(routeNow());
+  render({ scroll: routeNow().scroll || 0 });
+});
+function routeFromHash() {
+  const parts = (location.hash || "").replace(/^#\//, "").split("/");
+  const views = ["home", "library", "albums", "artists", "playlists", "settings"];
+  if (parts[0] === "reproductor") return { view: "home", arg: null, player: true, menu: null, query: "", scroll: 0 };
+  if (views.includes(parts[0])) {
+    return { view: parts[0], arg: parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : null,
+      player: false, menu: null, query: "", scroll: 0 };
+  }
+  return null;
 }
 
 /* ---------- Vistas ---------- */
 function trackRow(t, queueIds) {
   const isCur = current() && current().id === t.id;
-  return `<div class="track ${isCur ? "playing" : ""}">
-    <button class="track" data-act="play" data-id="${esc(t.id)}" data-queue="${esc((queueIds || []).join(","))}"
-      style="flex:1;padding:0" aria-label="Reproducir ${esc(t.title)}">
+  const downloaded = S.downloaded.has(t.id);
+  return `<div class="track-row ${isCur ? "playing" : ""}">
+    <button class="track-main" data-act="play" data-id="${esc(t.id)}" data-queue="${esc((queueIds || []).join(","))}"
+      aria-label="Reproducir ${esc(t.title)} de ${esc(t.artist)}">
       ${artImg(t)}
-      <span class="meta"><span class="t">${esc(t.title)}</span><br>
-      <span class="s">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}${S.downloaded.has(t.id) ? " · ⬇" : ""}</span></span>
+      <span class="meta"><span class="t">${esc(t.title)}</span>
+      <span class="s">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</span></span>
+      ${downloaded ? `<span class="dl-badge" title="Descargada">${icon("downloaded")}</span>` : ""}
       <span class="dur">${t.duration ? L.formatTime(t.duration) : ""}</span>
     </button>
-    <button class="iconbtn ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}" aria-label="Favorita">${t.favorite ? "♥" : "♡"}</button>
-    <button class="iconbtn" data-act="menu" data-id="${esc(t.id)}" aria-label="Opciones">⋯</button>
+    <button class="iconbtn ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}"
+      aria-label="${t.favorite ? "Quitar de favoritas" : "Añadir a favoritas"}" aria-pressed="${!!t.favorite}">${icon(t.favorite ? "heartFill" : "heart")}</button>
+    <button class="iconbtn" data-act="menu" data-id="${esc(t.id)}" aria-label="Opciones de ${esc(t.title)}">${icon("dots")}</button>
   </div>`;
 }
 const trackList = (list) => list.length
-  ? list.map((t) => trackRow(t, list.map((x) => x.id))).join("")
+  ? `<div class="track-list">${list.map((t) => trackRow(t, list.map((x) => x.id))).join("")}</div>`
   : `<p class="muted">Nada por aquí todavía.</p>`;
 function tile(t) {
-  return `<button class="tile" data-act="play" data-id="${esc(t.id)}">${artImg(t)}
-    <div class="t">${esc(t.title)}</div><div class="s">${esc(t.artist)}</div></button>`;
+  return `<button class="tile" data-act="play" data-id="${esc(t.id)}" aria-label="Reproducir ${esc(t.title)}">${artImg(t)}
+    <span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}</span></button>`;
+}
+function backButton(label) {
+  return `<button class="btn small secondary back-btn" data-act="back" data-autofocus>${icon("back")}<span>${esc(label)}</span></button>`;
 }
 function albums() {
   const map = new Map();
@@ -608,7 +905,9 @@ function syncPill() {
   const when = S.lastSync ? new Date(S.lastSync).toLocaleString("es-ES", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "nunca";
   return `<span class="pill">${S.syncing ? "Sincronizando…" : "Bot @" + esc(S.bot?.username || "conectado") + " · " + when}</span>`;
 }
-function renderSyncPill() { const el = $("#sync-pill"); if (el) el.innerHTML = syncPill(); }
+function renderSyncPill() {
+  document.querySelectorAll("#sync-pill, #sync-pill-home").forEach((el) => { el.innerHTML = syncPill(); });
+}
 
 function viewHome() {
   const recent = [...S.tracks].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0)).slice(0, 12);
@@ -618,18 +917,18 @@ function viewHome() {
   const cur = current();
   return `<div class="wrap">
     <span class="sticker">tu cinta · desde Telegram</span>
-    <div class="section"><h2>Inicio</h2><span id="sync-pill">${syncPill()}</span></div>
+    <div class="section"><h2>Inicio</h2><span id="sync-pill-home">${syncPill()}</span></div>
     ${!S.online ? `<p class="pill">Sin conexión · suena lo descargado</p>` : ""}
     ${cur ? `<div class="card"><h2>Seguir escuchando</h2>${trackRow(cur, S.queue)}</div>` : ""}
     ${mix.length ? `<div class="card"><h2>Mix del día</h2>
       <p class="muted small">${mix.length} canciones de tu biblioteca, distintas cada día.</p>
-      <div class="row"><button class="btn" data-act="play-list" data-ids="${esc(mix.map((t) => t.id).join(","))}">▶ Reproducir mix</button>
-      <button class="btn secondary" data-act="shuffle-all">🔀 Aleatorio total</button></div></div>` : ""}
+      <div class="row"><button class="btn" data-act="play-list" data-ids="${esc(mix.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir mix</span></button>
+      <button class="btn secondary" data-act="shuffle-all">${icon("shuffle")}<span>Aleatorio total</span></button></div></div>` : ""}
     ${recent.length ? `<div class="section"><h2>Añadidas hace poco</h2></div>
       <div class="carousel">${recent.map(tile).join("")}</div>` : ""}
     ${albs.length ? `<div class="section"><h2>Álbumes</h2></div><div class="carousel">
       ${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">${artImg(a.tracks[0])}
-        <div class="t">${esc(a.name)}</div><div class="s">${esc(a.artist)}</div></button>`).join("")}</div>` : ""}
+        <span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)}</span></button>`).join("")}</div>` : ""}
     ${top.length ? `<div class="section"><h2>Más escuchadas</h2></div>${trackList(top)}` : ""}
     ${!S.tracks.length ? `<div class="card"><h2>Tu biblioteca está vacía</h2>
       <p class="muted">Conecta tu bot y reenvía tu música al canal, o prueba con la demo.</p>
@@ -642,45 +941,50 @@ function viewLibrary() {
   const list = S.tracks.filter((t) => !q || L.normalize(t.title + " " + t.artist + " " + (t.album || "")).includes(q))
     .sort((a, b) => a.title.localeCompare(b.title));
   return `<div class="wrap"><div class="section"><h2>Biblioteca</h2><span class="muted">${S.tracks.length} canciones</span></div>
-    <input type="search" id="search" placeholder="Buscar canción, artista o álbum…" value="${esc(S.query)}" aria-label="Buscar">
+    <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar canción, artista o álbum…" value="${esc(S.query)}" aria-label="Buscar" autocomplete="off"></div>
     <div class="row" style="margin:14px 0">
-      <button class="btn small" data-act="play-list" data-ids="${esc(list.map((t) => t.id).join(","))}">▶ Reproducir</button>
-      <button class="btn small secondary" data-act="shuffle-list" data-ids="${esc(list.map((t) => t.id).join(","))}">🔀 Aleatorio</button>
-      <button class="btn small secondary" data-act="download-many" data-label="la biblioteca" data-ids="${esc(S.tracks.map((t) => t.id).join(","))}">⬇ Descargar todo</button>
+      <button class="btn small" data-act="play-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir</span></button>
+      <button class="btn small secondary" data-act="shuffle-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("shuffle")}<span>Aleatorio</span></button>
+      <button class="btn small secondary" data-act="download-many" data-label="la biblioteca" data-ids="${esc(S.tracks.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar todo</span></button>
     </div>${trackList(list)}</div>`;
 }
 function viewAlbums() {
   if (S.viewArg) {
     const a = albums().find((x) => x.key === S.viewArg);
-    if (a) return `<div class="wrap"><button class="btn small secondary" data-act="back" data-view="albums">← Álbumes</button>
+    if (a) return `<div class="wrap">${backButton("Álbumes")}
       <div class="section"><h2>${esc(a.name)}</h2><span class="muted">${esc(a.artist)} · ${a.tracks.length} canciones</span></div>
       <div class="row" style="margin-bottom:12px">
-        <button class="btn small" data-act="play-list" data-ids="${esc(a.tracks.map((t) => t.id).join(","))}">▶ Reproducir en orden</button>
-        <button class="btn small secondary" data-act="download-many" data-label="el álbum" data-ids="${esc(a.tracks.map((t) => t.id).join(","))}">⬇ Descargar álbum</button>
+        <button class="btn small" data-act="play-list" data-ids="${esc(a.tracks.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir en orden</span></button>
+        <button class="btn small secondary" data-act="download-many" data-label="el álbum" data-ids="${esc(a.tracks.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar álbum</span></button>
       </div>${trackList(a.tracks)}</div>`;
   }
   const albs = albums();
   return `<div class="wrap"><div class="section"><h2>Álbumes</h2><span class="muted">${albs.length}</span></div>
     ${albs.length ? `<div class="grid">${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">
-      ${artImg(a.tracks[0])}<div class="t">${esc(a.name)}</div><div class="s">${esc(a.artist)} · ${a.tracks.length}</div></button>`).join("")}</div>`
+      ${artImg(a.tracks[0])}<span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)} · ${a.tracks.length}</span></button>`).join("")}</div>`
     : `<p class="muted">Aún no hay álbumes: se completan solos desde las etiquetas y iTunes al sincronizar.</p>`}</div>`;
 }
-function artistPhoto(entry) {
+function artistPhoto(entry, cls) {
   const saved = S.artists.get(entry.key);
+  const initial = esc((entry.name || "A").trim().slice(0, 1).toUpperCase() || "A");
   if (saved && saved.manualPhoto) {
     const url = S.artistUrls.get(entry.key);
-    return url ? `<img src="${esc(url)}" alt="">` : `<div class="ph" data-artist="${esc(entry.key)}">${esc(entry.name.slice(0, 1))}</div>`;
+    return `<span class="art artist-art ${cls || ""}" data-artist="${esc(entry.key)}" aria-hidden="true">` +
+      (url ? `<img src="${esc(url)}" alt="">` : "") + `<span class="art-ph">${initial}</span></span>`;
   }
-  if (saved && saved.photoUrl) return `<img src="${esc(saved.photoUrl)}" alt="" loading="lazy">`;
+  if (saved && saved.photoUrl) {
+    return `<span class="art artist-art ${cls || ""}" aria-hidden="true"><img src="${esc(saved.photoUrl)}" alt="" loading="lazy" decoding="async"><span class="art-ph">${initial}</span></span>`;
+  }
   const sample = entry.main[0] || entry.collab[0];
-  return sample ? artImg(sample) : `<div class="ph">${esc(entry.name.slice(0, 1))}</div>`;
+  return sample ? artImg(sample, "artist-art " + (cls || ""))
+    : `<span class="art artist-art ${cls || ""}" aria-hidden="true"><span class="art-ph">${initial}</span></span>`;
 }
 function viewArtists() {
   const map = artistKeys();
   if (S.viewArg && map.has(S.viewArg)) {
     const e = map.get(S.viewArg); const saved = S.artists.get(e.key) || {};
     const plays = [...e.main, ...e.collab].reduce((n, t) => n + (t.playCount || 0), 0);
-    return `<div class="wrap"><button class="btn small secondary" data-act="back" data-view="artists">← Artistas</button>
+    return `<div class="wrap">${backButton("Artistas")}
       <div class="card"><div class="artisthead">${artistPhoto(e)}
         <div><h2 style="font-size:1.8rem">${esc(e.name)}</h2>
         <p class="muted">${esc(saved.genre || "")}${saved.genre ? " · " : ""}${e.main.length} canciones · ${e.collab.length} colaboraciones · ${plays} escuchas tuyas</p>
@@ -702,23 +1006,25 @@ function viewArtists() {
   const list = [...map.values()].filter((a) => !q || L.normalize(a.name).includes(q))
     .sort((a, b) => (b.main.length + b.collab.length) - (a.main.length + a.collab.length));
   return `<div class="wrap"><div class="section"><h2>Artistas</h2><span class="muted">${map.size} contando colaboraciones</span></div>
-    <input type="search" id="search" placeholder="Buscar artista…" value="${esc(S.query)}" aria-label="Buscar artista">
+    <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar artista…" value="${esc(S.query)}" aria-label="Buscar artista" autocomplete="off"></div>
     <div class="grid" style="margin-top:16px">${list.map((a) => `<button class="tile" data-act="open-artist" data-id="${esc(a.key)}">
-      ${artistPhoto(a)}<div class="t">${esc(a.name)}</div>
-      <div class="s">${a.main.length ? a.main.length + " canciones" : "solo en colaboración"}</div></button>`).join("")}</div></div>`;
+      ${artistPhoto(a)}<span class="t">${esc(a.name)}</span>
+      <span class="s">${a.main.length ? a.main.length + " canciones" : "solo en colaboración"}</span></button>`).join("")}</div></div>`;
 }
 function viewPlaylists() {
   if (S.viewArg) {
     const smart = L.smartLists(S.tracks).find((p) => p.id === S.viewArg);
     const own = S.playlists.find((p) => p.id === S.viewArg);
-    const p = smart || own;
+    const p = S.viewArg === "favorites"
+      ? { id: "favorites", name: "Favoritas", trackIds: S.tracks.filter((t) => t.favorite).map((t) => t.id) }
+      : smart || own;
     if (p) {
       const list = p.trackIds.map(trackById).filter(Boolean);
-      return `<div class="wrap"><button class="btn small secondary" data-act="back" data-view="playlists">← Listas</button>
+      return `<div class="wrap">${backButton("Listas")}
         <div class="section"><h2>${esc(p.name)}</h2><span class="muted">${list.length} canciones</span></div>
         <div class="row" style="margin-bottom:12px">
-          <button class="btn small" data-act="play-list" data-ids="${esc(list.map((t) => t.id).join(","))}">▶ Reproducir</button>
-          <button class="btn small secondary" data-act="download-many" data-label="la lista" data-ids="${esc(list.map((t) => t.id).join(","))}">⬇ Descargar</button>
+          <button class="btn small" data-act="play-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir</span></button>
+          <button class="btn small secondary" data-act="download-many" data-label="la lista" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar</span></button>
           ${own ? `<button class="btn small danger" data-act="playlist-delete" data-id="${esc(own.id)}">Borrar lista</button>` : ""}
         </div>${trackList(list)}</div>`;
     }
@@ -726,7 +1032,7 @@ function viewPlaylists() {
   const favs = S.tracks.filter((t) => t.favorite);
   const smart = L.smartLists(S.tracks);
   const card = (id, name, n) => `<button class="tile" data-act="open-playlist" data-id="${esc(id)}">
-    <div class="ph">♪</div><div class="t">${esc(name)}</div><div class="s">${n} canciones</div></button>`;
+    <span class="art playlist-art" aria-hidden="true"><span class="art-ph">${icon("playlists")}</span></span><span class="t">${esc(name)}</span><span class="s">${n} canciones</span></button>`;
   return `<div class="wrap"><div class="section"><h2>Listas</h2></div>
     <div class="grid">${card("favorites", "Favoritas", favs.length)}
     ${smart.map((p) => card(p.id, p.name, p.trackIds.length)).join("")}
@@ -734,7 +1040,7 @@ function viewPlaylists() {
     <div class="card"><h2>Nueva lista</h2>
       <div class="row"><input type="text" id="new-playlist" placeholder="Nombre de la lista" style="flex:1;min-width:200px">
       <button class="btn" data-act="playlist-create">Crear</button></div>
-      <p class="muted small">Añade canciones desde el menú ⋯ de cada canción.</p></div></div>`;
+      <p class="muted small">Añade canciones desde el menú de opciones de cada canción.</p></div></div>`;
 }
 function viewSettings() {
   const downloadedCount = S.downloaded.size;
@@ -821,13 +1127,14 @@ function viewOnboarding() {
   </div>`;
 }
 
-let playerOpen = false, playerTab = "cover", lyricLines = [], lyricTrackId = null;
 function miniPlayer() {
   const t = current(); if (!t || playerOpen) return "";
-  return `<div class="mini" data-act="open-player" role="button" aria-label="Abrir reproductor">
-    ${artImg(t)}<div class="meta"><div class="t">${esc(t.title)}</div><div class="s">${esc(t.artist)}</div></div>
-    <button class="iconbtn" data-act="toggle" aria-label="Reproducir o pausar" style="color:var(--text);font-size:1.4rem">${audio.paused ? "▶" : "⏸"}</button>
-    <button class="iconbtn" data-act="next" aria-label="Siguiente" style="color:var(--text)">⏭</button>
+  return `<div class="mini" data-act="open-player" role="button" tabindex="0"
+      aria-label="Abrir reproductor: ${esc(t.title)}">
+    ${artImg(t)}
+    <div class="meta"><div class="t">${esc(t.title)}</div><div class="s">${esc(t.artist)}</div></div>
+    <button class="iconbtn mini-btn" data-act="toggle" aria-label="${audio.paused ? "Reproducir" : "Pausar"}">${icon(audio.paused ? "play" : "pause")}</button>
+    <button class="iconbtn mini-btn" data-act="next" aria-label="Siguiente canción">${icon("next")}</button>
     <div class="bar" id="mini-bar"></div></div>`;
 }
 function playerView() {
@@ -836,45 +1143,61 @@ function playerView() {
   let body = "";
   if (playerTab === "lyrics") {
     body = lyricLines.length
-      ? `<div class="lyrics">${lyricLines.map((l, i) => `<div class="line" data-lyric="${i}">${esc(l.text || "♪")}</div>`).join("")}</div>`
+      ? `<div class="lyrics">${lyricLines.map((l, i) => `<div class="line" data-lyric="${i}">${esc(l.text || "·")}</div>`).join("")}</div>`
       : `<div class="lyrics"><p class="muted" id="lyrics-status">Buscando la letra…</p>
          <button class="btn small secondary" data-act="lyrics-retry">Reintentar</button></div>`;
   } else if (playerTab === "queue") {
-    body = `<div style="max-width:560px;margin:0 auto">${S.queue.map((id, i) => {
+    body = `<div class="queue-list">${S.queue.map((id, i) => {
       const q = trackById(id); if (!q) return "";
-      return `<div class="track ${i === S.qIndex ? "playing" : ""}">${artImg(q)}
-        <span class="meta"><span class="t">${esc(q.title)}</span><br><span class="s">${esc(q.artist)}</span></span>
-        <button class="iconbtn" data-act="queue-jump" data-id="${i}" aria-label="Ir a esta canción">▶</button>
-        <button class="iconbtn" data-act="queue-remove" data-id="${i}" aria-label="Quitar de la cola">✕</button></div>`;
+      return `<div class="track-row ${i === S.qIndex ? "playing" : ""}">${artImg(q)}
+        <span class="meta"><span class="t">${esc(q.title)}</span><span class="s">${esc(q.artist)}</span></span>
+        <button class="iconbtn" data-act="queue-jump" data-id="${i}" aria-label="Ir a ${esc(q.title)}">${icon("play")}</button>
+        <button class="iconbtn" data-act="queue-remove" data-id="${i}" aria-label="Quitar ${esc(q.title)} de la cola">${icon("close")}</button></div>`;
     }).join("")}</div>`;
   }
-  return `<div class="player ${audio.paused ? "paused" : ""}">
-    <div class="row"><button class="iconbtn" data-act="close-player" aria-label="Cerrar" style="color:var(--text);font-size:1.4rem">⌄</button>
-      <span class="spacer" style="flex:1"></span>
-      <button class="iconbtn ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}" aria-label="Favorita">${t.favorite ? "♥" : "♡"}</button>
-      <button class="iconbtn" data-act="menu" data-id="${esc(t.id)}" aria-label="Opciones">⋯</button></div>
-    <div class="coverwrap"><div class="vinyl"></div>${artImg(t, "cover")}</div>
-    <h2>${esc(t.title)}</h2><p class="artist">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</p>
-    <div style="max-width:560px;margin:0 auto">
-      <input type="range" class="seek" id="seek" min="0" max="${dur || 0}" step="0.1" value="${audio.currentTime || 0}" aria-label="Posición">
-      <div class="times"><span id="t-cur">${L.formatTime(audio.currentTime)}</span><span>${L.formatTime(dur)}</span></div>
-      <div class="controls">
-        <button data-act="shuffle" class="${S.shuffle ? "active" : ""}" aria-label="Aleatorio">🔀</button>
-        <button data-act="prev" aria-label="Anterior">⏮</button>
-        <button class="big" data-act="toggle" aria-label="Reproducir o pausar">${audio.paused ? "▶" : "⏸"}</button>
-        <button data-act="next" aria-label="Siguiente">⏭</button>
-        <button data-act="repeat" class="${S.repeat !== "off" ? "active" : ""}" aria-label="Repetición">${S.repeat === "one" ? "🔂" : "🔁"}</button>
+  return `<section class="player ${audio.paused ? "paused" : ""}" role="dialog" aria-modal="true" aria-label="Reproductor">
+    <div class="player-head">
+      <button class="back-btn player-back" data-act="close-player" data-autofocus aria-label="Volver atrás">
+        ${icon("back")}<span>Volver</span></button>
+      <span class="player-kicker">Sonando ahora</span>
+      <span class="player-head-actions">
+        <button class="iconbtn ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}"
+          aria-label="${t.favorite ? "Quitar de favoritas" : "Añadir a favoritas"}" aria-pressed="${!!t.favorite}">${icon(t.favorite ? "heartFill" : "heart")}</button>
+        <button class="iconbtn" data-act="menu" data-id="${esc(t.id)}" aria-label="Opciones de ${esc(t.title)}">${icon("dots")}</button>
+      </span>
+    </div>
+    <div class="player-layout">
+      <div class="player-cover-col">
+        <div class="coverwrap"><div class="vinyl" aria-hidden="true"></div>${artImg(t, "cover")}</div>
       </div>
-      <div class="tabs">
-        ${[["cover", "Portada"], ["lyrics", "Letra"], ["queue", "Cola"]].map(([id, name]) =>
-          `<button data-act="player-tab" data-id="${id}" class="${playerTab === id ? "active" : ""}">${name}</button>`).join("")}
+      <div class="player-main-col">
+        <h2>${esc(t.title)}</h2>
+        <p class="artist">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}</p>
+        <input type="range" class="seek" id="seek" min="0" max="${dur || 0}" step="0.1"
+          value="${audio.currentTime || 0}" aria-label="Posición de la canción">
+        <div class="times"><span id="t-cur">${L.formatTime(audio.currentTime)}</span><span>${L.formatTime(dur)}</span></div>
+        <div class="controls">
+          <button class="ctl ${S.shuffle ? "active" : ""}" data-act="shuffle" aria-label="Aleatorio" aria-pressed="${S.shuffle}">${icon("shuffle")}</button>
+          <button class="ctl ctl-step" data-act="prev" aria-label="Canción anterior">${icon("prev")}</button>
+          <button class="big" data-act="toggle" aria-label="${audio.paused ? "Reproducir" : "Pausar"}">${icon(audio.paused ? "play" : "pause")}</button>
+          <button class="ctl ctl-step" data-act="next" aria-label="Canción siguiente">${icon("next")}</button>
+          <button class="ctl ${S.repeat !== "off" ? "active" : ""}" data-act="repeat"
+            aria-label="Repetición: ${S.repeat === "one" ? "esta canción" : S.repeat === "all" ? "toda la cola" : "desactivada"}">
+            ${icon("repeat")}${S.repeat === "one" ? '<span class="ctl-badge">1</span>' : ""}</button>
+        </div>
+        <div class="tabs" role="tablist" aria-label="Vista del reproductor">
+          ${[["cover", "Portada"], ["lyrics", "Letra"], ["queue", "Cola"]].map(([id, name]) =>
+            `<button role="tab" aria-selected="${playerTab === id}" data-act="player-tab" data-id="${id}" class="${playerTab === id ? "active" : ""}">${name}</button>`).join("")}
+        </div>
+        <div class="sleep-row">
+          <span class="muted small">${icon("clock")} Temporizador:</span>
+          ${[15, 30, 60].map((m) => `<button class="btn small secondary" data-act="sleep" data-id="${m}">${m} min</button>`).join("")}
+          ${S.sleepUntil ? `<button class="btn small" data-act="sleep" data-id="0">Cancelar (${Math.max(1, Math.round((S.sleepUntil - Date.now()) / 60000))} min)</button>` : ""}
+        </div>
+        ${body}
       </div>
-      <div class="row" style="justify-content:center;margin:8px 0">
-        <span class="muted small">Temporizador:</span>
-        ${[15, 30, 60].map((m) => `<button class="btn small secondary" data-act="sleep" data-id="${m}">${m} min</button>`).join("")}
-        ${S.sleepUntil ? `<button class="btn small" data-act="sleep" data-id="0">Cancelar (${Math.max(1, Math.round((S.sleepUntil - Date.now()) / 60000))} min)</button>` : ""}
-      </div>
-    </div>${body}</div>`;
+    </div>
+  </section>`;
 }
 async function loadLyricsForPlayer(force) {
   const t = current(); if (!t) return;
@@ -899,57 +1222,85 @@ function highlightLyric() {
   });
 }
 
-let menuTrackId = null;
 function menuView() {
   if (!menuTrackId) return "";
   const t = trackById(menuTrackId); if (!t) return "";
   const artists = L.parseArtists(t.artist);
-  return `<div class="menu" data-act="menu-close"><div class="sheet" role="dialog" aria-label="Opciones de ${esc(t.title)}">
-    <h3 style="margin-bottom:4px">${esc(t.title)}</h3><p class="muted small">${esc(t.artist)}</p>
-    <button class="item" data-act="play-next" data-id="${esc(t.id)}">▶ Reproducir siguiente</button>
-    <button class="item" data-act="queue-add" data-id="${esc(t.id)}">＋ Añadir a la cola</button>
-    <button class="item" data-act="fav" data-id="${esc(t.id)}">${t.favorite ? "♥ Quitar de favoritas" : "♡ Añadir a favoritas"}</button>
+  const item = (act, ic, label, extra) =>
+    `<button class="item" data-act="${act}" data-id="${esc(t.id)}" ${extra || ""}>${icon(ic)}<span>${label}</span></button>`;
+  return `<div class="menu" data-act="menu-close"><div class="sheet" role="dialog" aria-modal="true" aria-label="Opciones de ${esc(t.title)}">
+    <div class="sheet-head">${artImg(t)}<div class="meta"><h3>${esc(t.title)}</h3><p class="muted small">${esc(t.artist)}</p></div>
+      <button class="iconbtn" data-act="menu-close" aria-label="Cerrar opciones">${icon("close")}</button></div>
+    ${item("play-next", "next", "Reproducir siguiente")}
+    ${item("queue-add", "plus", "Añadir a la cola")}
+    ${item("fav", t.favorite ? "heartFill" : "heart", t.favorite ? "Quitar de favoritas" : "Añadir a favoritas")}
     ${S.downloaded.has(t.id)
-      ? `<button class="item" data-act="download-remove" data-id="${esc(t.id)}">⬇ Eliminar descarga</button>`
-      : `<button class="item" data-act="download" data-id="${esc(t.id)}">⬇ Descargar para sin conexión</button>`}
-    <button class="item" data-act="artwork-redo" data-id="${esc(t.id)}">🖼 Rehacer portada desde el archivo</button>
-    ${artists.map((a) => `<button class="item" data-act="open-artist" data-id="${esc(L.normalize(a))}">👤 Ver a ${esc(a)}</button>`).join("")}
-    ${S.playlists.map((p) => `<button class="item" data-act="playlist-add" data-id="${esc(p.id)}" data-track="${esc(t.id)}">♪ Añadir a «${esc(p.name)}»</button>`).join("")}
-    <button class="item" data-act="track-delete" data-id="${esc(t.id)}" style="color:#ff9c9c">🗑 Quitar de la biblioteca local</button>
-    <button class="item" data-act="menu-close">Cancelar</button>
+      ? item("download-remove", "downloaded", "Eliminar descarga")
+      : item("download", "download", "Descargar para sin conexión")}
+    ${item("artwork-redo", "image", "Rehacer portada desde el archivo")}
+    ${artists.map((a) => `<button class="item" data-act="open-artist" data-id="${esc(L.normalize(a))}">${icon("artists")}<span>Ver a ${esc(a)}</span></button>`).join("")}
+    ${S.playlists.map((p) => `<button class="item" data-act="playlist-add" data-id="${esc(p.id)}" data-track="${esc(t.id)}">${icon("playlists")}<span>Añadir a «${esc(p.name)}»</span></button>`).join("")}
+    <button class="item danger-item" data-act="track-delete" data-id="${esc(t.id)}">${icon("trash")}<span>Quitar de la biblioteca local</span></button>
+    <button class="item cancel-item" data-act="menu-close">${icon("close")}<span>Cancelar</span></button>
   </div></div>`;
 }
 
-function render() {
+function render(opts) {
+  const o = opts || {};
   const app = $("#app");
-  if (!S.token && !S.tracks.length) { app.innerHTML = viewOnboarding(); bind(); return; }
+  const keepScroll = o.scroll == null ? (window.scrollY || 0) : o.scroll;
+  const oldPlayer = app.querySelector(".player");
+  const playerScroll = oldPlayer ? oldPlayer.scrollTop : 0;
+  if (!S.token && !S.tracks.length) {
+    document.body.classList.remove("player-open", "menu-open", "has-mini", "app-ready");
+    app.innerHTML = viewOnboarding(); bind(); return;
+  }
   const views = { home: viewHome, library: viewLibrary, albums: viewAlbums,
     artists: viewArtists, playlists: viewPlaylists, settings: viewSettings };
-  const nav = [["home", "⌂", "Inicio"], ["library", "♫", "Biblioteca"], ["albums", "▦", "Álbumes"],
-    ["artists", "👤", "Artistas"], ["playlists", "☰", "Listas"], ["settings", "⚙", "Ajustes"]];
+  const nav = [["home", "home", "Inicio"], ["library", "library", "Biblioteca"], ["albums", "albums", "Álbumes"],
+    ["artists", "artists", "Artistas"], ["playlists", "playlists", "Listas"], ["settings", "settings", "Ajustes"]];
+  document.body.classList.add("app-ready");
+  document.body.classList.toggle("player-open", playerOpen);
+  document.body.classList.toggle("menu-open", !!menuTrackId);
+  document.body.classList.toggle("has-mini", !!current() && !playerOpen);
   app.innerHTML = `
     <header class="topbar"><div class="logo">Music<span>P3</span></div><div class="spacer"></div>
-      <span id="sync-pill">${syncPill()}</span>
-      ${S.token ? `<button class="btn small secondary" data-act="sync" ${S.syncing ? "disabled" : ""}>↻ Sincronizar</button>` : ""}
+      <span id="sync-pill" class="sync-slot">${syncPill()}</span>
+      ${S.token ? `<button class="btn small secondary sync-btn" data-act="sync" ${S.syncing ? "disabled" : ""}
+        aria-label="Sincronizar con Telegram">${icon("sync")}<span>Sincronizar</span></button>` : ""}
     </header>
     <main>${(views[S.view] || viewHome)()}</main>
     ${miniPlayer()}
-    <nav class="nav">${nav.map(([id, ic, name]) =>
-      `<button data-act="nav" data-id="${id}" class="${S.view === id ? "active" : ""}">
-       <span class="ic">${ic}</span>${name}</button>`).join("")}</nav>
+    <nav class="nav" aria-label="Secciones">${nav.map(([id, ic, name]) =>
+      `<button data-act="nav" data-id="${id}" class="${S.view === id && !playerOpen ? "active" : ""}"
+        ${S.view === id ? 'aria-current="page"' : ""}>${icon(ic)}<span>${name}</span></button>`).join("")}</nav>
     ${playerView()}${menuView()}`;
-  bind(); hydrateArtwork(app); hydrateArtistPhotos(app);
+  bind();
+  window.scrollTo(0, keepScroll);
+  const newPlayer = app.querySelector(".player");
+  if (newPlayer && playerScroll) newPlayer.scrollTop = playerScroll;
+  if (o.focusBack) {
+    const back = app.querySelector("[data-autofocus]");
+    if (back) back.focus({ preventScroll: true });
+  }
+  hydrateArtwork(app); hydrateArtistPhotos(app);
   if (playerOpen && playerTab === "lyrics") loadLyricsForPlayer();
 }
 async function hydrateArtistPhotos(root) {
-  for (const el of root.querySelectorAll("[data-artist]")) {
-    const blob = await blobGet("artist:" + el.dataset.artist).catch(() => null);
-    if (blob && el.isConnected) {
-      const url = URL.createObjectURL(blob); S.artistUrls.set(el.dataset.artist, url);
-      const img = document.createElement("img"); img.src = url; img.alt = "";
-      el.replaceWith(img);
+  const els = [...(root || document).querySelectorAll("[data-artist]")];
+  await Promise.allSettled(els.map(async (el) => {
+    const key = el.dataset.artist;
+    let url = S.artistUrls.get(key);
+    if (!url) {
+      const blob = await blobGet("artist:" + key).catch(() => null);
+      if (!blob) return;
+      url = URL.createObjectURL(blob); S.artistUrls.set(key, url);
     }
-  }
+    if (!el.isConnected) return;
+    let img = el.querySelector("img");
+    if (!img) { img = document.createElement("img"); img.alt = ""; el.prepend(img); }
+    img.src = url; el.classList.add("has-art");
+  }));
 }
 
 /* ---------- Acciones ---------- */
@@ -965,7 +1316,7 @@ async function connect() {
     S.bot = { id: me.id, username: me.username, name: me.first_name };
     await kvSet("token", token); await kvSet("bot", S.bot);
     toast("Bot conectado: @" + me.username + ". Sincronizando tu canal…");
-    S.view = "home"; render();
+    replaceRoute({ view: "home", arg: null, player: false, menu: null });
     await syncTelegram(true);
   } catch (e) {
     S.token = null;
@@ -997,7 +1348,7 @@ async function importBackup(file) {
     if (data.settings) { S.settings = { ...S.settings, ...data.settings }; await kvSet("settings", S.settings); applyAccent(); }
     if (data.token && !S.token) { S.token = data.token; await kvSet("token", data.token); }
     toast(`Copia importada: ${data.tracks.length} canciones. Las descargas no viajan en la copia; se bajan de nuevo de Telegram.`);
-    S.view = "home"; render(); enrichAll();
+    replaceRoute({ view: "home", arg: null, player: false, menu: null }); enrichAll();
   } catch (e) { toast("No se pudo importar: " + e.message); }
 }
 
@@ -1005,6 +1356,7 @@ function bind() {
   const search = $("#search");
   if (search) search.addEventListener("input", () => {
     S.query = search.value;
+    routeNow().query = S.query; S.tabQueries[S.view] = S.query;
     const pos = search.selectionStart; render();
     const again = $("#search"); if (again) { again.focus(); again.setSelectionRange(pos, pos); }
   });
@@ -1035,12 +1387,16 @@ document.addEventListener("click", async (ev) => {
   const act = el.dataset.act, id = el.dataset.id;
   const stop = () => { ev.stopPropagation(); };
   switch (act) {
-    case "nav": S.view = id; S.viewArg = null; S.query = ""; playerOpen = false; render(); break;
-    case "back": S.view = el.dataset.view; S.viewArg = null; render(); break;
+    case "nav": {
+      if (id === S.view && !S.viewArg && !playerOpen && !menuTrackId) { window.scrollTo({ top: 0, behavior: "smooth" }); break; }
+      S.tabQueries[S.view] = S.query;
+      navigate({ view: id, arg: null, player: false, menu: null, query: S.tabQueries[id] || "" });
+      break; }
+    case "back": goBack({ view: S.view, arg: null }); break;
     case "connect": connect(); break;
     case "demo": loadDemo(); break;
     case "sync": syncTelegram(true); break;
-    case "enrich": toast("Revisando portadas y artistas por tandas…"); enrichAll(); break;
+    case "enrich": toast("Revisando portadas (incrustada primero) y artistas…"); enrichAll({ forceRetry: true }); break;
     case "disconnect":
       if (confirm("¿Desconectar el bot? La biblioteca y las descargas se quedan en este dispositivo.")) {
         S.token = null; S.bot = null; await kvDel("token"); await kvDel("bot");
@@ -1075,19 +1431,21 @@ document.addEventListener("click", async (ev) => {
       const m = Number(id);
       S.sleepUntil = m ? Date.now() + m * 60000 : 0;
       toast(m ? `La música se apaga en ${m} minutos.` : "Temporizador cancelado."); render(); break; }
-    case "open-player": if (!ev.target.closest("button")) { playerOpen = true; render(); } break;
-    case "close-player": playerOpen = false; render(); break;
+    case "open-player": if (!ev.target.closest("button")) navigate({ player: true, menu: null }, { focusBack: true, scroll: window.scrollY || 0 }); break;
+    case "close-player": goBack({ player: false }); break;
     case "player-tab": playerTab = id; render(); break;
     case "lyrics-retry": loadLyricsForPlayer(true); break;
     case "fav": {
       stop(); const t = trackById(id); if (!t) break;
-      t.favorite = !t.favorite; await putOf("tracks", t); menuTrackId = null; render(); break; }
-    case "menu": stop(); menuTrackId = id; render(); break;
-    case "menu-close": if (ev.target === el || el.tagName === "BUTTON") { menuTrackId = null; render(); } break;
+      t.favorite = !t.favorite; await putOf("tracks", t);
+      if (menuTrackId) replaceRoute({ menu: null }, { scroll: window.scrollY || 0 }); else render();
+      break; }
+    case "menu": stop(); navigate({ menu: id }, { scroll: window.scrollY || 0 }); break;
+    case "menu-close": if (ev.target === el || el.tagName === "BUTTON") closeMenu(); break;
     case "play-next": {
       if (!S.queue.length) { playTrack(id, [id]); }
       else { S.queue.splice(S.qIndex + 1, 0, id); toast("Sonará la siguiente."); }
-      menuTrackId = null; saveSession(); render(); break; }
+      saveSession(); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 }); break; }
     case "queue-add":
       if (!S.queue.length) playTrack(id, [id]);
       else { S.queue.push(id); toast("Añadida a la cola."); }
@@ -1097,29 +1455,28 @@ document.addEventListener("click", async (ev) => {
       const i = Number(id);
       if (i !== S.qIndex) { S.queue.splice(i, 1); if (i < S.qIndex) S.qIndex--; }
       saveSession(); render(); break; }
-    case "download": { const t = trackById(id); menuTrackId = null; render();
+    case "download": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
       if (t) downloadTrack(t).catch((e) => toast("No se pudo descargar: " + e.message)); break; }
-    case "download-remove": { const t = trackById(id); menuTrackId = null; if (t) removeDownload(t); break; }
+    case "download-remove": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 }); if (t) removeDownload(t); break; }
     case "download-many": downloadMany((el.dataset.ids || "").split(",").filter(Boolean), el.dataset.label || "las canciones"); break;
-    case "artwork-redo": { const t = trackById(id); menuTrackId = null; render();
-      if (t) { toast("Rehaciendo portada desde el archivo…");
-        enrichTrackArtwork(t, true).then(() => { S.artUrls.delete(t.id); render(); }); } break; }
+    case "artwork-redo": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
+      if (t) { toast("Rehaciendo portada desde el archivo…"); enqueueArtwork(t, 0, true); } break; }
     case "track-delete": {
-      const t = trackById(id); menuTrackId = null;
+      const t = trackById(id);
       if (t && confirm(`¿Quitar «${t.title}» de la biblioteca local? Seguirá en tu canal de Telegram.`)) {
         S.tracks = S.tracks.filter((x) => x.id !== id);
         await delOf("tracks", id); await blobDel("audio:" + id); await blobDel("art:" + id);
-        S.downloaded.delete(id); toast("Quitada de este dispositivo."); render();
-      } else render();
+        S.downloaded.delete(id); toast("Quitada de este dispositivo.");
+        replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
+      }
       break; }
-    case "open-album": S.view = "albums"; S.viewArg = id; render(); break;
-    case "open-artist": menuTrackId = null; playerOpen = false; S.view = "artists"; S.viewArg = id; render(); break;
-    case "open-playlist":
-      if (id === "favorites") { S.view = "playlists"; S.viewArg = null;
-        const favs = S.tracks.filter((t) => t.favorite);
-        $("#app").innerHTML = ""; S.viewArg = "favorites-view";
-        renderFavorites(favs); break; }
-      S.view = "playlists"; S.viewArg = id; render(); break;
+    case "open-album": navigate({ view: "albums", arg: id, player: false, menu: null }, { focusBack: true }); break;
+    case "open-artist":
+      // Desde el menú se sustituye su entrada: atrás vuelve al reproductor/lista.
+      if (menuTrackId) replaceRoute({ view: "artists", arg: id, player: false, menu: null }, { scroll: 0, focusBack: true });
+      else navigate({ view: "artists", arg: id, player: false, menu: null }, { focusBack: true });
+      break;
+    case "open-playlist": navigate({ view: "playlists", arg: id, player: false, menu: null }, { focusBack: true }); break;
     case "playlist-create": {
       const name = ($("#new-playlist") || {}).value?.trim();
       if (!name) { toast("Ponle un nombre a la lista."); break; }
@@ -1131,11 +1488,11 @@ document.addEventListener("click", async (ev) => {
         p.trackIds.push(el.dataset.track); await putOf("playlists", p);
         toast("Añadida a «" + p.name + "».");
       } else toast("Ya estaba en esa lista.");
-      menuTrackId = null; render(); break; }
+      replaceRoute({ menu: null }, { scroll: window.scrollY || 0 }); break; }
     case "playlist-delete": {
       if (confirm("¿Borrar esta lista? Las canciones no se borran.")) {
         S.playlists = S.playlists.filter((p) => p.id !== id);
-        await delOf("playlists", id); S.viewArg = null; render();
+        await delOf("playlists", id); goBack({ view: "playlists", arg: null });
       } break; }
     case "artist-refresh": {
       const entry = artistKeys().get(id);
@@ -1150,20 +1507,44 @@ document.addEventListener("click", async (ev) => {
     case "export": exportBackup(); break;
   }
 });
-function renderFavorites(favs) {
-  S.view = "playlists";
-  render();
-  const main = $("#app main");
-  if (main) {
-    main.innerHTML = `<div class="wrap"><button class="btn small secondary" data-act="back" data-view="playlists">← Listas</button>
-      <div class="section"><h2>Favoritas</h2><span class="muted">${favs.length} canciones</span></div>
-      <div class="row" style="margin-bottom:12px">
-        <button class="btn small" data-act="play-list" data-ids="${esc(favs.map((t) => t.id).join(","))}">▶ Reproducir</button>
-        <button class="btn small secondary" data-act="download-many" data-label="las favoritas" data-ids="${esc(favs.map((t) => t.id).join(","))}">⬇ Descargar</button>
-      </div>${trackList(favs)}</div>`;
-    hydrateArtwork(main);
+document.addEventListener("keydown", (ev) => {
+  const target = ev.target;
+  const typing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+  if (ev.key === "Escape") {
+    if (menuTrackId) closeMenu();
+    else if (playerOpen) goBack({ player: false });
+    else if (S.viewArg) goBack({ view: S.view, arg: null });
+    return;
   }
-}
+  if (typing) return;
+  if ((ev.key === "Enter" || ev.key === " ") && target && target.classList && target.classList.contains("mini")) {
+    ev.preventDefault(); navigate({ player: true, menu: null }, { focusBack: true, scroll: window.scrollY || 0 }); return;
+  }
+  if (!current()) return;
+  if (ev.key === " " || ev.key.toLowerCase() === "k") {
+    if (target && target.tagName === "BUTTON") return;
+    ev.preventDefault(); audio.paused ? audio.play().catch(() => {}) : audio.pause(); setTimeout(render, 60);
+  } else if (ev.key === "ArrowRight" && ev.shiftKey) step(1);
+  else if (ev.key === "ArrowLeft" && ev.shiftKey) step(-1);
+  else if (ev.key === "ArrowRight") audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 10);
+  else if (ev.key === "ArrowLeft") audio.currentTime = Math.max(0, audio.currentTime - 10);
+  else if (ev.key.toLowerCase() === "n") step(1);
+  else if (ev.key.toLowerCase() === "p") step(-1);
+});
+let swipeStart = null;
+document.addEventListener("touchstart", (ev) => {
+  if (!playerOpen || menuTrackId) return;
+  if (!ev.target.closest(".player-head, .coverwrap")) return;
+  const t = ev.changedTouches[0];
+  swipeStart = { x: t.clientX, y: t.clientY };
+}, { passive: true });
+document.addEventListener("touchend", (ev) => {
+  if (!swipeStart) return;
+  const t = ev.changedTouches[0];
+  const dy = t.clientY - swipeStart.y, dx = Math.abs(t.clientX - swipeStart.x);
+  swipeStart = null;
+  if (dy > 90 && dx < 70) goBack({ player: false });
+}, { passive: true });
 window.addEventListener("online", () => { S.online = true; toast("Conexión recuperada."); render(); syncTelegram(false); });
 window.addEventListener("offline", () => { S.online = false; toast("Sin conexión: suena lo descargado."); render(); });
 document.addEventListener("visibilitychange", () => { if (document.hidden) saveSession(); });
@@ -1185,7 +1566,14 @@ document.addEventListener("visibilitychange", () => { if (document.hidden) saveS
       S.qIndex = Math.min(session.qIndex || 0, S.queue.length - 1);
       S.shuffle = !!session.shuffle; S.repeat = session.repeat || "off";
     }
-    applyAccent(); render();
+    applyAccent();
+    const initialRoute = routeFromHash();
+    if (initialRoute) {
+      if (initialRoute.player && !current()) initialRoute.player = false;
+      navStack = [initialRoute]; navIndex = 0; syncRoute(initialRoute);
+    }
+    render();
+    writeHistory(true);
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("sw.js").catch(() => {});
     }

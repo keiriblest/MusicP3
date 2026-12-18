@@ -113,7 +113,302 @@
     return m + ":" + String(s).padStart(2, "0");
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime };
+  /* ---------- Carátula incrustada: parser puro y testeable ----------
+     Devuelve state found|missing|incomplete|unknown. "incomplete" significa
+     que el principio descargado no basta y neededBytes dice cuánto pedir;
+     nunca debe interpretarse como "no hay portada". */
+  function sniffImageMime(bytes) {
+    if (!bytes || bytes.length < 4) return "";
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "image/gif";
+    if (bytes.length > 12 && String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF" &&
+        String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP") return "image/webp";
+    if (bytes[0] === 0x42 && bytes[1] === 0x4d) return "image/bmp";
+    if (bytes.length > 12 && String.fromCharCode(...bytes.subarray(4, 8)) === "ftyp") {
+      const brand = String.fromCharCode(...bytes.subarray(8, 12));
+      if (brand.startsWith("avif") || brand.startsWith("avis")) return "image/avif";
+      if (["heic", "heix", "hevc", "mif1", "msf1"].includes(brand)) return "image/heic";
+    }
+    return "";
+  }
+  function cleanArtwork(bytes, mime) {
+    if (!bytes || bytes.length < 32) return null;
+    const sniffed = sniffImageMime(bytes);
+    let type = String(mime || "").toLowerCase().split(";")[0].trim();
+    if (type === "-->") return null; // APIC con URL, no imagen incrustada
+    if (type === "image/jpg") type = "image/jpeg";
+    if (!sniffed) return null; // solo formatos de imagen reconocibles
+    if (!type.startsWith("image/")) type = sniffed;
+    // Copia: el ArrayBuffer de red puede reutilizarse/descartarse.
+    return { bytes: Uint8Array.from(bytes), mime: sniffed || type };
+  }
+  function decodeTagText(bytes, enc) {
+    try {
+      let text;
+      if (enc === 1) text = new TextDecoder("utf-16").decode(bytes);
+      else if (enc === 2) text = new TextDecoder("utf-16be").decode(bytes);
+      else if (enc === 3) text = new TextDecoder("utf-8").decode(bytes);
+      else text = new TextDecoder("iso-8859-1").decode(bytes);
+      return text.replace(/^\ufeff/, "").split("\0")[0].trim();
+    } catch { return ""; }
+  }
+  function parsePictureBlock(bytes) {
+    // Estructura PICTURE de FLAC / METADATA_BLOCK_PICTURE.
+    if (!bytes || bytes.length < 32) return null;
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let p = 4; // tipo de imagen
+    const readLen = () => { if (p + 4 > bytes.length) return -1; const n = v.getUint32(p); p += 4; return n; };
+    const mimeLen = readLen(); if (mimeLen < 0 || p + mimeLen > bytes.length) return null;
+    const mime = decodeTagText(bytes.subarray(p, p + mimeLen), 0); p += mimeLen;
+    const descLen = readLen(); if (descLen < 0 || p + descLen > bytes.length) return null;
+    p += descLen + 16; // descripción + ancho/alto/profundidad/colores
+    const dataLen = readLen(); if (dataLen <= 0 || p + dataLen > bytes.length) return null;
+    return cleanArtwork(bytes.subarray(p, p + dataLen), mime);
+  }
+  function parseId3Metadata(b) {
+    const out = { state: "unknown", format: "id3", artwork: null, tags: {}, neededBytes: 0 };
+    if (b.length < 10) { out.state = "incomplete"; out.neededBytes = 10; return out; }
+    const ver = b[3], flags = b[5];
+    const tagSize = ((b[6] & 127) << 21) | ((b[7] & 127) << 14) | ((b[8] & 127) << 7) | (b[9] & 127);
+    const total = 10 + tagSize + ((flags & 0x10) ? 10 : 0);
+    let body = b.subarray(10, Math.min(b.length, 10 + tagSize));
+    if (flags & 0x80) { // unsynchronisation: FF 00 -> FF
+      const clean = [];
+      for (let i = 0; i < body.length; i++) {
+        clean.push(body[i]);
+        if (body[i] === 0xff && body[i + 1] === 0x00) i++;
+      }
+      body = Uint8Array.from(clean);
+    }
+    let p = 0;
+    if (flags & 0x40) { // cabecera extendida
+      if (body.length < 4) { out.state = "incomplete"; out.neededBytes = total; return out; }
+      const extSize = ver >= 4
+        ? ((body[0] & 127) << 21) | ((body[1] & 127) << 14) | ((body[2] & 127) << 7) | (body[3] & 127)
+        : 4 + ((body[0] << 24) | (body[1] << 16) | (body[2] << 8) | body[3]);
+      p = Math.max(0, extSize);
+    }
+    const frameHeader = ver === 2 ? 6 : 10;
+    let sawIncompleteFrame = false;
+    while (p + frameHeader <= body.length) {
+      let id, fsize;
+      if (ver === 2) {
+        id = String.fromCharCode(body[p], body[p + 1], body[p + 2]);
+        fsize = (body[p + 3] << 16) | (body[p + 4] << 8) | body[p + 5];
+      } else {
+        id = String.fromCharCode(body[p], body[p + 1], body[p + 2], body[p + 3]);
+        fsize = ver >= 4
+          ? ((body[p + 4] & 127) << 21) | ((body[p + 5] & 127) << 14) | ((body[p + 6] & 127) << 7) | (body[p + 7] & 127)
+          : (body[p + 4] << 24) | (body[p + 5] << 16) | (body[p + 6] << 8) | body[p + 7];
+      }
+      if (!/^[A-Z0-9]+$/.test(id) || fsize < 0) break;
+      if (fsize === 0) break;
+      const start = p + frameHeader, end = start + fsize;
+      if (end > body.length) { sawIncompleteFrame = true; break; }
+      const frame = body.subarray(start, end);
+      if ((id === "APIC" || id === "PIC") && frame.length > 4 && !out.artwork) {
+        const enc = frame[0]; let q = 1, mime = "";
+        if (id === "PIC") {
+          const fmt = String.fromCharCode(frame[1], frame[2], frame[3]).toUpperCase();
+          mime = fmt === "PNG" ? "image/png" : fmt === "GIF" ? "image/gif" : "image/jpeg";
+          q = 5; // formato (3) + tipo de imagen (1), tras el byte de codificación
+        } else {
+          while (q < frame.length && frame[q] !== 0) q++;
+          mime = decodeTagText(frame.subarray(1, q), 0) || "image/jpeg";
+          q += 2; // terminador MIME + tipo de imagen
+        }
+        if (enc === 1 || enc === 2) {
+          let found = -1;
+          for (let i = q; i + 1 < frame.length; i += 2) {
+            if (frame[i] === 0 && frame[i + 1] === 0) { found = i; break; }
+          }
+          q = found < 0 ? frame.length : found + 2;
+        } else {
+          while (q < frame.length && frame[q] !== 0) q++;
+          q += 1;
+        }
+        if (q < frame.length) out.artwork = cleanArtwork(frame.subarray(q), mime);
+      } else if (frame.length > 1) {
+        const names = { TIT2: "title", TT2: "title", TPE1: "artist", TP1: "artist",
+          TALB: "album", TAL: "album", TRCK: "trackNumber", TRK: "trackNumber",
+          TCON: "genre", TCO: "genre", TYER: "year", TDRC: "year", TYE: "year" };
+        if (names[id]) out.tags[names[id]] = decodeTagText(frame.subarray(1), frame[0]);
+      }
+      p = end;
+    }
+    if (out.artwork) { out.state = "found"; return out; }
+    if (b.length < total || sawIncompleteFrame) {
+      out.state = "incomplete"; out.neededBytes = total; return out;
+    }
+    out.state = "missing"; return out;
+  }
+  function parseFlacMetadata(b) {
+    const out = { state: "unknown", format: "flac", artwork: null, tags: {}, neededBytes: 0 };
+    let p = 4;
+    while (p + 4 <= b.length) {
+      const last = (b[p] & 0x80) !== 0, type = b[p] & 0x7f;
+      const len = (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3];
+      const start = p + 4, end = start + len;
+      if (end > b.length) { out.state = "incomplete"; out.neededBytes = end; return out; }
+      const block = b.subarray(start, end);
+      if (type === 6) out.artwork = parsePictureBlock(block);
+      else if (type === 4 && block.length > 8) {
+        try {
+          const v = new DataView(block.buffer, block.byteOffset, block.byteLength);
+          let q = 0; const vendorLen = v.getUint32(q, true); q += 4 + vendorLen;
+          const count = v.getUint32(q, true); q += 4;
+          for (let i = 0; i < count && q + 4 <= block.length; i++) {
+            const n = v.getUint32(q, true); q += 4;
+            const entry = new TextDecoder("utf-8").decode(block.subarray(q, q + n)); q += n;
+            const eq = entry.indexOf("="); if (eq < 0) continue;
+            const key = entry.slice(0, eq).toUpperCase(), value = entry.slice(eq + 1);
+            if (key === "METADATA_BLOCK_PICTURE") {
+              const bin = atob(value.replace(/\s/g, ""));
+              out.artwork = parsePictureBlock(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+            } else if (["TITLE", "ARTIST", "ALBUM", "TRACKNUMBER", "GENRE", "DATE"].includes(key)) {
+              out.tags[key === "TRACKNUMBER" ? "trackNumber" : key === "DATE" ? "year" : key.toLowerCase()] = value;
+            }
+          }
+        } catch { /* comentario ilegible: no invalida el resto */ }
+      }
+      if (out.artwork) { out.state = "found"; return out; }
+      p = end;
+      if (last) break;
+    }
+    out.state = p >= b.length && b.length < 65536 ? "incomplete" : "missing";
+    if (out.state === "incomplete") out.neededBytes = 262144;
+    return out;
+  }
+  function parseMp4Metadata(b) {
+    const out = { state: "unknown", format: "mp4", artwork: null, tags: {}, neededBytes: 0 };
+    const typeAt = (p) => String.fromCharCode(b[p + 4], b[p + 5], b[p + 6], b[p + 7]);
+    const sizeAt = (p) => {
+      if (p + 8 > b.length) return -1;
+      const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      const size = v.getUint32(p);
+      if (size === 1) return p + 16 <= b.length ? Number(v.getBigUint64(p + 8)) : -1;
+      return size;
+    };
+    const walk = (start, end, depth) => {
+      let p = start;
+      while (p + 8 <= end && p + 8 <= b.length && !out.artwork) {
+        const type = typeAt(p); let size = sizeAt(p);
+        if (size < 0) { out.state = "incomplete"; out.neededBytes = p + 16; return; }
+        if (size === 0) size = end - p;
+        if (size < 8) return;
+        const boxEnd = p + size;
+        if (boxEnd > b.length) {
+          // mdat enorme antes de moov: la app pedirá la cola del archivo.
+          out.state = "incomplete"; out.neededBytes = boxEnd; out.tailWanted = type === "mdat";
+          return;
+        }
+        const header = sizeAt(p) === 1 || (p + 16 <= b.length && new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(p) === 1) ? 16 : 8;
+        const bodyStart = p + header;
+        if (["moov", "udta", "ilst", "covr"].includes(type) && depth < 8) walk(bodyStart, boxEnd, depth + 1);
+        else if (type === "meta" && depth < 8) walk(bodyStart + 4, boxEnd, depth + 1);
+        else if (type === "data" && depth >= 3 && boxEnd - bodyStart > 8) {
+          const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+          const dataType = v.getUint32(bodyStart);
+          const mime = dataType === 14 ? "image/png" : "image/jpeg";
+          out.artwork = cleanArtwork(b.subarray(bodyStart + 8, boxEnd), mime);
+        }
+        p = boxEnd;
+      }
+    };
+    walk(0, b.length, 0);
+    if (!out.artwork && out.state !== "incomplete") {
+      // Buffer de cola: localizar moov aunque no empiece en un borde de caja.
+      for (let i = 4; i + 4 <= b.length; i++) {
+        if (b[i] === 0x6d && b[i + 1] === 0x6f && b[i + 2] === 0x6f && b[i + 3] === 0x76) {
+          const start = i - 4, size = sizeAt(start);
+          if (size >= 8 && start + size <= b.length) { walk(start, start + size, 0); break; }
+        }
+      }
+    }
+    if (out.artwork) out.state = "found";
+    else if (out.state !== "incomplete") out.state = "missing";
+    return out;
+  }
+  function parseOggMetadata(b) {
+    const out = { state: "unknown", format: "ogg", artwork: null, tags: {}, neededBytes: 0 };
+    const marker = "METADATA_BLOCK_PICTURE=";
+    const text = new TextDecoder("iso-8859-1").decode(b);
+    const at = text.indexOf(marker);
+    if (at >= 0) {
+      const b64 = (text.slice(at + marker.length).match(/^[A-Za-z0-9+/=\r\n]+/) || [""])[0];
+      try {
+        const bin = atob(b64.replace(/\s/g, ""));
+        out.artwork = parsePictureBlock(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+      } catch { /* base64 truncado */ }
+      if (out.artwork) { out.state = "found"; return out; }
+      out.state = "incomplete"; out.neededBytes = Math.max(b.length * 2, 524288); return out;
+    }
+    out.state = b.length < 262144 ? "incomplete" : "missing";
+    if (out.state === "incomplete") out.neededBytes = 262144;
+    return out;
+  }
+  function parseEmbeddedMetadata(input) {
+    const b = input instanceof Uint8Array ? input : new Uint8Array(input || []);
+    if (b.length < 4) return { state: "incomplete", format: "unknown", artwork: null, tags: {}, neededBytes: 65536 };
+    const magic = String.fromCharCode(b[0], b[1], b[2], b[3]);
+    if (magic.startsWith("ID3")) return parseId3Metadata(b);
+    if (magic === "fLaC") return parseFlacMetadata(b);
+    if (magic === "OggS") return parseOggMetadata(b);
+    if (magic === "RIFF" && b.length > 12 && String.fromCharCode(b[8], b[9], b[10], b[11]) === "WAVE") {
+      let p = 12;
+      while (p + 8 <= b.length) {
+        const id = String.fromCharCode(b[p], b[p + 1], b[p + 2], b[p + 3]);
+        const len = new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(p + 4, true);
+        if (id.toLowerCase() === "id3 " || id.toLowerCase() === "id3") {
+          if (p + 8 + len > b.length) return { state: "incomplete", format: "wav", artwork: null, tags: {}, neededBytes: p + 8 + len };
+          return parseId3Metadata(b.subarray(p + 8, p + 8 + len));
+        }
+        p += 8 + len + (len % 2);
+      }
+      return { state: b.length < 262144 ? "incomplete" : "missing", format: "wav", artwork: null, tags: {}, neededBytes: 262144 };
+    }
+    // MP4/M4A: ftyp suele ir en la segunda caja; también vale buffer de cola con moov.
+    if (b.length > 8 && ["ftyp", "moov", "mdat", "free", "skip"].includes(String.fromCharCode(b[4], b[5], b[6], b[7]))) {
+      return parseMp4Metadata(b);
+    }
+    return { state: "missing", format: "unknown", artwork: null, tags: {}, neededBytes: 0 };
+  }
+
+  /* Prioridad de portada. La externa jamás bloquea ni sustituye la incrustada:
+     si solo hay iTunes/miniatura y nunca se comprobó el archivo, toca comprobarlo. */
+  function artworkAction(track, now, force) {
+    if (!track) return "wait";
+    if (force) return "check-embedded";
+    if (track.artwork === "embedded" || track.embeddedState === "found") return "done";
+    if (track.embeddedRetryAt && now < track.embeddedRetryAt) return "wait";
+    if (track.embeddedState === "missing") {
+      return track.artwork && track.artwork !== "thumb" ? "done" : "external";
+    }
+    return "check-embedded";
+  }
+
+  /* Navegación: pila pura de rutas {view, arg, player, menu, scroll}. */
+  function routeKey(route) {
+    if (!route) return "";
+    return [route.view || "home", route.arg || "", route.player ? "player" : "",
+      route.menu || ""].join("|");
+  }
+  function pushRoute(stack, route) {
+    const next = [...(stack || [])];
+    if (!next.length || routeKey(next[next.length - 1]) !== routeKey(route)) next.push({ ...route });
+    else next[next.length - 1] = { ...next[next.length - 1], ...route };
+    return next;
+  }
+  function replaceRoute(stack, route) {
+    const next = [...(stack || [])];
+    if (!next.length) next.push({ ...route });
+    else next[next.length - 1] = { ...route };
+    return next;
+  }
+
+
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
