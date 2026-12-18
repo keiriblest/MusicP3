@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.15.0";
-const SW_VERSION = "v16";
+const APP_VERSION = "1.16.0";
+const SW_VERSION = "v17";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -96,8 +96,8 @@ const blobDel = (k) => tx("blobs", "readwrite", (s) => s.delete(k));
 /* ---------- Estado ---------- */
 const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
-  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0 }, view: "home", viewArg: null, query: "",
-  queue: [], qIndex: -1, shuffle: false, repeat: "off", sleepUntil: 0,
+  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, autoCache: true, autoCacheLimitMb: 500 }, view: "home", viewArg: null, query: "",
+  queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0,
   downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
   lastDownloadDiagnostic: null, lastPlaybackDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null, artistPhotoStats: null,
@@ -515,31 +515,45 @@ function clearArtUrl(id) {
   if (old && String(old).startsWith("blob:")) { try { URL.revokeObjectURL(old); } catch {} }
   S.artUrls.delete(key);
 }
-function probeImageUrl(src, timeoutMs) {
+function probeImageUrlDetailed(src, timeoutMs) {
   return new Promise((resolve) => {
-    if (!src) return resolve(false);
-    if (typeof Image === "undefined") return resolve(true);
+    if (!src) return resolve({ ok: false, reason: "empty" });
+    if (typeof Image === "undefined") return resolve({ ok: true, reason: "unavailable" });
     const img = new Image(); let done = false;
-    const finish = (ok) => { if (!done) { done = true; clearTimeout(timer); resolve(!!ok && img.naturalWidth > 0); } };
-    const timer = setTimeout(() => finish(false), timeoutMs || 12000);
-    img.onload = () => finish(true); img.onerror = () => finish(false);
+    const finish = (ok, reason) => {
+      if (done) return; done = true; clearTimeout(timer);
+      resolve({ ok: !!ok && img.naturalWidth > 0,
+        reason: ok && img.naturalWidth > 0 ? "loaded" : reason });
+    };
+    const timer = setTimeout(() => finish(false, "timeout"), timeoutMs || 12000);
+    img.onload = () => finish(true, "loaded");
+    img.onerror = () => finish(false, "error");
     img.decoding = "async"; img.src = src;
-    if (img.complete && img.naturalWidth > 0) finish(true);
+    if (img.complete && img.naturalWidth > 0) finish(true, "loaded");
   });
 }
-async function validateImageBlob(blob) {
-  if (!blob || !blob.size || blob.size <= 32) return false;
-  if (validatedImageBlobs.has(blob)) return true;
+async function probeImageUrl(src, timeoutMs) {
+  return (await probeImageUrlDetailed(src, timeoutMs)).ok;
+}
+async function validateImageBlobDetailed(blob) {
+  if (!blob || !blob.size || blob.size <= 32) return { ok: false, reason: "empty" };
+  if (validatedImageBlobs.has(blob)) return { ok: true, reason: "cached" };
   try {
     const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
-    if (!L.sniffImageMime(head)) return false;
-  } catch { return false; }
+    if (!L.sniffImageMime(head)) return { ok: false, reason: "signature" };
+  } catch { return { ok: false, reason: "read" }; }
   const src = URL.createObjectURL(blob);
   try {
-    const ok = await probeImageUrl(src, 8000);
-    if (ok) validatedImageBlobs.add(blob);
-    return ok;
+    const checked = await probeImageUrlDetailed(src, 8000);
+    if (checked.ok) validatedImageBlobs.add(blob);
+    // Firma válida + sonda lenta: se conserva. Borrarla por timeout era
+    // perder una portada buena en un iPhone ocupado.
+    if (checked.reason === "timeout") return { ok: true, reason: "timeout-kept" };
+    return checked;
   } finally { try { URL.revokeObjectURL(src); } catch {} }
+}
+async function validateImageBlob(blob) {
+  return (await validateImageBlobDetailed(blob)).ok;
 }
 async function fetchImageBlob(url, label) {
   const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 20000);
@@ -655,10 +669,11 @@ async function saveExternalCover(track, found) {
   if (blob && !(await validateImageBlob(blob))) blob = null;
   if (!blob && !found.url && found.fallback) return saveExternalCover(track, found.fallback);
   if (blob) await blobSet("art:" + tid(track), blob);
-  else await blobDel("art:" + tid(track)).catch(() => {});
+  // Sin blob nuevo no se borra el anterior: una URL externa o un fallo de
+  // validación no deben dejar la canción sin la portada que ya tenía.
   const fb = found.fallback || null;
-  if (fb && fb.blob && await validateImageBlob(fb.blob)) await blobSet("art-fallback:" + tid(track), fb.blob);
-  else if (fb) await blobDel("art-fallback:" + tid(track)).catch(() => {});
+  if (fb && fb.blob && await validateImageBlob(fb.blob))
+    await blobSet("art-fallback:" + tid(track), fb.blob);
   track.artwork = "external"; track.artworkSource = found.source;
   track.artworkUrl = found.url || null;
   track.artworkFallbackUrl = fb ? (fb.url || null) : (track.artworkFallbackUrl || null);
@@ -1571,8 +1586,13 @@ async function artUrl(track, allowFallback) {
   if (cached) return cached;
   let url = null;
   const blob = await blobGet("art:" + tid(track)).catch(() => null);
-  if (blob && await validateImageBlob(blob)) url = URL.createObjectURL(blob);
-  else if (blob) await blobDel("art:" + tid(track)).catch(() => {});
+  if (blob) {
+    const checked = await validateImageBlobDetailed(blob);
+    if (checked.ok) url = URL.createObjectURL(blob);
+    else if (["empty", "signature", "read"].includes(checked.reason))
+      await blobDel("art:" + tid(track)).catch(() => {});
+    // error de decodificación: conservar el blob y probar externa/fallback.
+  }
   if (!url && track.artworkUrl && (track.artwork === "external" || track.artwork === "itunes" || track.embeddedState === "missing"))
     url = track.artworkUrl;
   if (!url && allowFallback !== false) {
@@ -1607,8 +1627,20 @@ async function updateArtworkDom(track) {
   const url = await artUrl(track);
   if (!url) return;
   if (!validatedArtUrls.has(url)) {
-    if (!(await probeImageUrl(url))) { await handleBrokenArtwork(track, url, null); return; }
-    validatedArtUrls.add(url);
+    const checked = await probeImageUrlDetailed(url);
+    if (!checked.ok) {
+      const action = L.imageFailureAction({
+        online: navigator.onLine, reason: checked.reason,
+        srcKind: String(url).startsWith("blob:") ? "blob" : "url",
+        manual: track.artwork === "manual", count: 1 });
+      if (action.keep) {
+        // Offline o sonda lenta: pintar igualmente / dejar marcador sin
+        // borrar nada; al volver la red se reintenta.
+        if (!navigator.onLine) return;
+      } else {
+        await handleBrokenArtwork(track, url, null, checked.reason); return;
+      }
+    } else validatedArtUrls.add(url);
   }
   artElementsFor(track.id).forEach((el) => {
     let img = el.querySelector("img");
@@ -1622,12 +1654,26 @@ async function updateArtworkDom(track) {
   });
 }
 const brokenArtworkTimers = new Map();
-async function handleBrokenArtwork(track, brokenSrc, imgEl) {
+async function handleBrokenArtwork(track, brokenSrc, imgEl, reason) {
   if (!track) return;
   const id = tid(track);
   const prev = S.brokenArtwork.get(id) || { id, count: 0 };
   prev.count++; prev.at = Date.now(); prev.title = track.title || "";
   S.brokenArtwork.set(id, prev);
+  const wasBlob = String(brokenSrc || "").startsWith("blob:");
+  const action = L.imageFailureAction({
+    online: navigator.onLine, reason: reason || "error",
+    srcKind: wasBlob ? "blob" : "url",
+    manual: track.artwork === "manual", count: prev.count });
+  if (action.keep && !navigator.onLine) {
+    // Sin red no se marca rota ni se borra: solo marcador en esta pintura.
+    artElementsFor(id).forEach((el) => {
+      el.classList.remove("has-art");
+      el.querySelectorAll("img").forEach((img) => img.remove());
+    });
+    if (imgEl) imgEl.remove();
+    return;
+  }
   track.artworkBroken = true; track.artworkBrokenAt = Date.now();
   // Marcador de marca visible en todos los sitios, nunca icono de error.
   artElementsFor(id).forEach((el) => {
@@ -1636,9 +1682,9 @@ async function handleBrokenArtwork(track, brokenSrc, imgEl) {
   });
   if (imgEl) imgEl.remove();
   clearArtUrl(id);
-  const wasBlob = String(brokenSrc || "").startsWith("blob:");
-  if (wasBlob) await blobDel("art:" + id).catch(() => {});
-  if (track.artworkUrl && brokenSrc === track.artworkUrl) track.artworkUrl = null;
+  if (wasBlob && action.deleteBlob) await blobDel("art:" + id).catch(() => {});
+  if (action.clearUrl && track.artworkUrl && brokenSrc === track.artworkUrl)
+    track.artworkUrl = null;
   await putOf("tracks", track).catch(() => {});
   await saveArtworkDiagnostic(track, track.artworkDiag || {}).catch(() => {});
   // Fallback alternativo (p. ej. CAA si Deezer pintó roto) antes de rebuscar.
@@ -1647,13 +1693,16 @@ async function handleBrokenArtwork(track, brokenSrc, imgEl) {
   if (fbBlob && await validateImageBlob(fbBlob)) fallbackUrl = URL.createObjectURL(fbBlob);
   else if (track.artworkFallbackUrl && track.artworkFallbackUrl !== brokenSrc)
     fallbackUrl = track.artworkFallbackUrl;
-  if (fallbackUrl && await probeImageUrl(fallbackUrl)) {
-    validatedArtUrls.add(fallbackUrl);
-    S.artUrls.set(id, fallbackUrl);
-    track.artworkBroken = false;
-    await putOf("tracks", track).catch(() => {});
-    await updateArtworkDom(track);
-    return;
+  if (fallbackUrl) {
+    const checked = await probeImageUrlDetailed(fallbackUrl);
+    if (checked.ok || checked.reason === "timeout") {
+      if (checked.ok) validatedArtUrls.add(fallbackUrl);
+      S.artUrls.set(id, fallbackUrl);
+      track.artworkBroken = false;
+      await putOf("tracks", track).catch(() => {});
+      await updateArtworkDom(track);
+      return;
+    }
   }
   if (fallbackUrl && String(fallbackUrl).startsWith("blob:")) URL.revokeObjectURL(fallbackUrl);
   // Reencolar Deezer/CAA una vez por intento con backoff acotado.
@@ -1680,16 +1729,31 @@ document.addEventListener("error", (ev) => {
   if (track) handleBrokenArtwork(track, src, null).catch(() => {});
   else if (holder.dataset.artist) {
     const key = holder.dataset.artist;
-    const old = S.artistUrls.get(key);
-    if (old && String(old).startsWith("blob:")) URL.revokeObjectURL(old);
-    S.artistUrls.delete(key);
     const saved = S.artists.get(key);
-    if (saved && !saved.manualPhoto) {
-      saved.photoUrl = null; saved.photoBlob = false; saved.checkedAt = 0;
-      blobDel("artist:" + key).catch(() => {});
+    const wasBlob = String(src || "").startsWith("blob:");
+    const action = L.imageFailureAction({
+      online: navigator.onLine, reason: "error",
+      srcKind: wasBlob ? "blob" : "url",
+      manual: !!(saved && saved.manualPhoto),
+      count: saved ? (saved.photoBrokenCount = (saved.photoBrokenCount || 0) + 1) : 1 });
+    if (!action.keep || action.deleteBlob) {
+      const old = S.artistUrls.get(key);
+      if (old && String(old).startsWith("blob:")) URL.revokeObjectURL(old);
+      S.artistUrls.delete(key);
+    }
+    if (saved && !saved.manualPhoto && navigator.onLine) {
+      if (action.clearUrl && saved.photoUrl === src) saved.photoUrl = null;
+      if (action.deleteBlob) {
+        saved.photoBlob = false;
+        blobDel("artist:" + key).catch(() => {});
+      }
+      // El blob local se conserva salvo fallos repetidos online; solo se
+      // rebusca la foto automática.
+      saved.checkedAt = 0;
       putOf("artists", saved).catch(() => {});
       const entry = artistKeys().get(key);
-      if (entry && navigator.onLine) setTimeout(() => enrichArtist(entry, true).then(() => updateArtistPhotoDom(key)).catch(() => {}), 800);
+      if (entry) setTimeout(() => enrichArtist(entry, true)
+        .then(() => updateArtistPhotoDom(key)).catch(() => {}), 800);
     }
   }
 }, true);
@@ -1789,71 +1853,231 @@ async function hydrateArtistPhotos(root) {
   }
 }
 
+let playbackGeneration = 0;
+let currentSourceKind = "", currentSourceTrackId = "", currentSourceGeneration = 0;
+let intendedPlaying = false, pendingSeekPosition = 0;
+let streamRetryAttempt = 0, streamRetryTimer = null, handlingPlaybackErrorKey = "";
+function resetShuffleState(history) {
+  S.shuffleHistory = Array.isArray(history) ? [...history] : [];
+  S.shuffleBag = [];
+  if (S.shuffle) {
+    const ensured = L.ensureShuffleBag(S);
+    S.shuffleBag = ensured.shuffleBag; S.shuffleHistory = ensured.shuffleHistory;
+  }
+}
+function peekNextIndex(manual) {
+  if (!S.queue.length) return null;
+  if (S.repeat === "one" && !manual) return S.qIndex;
+  if (S.shuffle && S.queue.length > 1) {
+    const peek = L.peekShuffleIndex(S);
+    if (peek) { S.shuffleBag = peek.shuffleBag; S.shuffleHistory = peek.shuffleHistory; return peek.index; }
+    return null;
+  }
+  if (S.qIndex + 1 < S.queue.length) return S.qIndex + 1;
+  return S.repeat === "all" ? 0 : null;
+}
+function advanceNextIndex(manual) {
+  if (!S.queue.length) return null;
+  if (S.repeat === "one" && !manual) return S.qIndex;
+  if (S.shuffle && S.queue.length > 1) {
+    const advanced = L.advanceShuffle(S);
+    S.shuffleBag = advanced.shuffleBag; S.shuffleHistory = advanced.shuffleHistory;
+    return advanced.index;
+  }
+  if (S.qIndex + 1 < S.queue.length) return S.qIndex + 1;
+  return S.repeat === "all" ? 0 : null;
+}
 async function playTrack(id, queueIds) {
   const track = trackById(id); if (!track) return;
   id = tid(track);
-  if (queueIds && queueIds.length) { S.queue = queueIds.map(tid); S.qIndex = S.queue.indexOf(id); }
-  else if (!S.queue.map(tid).includes(id)) { S.queue = [id]; S.qIndex = 0; }
-  else { S.queue = S.queue.map(tid); S.qIndex = S.queue.indexOf(id); }
+  const oldQueue = S.queue.map(tid), oldIndex = S.qIndex;
+  let nextQueue;
+  if (queueIds && queueIds.length) nextQueue = queueIds.map(tid);
+  else if (!oldQueue.includes(id)) nextQueue = [id];
+  else nextQueue = oldQueue;
+  const sameQueue = oldQueue.length === nextQueue.length &&
+    oldQueue.every((x, i) => x === nextQueue[i]);
+  S.queue = nextQueue; S.qIndex = S.queue.indexOf(id);
+  if (S.shuffle) {
+    const history = sameQueue && oldIndex >= 0 && oldIndex !== S.qIndex ? [oldIndex] : [];
+    resetShuffleState(history);
+  } else { S.shuffleBag = []; S.shuffleHistory = []; }
   enqueueArtwork(track, 0);
-  await loadAndPlay(track);
-  const next = nextIndex(false);
+  const result = await loadAndPlay(track);
+  if (result && result.stale) return result;
+  const next = peekNextIndex(false);
   if (next != null && S.queue[next]) enqueueArtwork(trackById(S.queue[next]), 1);
   saveSession(); renderPlaybackChange();
+  return result;
 }
-let currentSourceKind = "", currentSourceTrackId = "", handlingOpaqueError = false;
+function isPlaybackCurrent(generation, track) {
+  return generation === playbackGeneration && tid(current()) === tid(track);
+}
+function applyPendingSeek() {
+  if (!pendingSeekPosition) return;
+  const duration = Number(audio.duration) || 0;
+  if (duration && pendingSeekPosition >= Math.max(0, duration - 2)) {
+    pendingSeekPosition = 0; S.sessionPosition = 0; return;
+  }
+  try { audio.currentTime = pendingSeekPosition; } catch { return; }
+  S.sessionPosition = pendingSeekPosition;
+  pendingSeekPosition = 0;
+}
+audio.addEventListener("loadedmetadata", applyPendingSeek);
+audio.addEventListener("canplay", () => { applyPendingSeek(); streamRetryAttempt = 0; });
+audio.addEventListener("playing", () => { streamRetryAttempt = 0; updatePlaybackButtons(); });
+audio.addEventListener("pause", () => { saveSession(); updatePlaybackButtons(); });
+audio.addEventListener("seeked", () => { S.sessionPosition = audio.currentTime || 0; saveSession(); });
 async function loadAndPlay(track, opts = {}) {
+  const generation = ++playbackGeneration;
   let sourceKind = "";
+  let localObjectUrl = null;
+  const stale = () => !isPlaybackCurrent(generation, track);
+  intendedPlaying = opts.autoplay !== false;
+  if (streamRetryTimer) { clearTimeout(streamRetryTimer); streamRetryTimer = null; }
+  streamRetryAttempt = 0;
   try {
-    if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
     // Reconciliar antes de reproducir: marcada no significa completa.
     const local = await reconcileTrackDownload(track);
+    if (stale()) return { stale: true };
+    let src = "";
     if (local.kind === "blob" && local.blob) {
-      objectUrl = URL.createObjectURL(local.blob); audio.src = objectUrl; sourceKind = "blob";
+      localObjectUrl = URL.createObjectURL(local.blob); src = localObjectUrl; sourceKind = "blob";
     } else if (local.kind === "opaque" || local.kind === "opaque-unverified") {
       await ensureServiceWorker();
-      audio.src = offlineAudioUrl(track.id); sourceKind = "opaque";
+      if (stale()) return { stale: true };
+      src = offlineAudioUrl(track.id); sourceKind = "opaque";
     } else if (track.source === "telegram" && track.fileId) {
       if (!navigator.onLine) {
         toast(S.opaqueCached.has(tid(track)) || local.cachePresent
-          ? "La copia sin conexión no quedó completa, conéctate y vuelve a descargarla."
+          ? "La copia opaca se conserva, pero Safari no la sirvió sin conexión. Conéctate y vuelve a descargarla con tu relay."
           : "Esta canción no está descargada y no hay conexión.");
-        return;
+        intendedPlaying = false;
+        return { ok: false, offline: true };
       }
-      audio.src = await tgFileUrl(track.fileId); sourceKind = "stream";
-    } else { toast("No hay audio para esta canción."); return; }
+      src = await tgFileUrl(track.fileId); sourceKind = "stream";
+      if (stale()) return { stale: true };
+    } else { toast("No hay audio para esta canción."); intendedPlaying = false; return { ok: false }; }
+    if (stale()) {
+      if (localObjectUrl) URL.revokeObjectURL(localObjectUrl);
+      return { stale: true };
+    }
+    if (objectUrl && objectUrl !== localObjectUrl) URL.revokeObjectURL(objectUrl);
+    objectUrl = localObjectUrl;
+    audio.src = src;
     currentSourceKind = sourceKind; currentSourceTrackId = tid(track);
+    currentSourceGeneration = generation;
+    pendingSeekPosition = Math.max(0, Number(opts.position) || 0);
+    S.sessionPosition = pendingSeekPosition;
+    applyPendingSeek();
     if (opts.autoplay === false) {
-      audio.pause(); updateMediaSession(track); preloadNext(); return;
+      audio.pause(); intendedPlaying = false;
+      updateMediaSession(track); preloadNext(); saveSession();
+      return { ok: true, paused: true, sourceKind };
     }
     await audio.play();
-    track.playCount = (track.playCount || 0) + 1; track.lastPlayedAt = Date.now();
-    await putOf("tracks", track);
-    updateMediaSession(track);
-    preloadNext(); cacheInBackground(track);
-  } catch (e) {
-    if (e.name === "AbortError") return;
-    if (sourceKind === "opaque") {
-      // No borrar una opaca verificada por un fallo de reproducción: puede
-      // ser Safari/Range. Queda marcada rota en memoria para rehacerla
-      // online; si Safari la soltó, refresh la detecta como perdida.
-      S.opaqueBroken.add(tid(track));
-      await refreshDownloaded().catch(() => {});
-      updateDownloadBadges();
-      if (navigator.onLine && track.source === "telegram" && track.fileId) {
-        try {
-          audio.src = await tgFileUrl(track.fileId);
-          currentSourceKind = "stream"; currentSourceTrackId = tid(track);
-          await audio.play(); updateMediaSession(track); return;
-        } catch {}
-      }
-      await savePlaybackDiagnostic(track, sourceKind, e).catch(() => {});
-      toast("Safari no sirvió esta copia opaca sin conexión. Con tu relay propio queda legible y fiable; diagnóstico en Ajustes.");
-      return;
+    if (stale()) return { stale: true };
+    if (!opts.restored) {
+      track.playCount = (track.playCount || 0) + 1; track.lastPlayedAt = Date.now();
+      await putOf("tracks", track);
+      if (stale()) return { stale: true };
     }
-    await savePlaybackDiagnostic(track, sourceKind, e).catch(() => {});
-    toast("No se pudo reproducir. " + L.downloadErrorInfo(e).message);
+    updateMediaSession(track);
+    preloadNext(); cacheInBackground(track); saveSession();
+    return { ok: true, sourceKind };
+  } catch (e) {
+    if (stale() || (e && e.name === "AbortError" && generation !== playbackGeneration))
+      return { stale: true };
+    if (localObjectUrl && objectUrl !== localObjectUrl) URL.revokeObjectURL(localObjectUrl);
+    return handlePlaybackFailure(track, sourceKind, e, generation);
   }
+}
+async function handlePlaybackFailure(track, sourceKind, err, generation) {
+  if (!isPlaybackCurrent(generation, track)) return { stale: true };
+  const key = generation + ":" + tid(track) + ":" + sourceKind + ":" + streamRetryAttempt;
+  if (handlingPlaybackErrorKey === key) return { ok: false, duplicate: true };
+  handlingPlaybackErrorKey = key;
+  await savePlaybackDiagnostic(track, sourceKind, err).catch(() => {});
+  if (!isPlaybackCurrent(generation, track)) return { stale: true };
+  if (sourceKind === "opaque" || sourceKind === "blob") {
+    // Un fallo transitorio jamás borra una descarga verificada.
+    if (sourceKind === "opaque") S.opaqueBroken.add(tid(track));
+    updateDownloadBadges();
+    const action = L.opaquePlaybackErrorAction({
+      online: navigator.onLine, hasTelegramFile: track.source === "telegram" && !!track.fileId });
+    if (action.retryStream) {
+      try {
+        const at = audio.currentTime || S.sessionPosition || 0;
+        const url = await tgFileUrl(track.fileId);
+        if (!isPlaybackCurrent(generation, track)) return { stale: true };
+        audio.src = url; currentSourceKind = "stream";
+        currentSourceTrackId = tid(track); currentSourceGeneration = generation;
+        pendingSeekPosition = at; applyPendingSeek();
+        if (intendedPlaying) await audio.play();
+        if (!isPlaybackCurrent(generation, track)) return { stale: true };
+        updateMediaSession(track);
+        toast(action.message);
+        return { ok: true, recovered: "stream", keptDownload: true };
+      } catch {}
+    }
+    intendedPlaying = false;
+    toast(action.message + " Diagnóstico en Ajustes.");
+    updatePlaybackButtons();
+    return { ok: false, keptDownload: true };
+  }
+  if (sourceKind === "stream") {
+    const decision = L.streamRetryDecision({
+      attempt: streamRetryAttempt, online: navigator.onLine, sourceKind });
+    if (decision.retry && intendedPlaying) {
+      streamRetryAttempt = decision.attempt;
+      toast(decision.message + " Intento " + decision.attempt + " de 3.");
+      streamRetryTimer = setTimeout(async () => {
+        streamRetryTimer = null;
+        if (!isPlaybackCurrent(generation, track) || !intendedPlaying) return;
+        try {
+          const at = audio.currentTime || S.sessionPosition || 0;
+          const url = await tgFileUrl(track.fileId);
+          if (!isPlaybackCurrent(generation, track)) return;
+          audio.src = url; currentSourceKind = "stream";
+          currentSourceTrackId = tid(track); currentSourceGeneration = generation;
+          pendingSeekPosition = at; applyPendingSeek();
+          await audio.play();
+          if (isPlaybackCurrent(generation, track)) updateMediaSession(track);
+        } catch (e2) {
+          if (isPlaybackCurrent(generation, track))
+            handlePlaybackFailure(track, "stream", e2, generation);
+        }
+      }, decision.delayMs);
+      return { ok: false, retrying: true, attempt: decision.attempt };
+    }
+    intendedPlaying = false;
+    toast(decision.message + " Diagnóstico en Ajustes.");
+    updatePlaybackButtons();
+    return { ok: false, retrying: false };
+  }
+  intendedPlaying = false;
+  toast("No se pudo reproducir. " + L.downloadErrorInfo(err).message +
+    " Revisa la conexión o sincroniza de nuevo.");
+  updatePlaybackButtons();
+  return { ok: false };
+}
+async function togglePlayback() {
+  const track = current();
+  if (!track) return;
+  if (!audio.paused) {
+    intendedPlaying = false; audio.pause(); saveSession(); updatePlaybackButtons(); return;
+  }
+  intendedPlaying = true;
+  if (!audio.src || currentSourceTrackId !== tid(track)) {
+    await loadAndPlay(track, { position: S.sessionPosition || 0 });
+  } else {
+    try { await audio.play(); }
+    catch (e) {
+      // Fuente restaurada caducada: recargar una vez desde el origen correcto.
+      await loadAndPlay(track, { position: audio.currentTime || S.sessionPosition || 0 });
+    }
+  }
+  updatePlaybackButtons();
 }
 /* Descargas: UNA cada vez y deduplicadas. Antes, al reproducir se lanzaba
    la caché automática de la canción + la precarga de la siguiente + la cola
@@ -1862,8 +2086,9 @@ async function loadAndPlay(track, opts = {}) {
    "Load failed". Ahora todo pasa por la misma puerta, con reintentos,
    enlace de Telegram renovado en cada intento y error en español. */
 let explicitDownloadActive = false;
-const downloadInFlight = new Map(); // id -> Promise (dedupe total)
-let downloadChain = Promise.resolve();
+const downloadInFlight = new Map(); // id -> job (dedupe total)
+const downloadPending = [];
+let activeDownloadJob = null, downloadJobSeq = 0;
 function setDownloadState(track, pct, label) {
   if (pct == null) S.downloading.delete(tid(track));
   else S.downloading.set(tid(track), { pct, label: label || "" });
@@ -1921,23 +2146,36 @@ async function testRelay(rawUrl) {
 let migratingOpaque = false;
 async function migrateOpaqueToReadable(reason) {
   const proxy = L.validProxyUrl(S.settings && S.settings.proxyUrl);
-  if (!proxy || !navigator.onLine || migratingOpaque) return 0;
+  if (!proxy || !navigator.onLine || migratingOpaque) return { readable: 0, pending: 0 };
   await refreshDownloaded().catch(() => {});
   const ids = [...new Set([...(S.downloadedOpaque || []), ...(S.lostOpaqueDownloads || [])])]
     .map(tid).filter((id) => trackById(id));
-  if (!ids.length) return 0;
-  migratingOpaque = true; let done = 0;
+  if (!ids.length) return { readable: 0, pending: 0 };
+  migratingOpaque = true; let readable = 0, pending = 0;
   try {
     toast("Relay activo: pasando " + ids.length + " descarga(s) opaca(s) a legibles…");
     for (const id of ids) {
       const track = trackById(id); if (!track) continue;
-      try { await downloadTrack(track, true, { forceReadable: true }); done++; } catch {}
+      try {
+        const result = await downloadTrack(track, true,
+          { forceReadable: true, priority: "normal" });
+        // Honesto: una caída a opaca NO cuenta como legible. Con
+        // forceReadable ni siquiera se intenta: la opaca anterior se queda.
+        if (result && result.readable && !S.downloadedOpaque.has(id)) readable++;
+        else pending++;
+      } catch { pending++; }
     }
     await refreshDownloaded().catch(() => {});
-    if (done) toast("Descargas legibles listas: " + done + ". Ya no dependen de la caché opaca.");
+    if (readable && !pending)
+      toast("Descargas legibles listas: " + readable + ". Ya no dependen de la caché opaca.");
+    else if (readable)
+      toast("Legibles: " + readable + ". Siguen opacas o pendientes: " + pending +
+        "; no se han borrado. Revisa el relay y reinténtalo.");
+    else
+      toast("No se pudo pasar ninguna a legible; las copias opacas se conservan. Revisa el relay en Ajustes.");
     updateDownloadBadges();
   } finally { migratingOpaque = false; }
-  return done;
+  return { readable, pending };
 }
 /* Descarga por trozos de 512 KB guardados en IndexedDB (part:<id>:<n>).
    El archivo entero de 11 MB se cortaba en Safari ("Load failed") aunque el
@@ -1972,7 +2210,7 @@ async function clearDownloadParts(track) {
   await kvDel("download:" + tid(track)).catch(() => {});
   return cleared;
 }
-function xhrArrayBuffer(url, range) {
+function xhrArrayBuffer(url, range, job) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("GET", url, true);
@@ -1984,11 +2222,14 @@ function xhrArrayBuffer(url, range) {
       contentRange: xhr.getResponseHeader("content-range") || "",
       contentType: xhr.getResponseHeader("content-type") || "" });
     xhr.onerror = () => reject(new TypeError("Load failed"));
-    xhr.ontimeout = () => { const e = new Error("timed out"); e.name = "AbortError"; reject(e); };
+    xhr.ontimeout = () => { const e = new Error("timeout: XHR no respondió"); e.name = "AbortError"; e.code = "timeout"; reject(e); };
+    xhr.onabort = () => { const e = new Error("cancelled: descarga automática cedió a una manual");
+      e.code = "cancelled"; e.cancelled = true; reject(e); };
+    if (job && job.controllers) job.controllers.add(xhr);
     xhr.send();
   });
 }
-async function downloadAudioChunked(track, onProgress, stage) {
+async function downloadAudioChunked(track, onProgress, stage, job) {
   stage.name = "getFile";
   let info = await tgFileInfo(track.fileId);
   let url = info.url;
@@ -1998,39 +2239,78 @@ async function downloadAudioChunked(track, onProgress, stage) {
   const existing = await loadDownloadParts(track, total);
   await kvSet("download:" + track.id, { total, chunkSize: L.DOWNLOAD_CHUNK_BYTES, at: Date.now() }).catch(() => {});
   const renew = async () => { info = await tgFileInfo(track.fileId); url = info.url; };
-  const fetchWithTimeout = async (init) => {
+  const cancelledError = () => {
+    const e = new Error("cancelled: descarga automática cedió a una manual");
+    e.code = "cancelled"; e.cancelled = true; return e;
+  };
+  const checkCancelled = () => { if (job && job.cancelled) throw cancelledError(); };
+  // El timeout cubre cabeceras Y cuerpo: antes se limpiaba al llegar las
+  // cabeceras y un cuerpo colgado bloqueaba toda la cadena de descargas.
+  const fetchWithBodyTimeout = async (init, timeoutMs) => {
+    checkCancelled();
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 90000);
+    if (job && job.controllers) job.controllers.add(ctrl);
+    let timer = setTimeout(() => ctrl.abort(), timeoutMs || 60000);
+    const finish = () => { clearTimeout(timer); timer = null;
+      if (job && job.controllers) job.controllers.delete(ctrl); };
+    const touch = (ms) => { clearTimeout(timer);
+      timer = setTimeout(() => ctrl.abort(), ms || 45000); };
     try {
-      return await fetch(url, { ...init, signal: ctrl.signal, cache: "no-store",
+      const response = await fetch(url, { ...init, signal: ctrl.signal, cache: "no-store",
         credentials: "omit", referrerPolicy: "no-referrer" });
-    } finally { clearTimeout(timer); }
+      return { response, finish, touch, abort: () => ctrl.abort() };
+    } catch (e) {
+      finish();
+      if (job && job.cancelled) throw cancelledError();
+      if (e && e.name === "AbortError") {
+        const err = new Error("timeout: el cuerpo de la canción no respondió");
+        err.name = "AbortError"; err.code = "timeout"; throw err;
+      }
+      throw e;
+    }
+  };
+  const readArrayBufferWithTimeout = async (wrapped) => {
+    try {
+      wrapped.touch(60000);
+      return await wrapped.response.arrayBuffer();
+    } catch (e) {
+      if (job && job.cancelled) throw cancelledError();
+      if (e && e.name === "AbortError") {
+        const err = new Error("timeout: el cuerpo de la canción se quedó colgado");
+        err.name = "AbortError"; err.code = "timeout"; throw err;
+      }
+      throw e;
+    } finally { wrapped.finish(); }
   };
   const requestPart = async ({ start, end, method }) => {
     const range = "bytes=" + start + "-" + end;
     for (let renewTry = 0; renewTry < 2; renewTry++) {
       if (method === "range-xhr") {
-        const res = await xhrArrayBuffer(url, range);
+        const res = await xhrArrayBuffer(url, range, job);
         if ((res.status === 401 || res.status === 404) && renewTry === 0) { await renew(); continue; }
         stage.mime = (res.contentType || stage.mime || track.mime || "audio/mpeg").split(";")[0];
         return res;
       }
-      const r = await fetchWithTimeout({ headers: { Range: range } });
+      const wrapped = await fetchWithBodyTimeout({ headers: { Range: range } }, 60000);
+      const r = wrapped.response;
       if ((r.status === 401 || r.status === 404) && renewTry === 0) {
         try { if (r.body) await r.body.cancel(); } catch {}
-        await renew(); continue;
+        wrapped.finish(); await renew(); continue;
       }
       const contentType = r.headers.get("content-type") || "";
       stage.mime = (contentType || stage.mime || track.mime || "audio/mpeg").split(";")[0];
       if (r.status === 206) {
-        return { status: 206, bytes: new Uint8Array(await r.arrayBuffer()),
+        return { status: 206, bytes: new Uint8Array(await readArrayBufferWithTimeout(wrapped)),
           contentRange: r.headers.get("content-range") || "", contentType };
       }
       if (r.status === 200) {
         // Range ignorado: no arrayBuffer entero; se trocea en streaming.
-        return { status: 200, response: r, contentRange: r.headers.get("content-range") || "", contentType };
+        // wrapped sigue vivo hasta que consumeWhole termine el cuerpo.
+        return { status: 200, response: r, wrapped,
+          contentRange: r.headers.get("content-range") || "", contentType };
       }
       try { if (r.body) await r.body.cancel(); } catch {}
+      wrapped.finish();
       return { status: r.status, bytes: new Uint8Array(0), contentRange: "", contentType };
     }
     throw new Error("HTTP 404");
@@ -2038,27 +2318,31 @@ async function downloadAudioChunked(track, onProgress, stage) {
   const fetchWhole = async ({ method }) => {
     for (let renewTry = 0; renewTry < 2; renewTry++) {
       if (method === "plain-xhr") {
-        const res = await xhrArrayBuffer(url, null);
+        const res = await xhrArrayBuffer(url, null, job);
         if ((res.status === 401 || res.status === 404) && renewTry === 0) { await renew(); continue; }
         stage.mime = (res.contentType || stage.mime || track.mime || "audio/mpeg").split(";")[0];
         return res;
       }
-      const r = await fetchWithTimeout({});
+      const wrapped = await fetchWithBodyTimeout({}, 60000);
+      const r = wrapped.response;
       if ((r.status === 401 || r.status === 404) && renewTry === 0) {
         try { if (r.body) await r.body.cancel(); } catch {}
-        await renew(); continue;
+        wrapped.finish(); await renew(); continue;
       }
       const contentType = r.headers.get("content-type") || "";
       stage.mime = (contentType || stage.mime || track.mime || "audio/mpeg").split(";")[0];
-      return { status: r.status, response: r, contentType };
+      return { status: r.status, response: r, wrapped, contentType };
     }
     throw new Error("HTTP 404");
   };
-  const consumeWhole = async ({ response, plan, done, savePart }) => {
+  const consumeWhole = async ({ response, wrapped, plan, done, savePart, shouldCancel, isActive }) => {
     if (!response) throw new Error("incompleta: sin cuerpo");
     if (!response.body || !response.body.getReader) {
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      const bytes = new Uint8Array(wrapped
+        ? await readArrayBufferWithTimeout(wrapped)
+        : await response.arrayBuffer());
       for (const chunk of plan) {
+        if (shouldCancel && shouldCancel()) throw cancelledError();
         if (!done.has(chunk.index)) await savePart(chunk, bytes.subarray(chunk.start, chunk.end + 1));
       }
       return;
@@ -2087,9 +2371,36 @@ async function downloadAudioChunked(track, onProgress, stage) {
         await savePart(chunk, buffer.subarray(offset, offset + chunk.length));
       }
     };
+    const readWithInactivityTimeout = async () => {
+      if (wrapped) wrapped.touch(45000);
+      let timer = null;
+      try {
+        return await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const e = new Error("timeout: el cuerpo de la canción se quedó colgado");
+              e.name = "AbortError"; e.code = "timeout"; reject(e);
+            }, 45000);
+          }),
+        ]);
+      } catch (e) {
+        try { await reader.cancel(); } catch {}
+        if (wrapped) wrapped.abort();
+        if ((job && job.cancelled) || (shouldCancel && shouldCancel()))
+          throw cancelledError();
+        throw e;
+      } finally { if (timer) clearTimeout(timer); }
+    };
     try {
       for (;;) {
-        const part = await reader.read();
+        if ((job && job.cancelled) || (shouldCancel && shouldCancel()) ||
+            (isActive && !isActive())) {
+          try { await reader.cancel(); } catch {}
+          if (wrapped) wrapped.abort();
+          throw cancelledError();
+        }
+        const part = await readWithInactivityTimeout();
         if (part.done) break;
         const value = part.value;
         if (!buffer.length) bufferStart = streamPos;
@@ -2103,8 +2414,10 @@ async function downloadAudioChunked(track, onProgress, stage) {
       }
     } catch (e) {
       e.receivedBytes = streamPos;
+      if (wrapped) wrapped.finish();
       throw e;
     }
+    if (wrapped) wrapped.finish();
     await flush();
     if (done.size !== plan.length) {
       const e = new Error("incompleta: el cuerpo entero se cortó");
@@ -2119,6 +2432,8 @@ async function downloadAudioChunked(track, onProgress, stage) {
       await blobSet(partKey(track.id, index), new Blob([bytes], { type: stage.mime || track.mime || "audio/mpeg" }));
     },
     requestPart, fetchWhole, consumeWhole,
+    operationTimeoutMs: 90000,
+    shouldCancel: () => !!(job && job.cancelled),
     onProgress: (d) => {
       Object.assign(stage, { method: d.method, chunk: d.chunk, attempt: d.attempt,
         status: d.status, contentRange: d.contentRange, contentType: d.contentType,
@@ -2193,6 +2508,12 @@ async function downloadTrackInner(track, silent, opts) {
     storageQuota: stage.storageQuota, cachePresentAfterRefresh: stage.cachePresentAfterRefresh,
   });
   const fail = async (e) => {
+    if (e && e.cancelled) {
+      setDownloadState(track, null);
+      const err = new Error("Descarga automática pausada para dar paso a la manual.");
+      err.code = "cancelled"; err.cancelled = true; err.kind = "cancelled";
+      return err;
+    }
     const info = L.downloadErrorInfo(e);
     const isOpaqueVerify = stage.name === "verificación-opaca" || e.stage === "verificación-opaca";
     const message = isOpaqueVerify
@@ -2207,13 +2528,25 @@ async function downloadTrackInner(track, silent, opts) {
     err.kind = isOpaqueVerify ? "opaque-verify" : info.kind; err.stage = stage.name;
     return err;
   };
-  const finishOk = async (result, code) => {
+  const finishOk = async (result, code, kind) => {
     setDownloadState(track, null);
+    // Caché automática = expulsable; descarga manual = fijada por Keiri.
+    if (kind === "blob") {
+      if (opts && opts.autoCache) {
+        track.autoCached = true; track.autoCachedAt = Date.now();
+        await putOf("tracks", track).catch(() => {});
+      } else if (!silent || (opts && opts.manual)) {
+        if (track.autoCached) {
+          track.autoCached = false; track.autoCachedAt = 0;
+          await putOf("tracks", track).catch(() => {});
+        }
+      }
+    }
     await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: stage.name,
       result, code, ...diagnosticFields() });
     if (!silent) toast("Descargada para sin conexión: " + track.title);
     updateDownloadBadges(); finishDownloadExtras(track);
-    return true;
+    return { ok: true, kind: kind || code, readable: kind === "blob" };
   };
   const saveOpaqueOnce = async (info, resultText) => {
     if (opaqueAttempted) throw new Error("opaque-cache: ya se intentó una vez");
@@ -2227,7 +2560,8 @@ async function downloadTrackInner(track, silent, opts) {
     stage.name = "verificación-opaca"; stage.method = "opaque-cache";
     stage.cachePresent = true; stage.cachePresentAfterRefresh = true;
     return finishOk(resultText + " vía " + checked.via +
-      "; verificada con duración " + (Math.round(checked.duration * 10) / 10) + " s", "ok-opaque");
+      "; verificada con duración " + (Math.round(checked.duration * 10) / 10) + " s",
+      "ok-opaque", "opaque");
   };
 
   try {
@@ -2242,9 +2576,9 @@ async function downloadTrackInner(track, silent, opts) {
       stage.method = local.kind === "opaque" ? "opaque-cache" : "caché local";
       stage.bytes = local.blob ? local.blob.size : "";
       stage.opaqueDuration = local.kind === "opaque" ? Math.round(local.duration * 10) / 10 : "";
-      return finishOk("ya estaba guardada y verificada; marcada descargada sin red", "cache-hit");
+      return finishOk("ya estaba guardada y verificada; marcada descargada sin red", "cache-hit", local.kind);
     }
-    if (track.source !== "telegram" || !track.fileId) return false;
+    if (track.source !== "telegram" || !track.fileId) return { ok: false, kind: null, readable: false };
     if (!navigator.onLine) throw new Error("Sin conexión: la descarga espera a que vuelva la red.");
 
     stage.name = "getFile";
@@ -2255,13 +2589,16 @@ async function downloadTrackInner(track, silent, opts) {
     setDownloadState(track, 0, "Comprobando descarga…");
     const readable = proxy ? true : await probeCorsChunk(track, info);
     if (!readable) {
+      if (opts && opts.forceReadable)
+        throw new Error("incompleta: sin relay legible no se sustituye la copia opaca");
       return await saveOpaqueOnce(info,
         "guardada opaca y verificada (Telegram no deja leer bytes por CORS)");
     }
 
     stage.name = "descarga por trozos";
     const blob = await downloadAudioChunked(track, (pct, d) =>
-      setDownloadState(track, pct, "Descargando " + pct + "% · trozo " + (d && d.chunk || "")), stage);
+      setDownloadState(track, pct, "Descargando " + pct + "% · trozo " + (d && d.chunk || "")),
+      stage, opts && opts.job);
     stage.name = "guardado";
     await blobSet("audio:" + track.id, blob);
     const saved = await blobGet("audio:" + track.id).catch(() => null);
@@ -2277,13 +2614,14 @@ async function downloadTrackInner(track, silent, opts) {
     S.downloaded.add(tid(track));
     if (proxy) { await deleteOpaqueAudio(track.id).catch(() => {}); S.downloadedOpaque.delete(tid(track)); }
     return finishOk(proxy ? "descargada legible vía tu relay propio, verificada por bytes y guardada offline"
-      : "descargada legible por trozos y verificada", "ok");
+      : "descargada legible por trozos y verificada", "ok", "blob");
   } catch (e) {
     // Arreglo 6: CUALQUIER fallo del camino legible/por trozos con red
     // (network, incompleta, falta el trozo, ensamblado, verificación o
     // guardado) cae a opaca verificada una vez. Nunca "faltó un trozo"
     // como resultado final si la opaca puede guardar la canción.
-    if (!opaqueAttempted && L.shouldFallbackToOpaque(e, stage.name, navigator.onLine)) {
+    if (!opaqueAttempted && !(opts && opts.forceReadable) && !(e && e.cancelled) &&
+        L.shouldFallbackToOpaque(e, stage.name, navigator.onLine)) {
       try {
         await blobDel("audio:" + track.id).catch(() => {});
         S.downloaded.delete(tid(track));
@@ -2297,31 +2635,118 @@ async function downloadTrackInner(track, silent, opts) {
     throw await fail(e);
   }
 }
-function downloadTrack(track, silent, opts) {
-  if (!track) return Promise.resolve(false);
-  if (downloadInFlight.has(tid(track))) return downloadInFlight.get(tid(track));
-  const job = downloadChain.then(async () => {
-    const wasExplicit = !silent;
-    if (wasExplicit) explicitDownloadActive = true;
-    try { return await downloadTrackInner(track, silent, opts); }
+function downloadPriority(silent, opts) {
+  if (opts && opts.priority) return opts.priority;
+  if (!silent || (opts && opts.manual)) return "manual";
+  if (opts && opts.autoCache) return "auto";
+  return "normal";
+}
+const DOWNLOAD_PRIORITY = { manual: 3, normal: 2, auto: 1 };
+function pumpDownloadQueue() {
+  if (activeDownloadJob || !downloadPending.length) {
+    explicitDownloadActive = !!(activeDownloadJob &&
+      activeDownloadJob.priority === "manual");
+    return;
+  }
+  downloadPending.sort((a, b) =>
+    (DOWNLOAD_PRIORITY[b.priority] - DOWNLOAD_PRIORITY[a.priority]) || (a.seq - b.seq));
+  const job = downloadPending.shift();
+  activeDownloadJob = job; job.state = "active";
+  explicitDownloadActive = job.priority === "manual";
+  (async () => {
+    try {
+      const result = await downloadTrackInner(job.track, job.silent,
+        { ...(job.opts || {}), job });
+      job.resolve(result);
+    } catch (e) { job.reject(e); }
     finally {
-      if (wasExplicit) explicitDownloadActive = false;
+      downloadInFlight.delete(tid(job.track));
+      if (activeDownloadJob === job) activeDownloadJob = null;
+      explicitDownloadActive = false;
       setTimeout(() => pumpArtwork(), 0);
+      pumpDownloadQueue();
     }
+  })();
+}
+function downloadTrack(track, silent, opts) {
+  if (!track) return Promise.resolve({ ok: false, kind: null, readable: false });
+  const id = tid(track), priority = downloadPriority(silent, opts);
+  const existing = downloadInFlight.get(id);
+  if (existing) {
+    // La misma canción pedida a mano sube de prioridad y deja de ser
+    // caché expulsable, sin lanzar una segunda descarga.
+    if (DOWNLOAD_PRIORITY[priority] > DOWNLOAD_PRIORITY[existing.priority]) {
+      existing.priority = priority; existing.silent = silent;
+      existing.opts = { ...(existing.opts || {}), ...(opts || {}),
+        autoCache: priority === "auto" };
+    }
+    return existing.promise;
+  }
+  const job = {
+    track, silent, opts: opts || {}, priority, seq: ++downloadJobSeq,
+    state: "pending", cancelled: false, controllers: new Set(),
+    promise: null, resolve: null, reject: null,
+  };
+  job.promise = new Promise((resolve, reject) => {
+    job.resolve = resolve; job.reject = reject;
   });
-  // La cadena sigue aunque esta falle: una descarga mala no bloquea las demás.
-  downloadChain = job.catch(() => {});
-  downloadInFlight.set(tid(track), job);
-  job.catch(() => {}).finally(() => downloadInFlight.delete(tid(track)));
-  return job;
+  downloadInFlight.set(id, job);
+  downloadPending.push(job);
+  if (priority === "manual" && activeDownloadJob &&
+      activeDownloadJob.priority === "auto") {
+    // Prioridad real: la automática cede (los trozos guardados se reanudan
+    // luego) y la manual entra en cuanto el fetch abortado se suelta.
+    activeDownloadJob.cancelled = true;
+    for (const controller of [...activeDownloadJob.controllers]) {
+      try {
+        if (controller && typeof controller.abort === "function") controller.abort();
+      } catch {}
+    }
+    toast("Descarga manual primero: la caché automática se pausa y se reanudará luego.");
+  }
+  pumpDownloadQueue();
+  return job.promise;
+}
+function autoCacheEntries() {
+  return S.tracks.filter((t) => t.autoCached && S.downloaded.has(tid(t)) &&
+    !S.downloadedOpaque.has(tid(t)))
+    .map((t) => ({ id: tid(t), size: t.size || 0, autoCached: true,
+      autoCachedAt: t.autoCachedAt || 0, lastPlayedAt: t.lastPlayedAt || 0 }));
+}
+async function enforceAutoCacheLimit(incomingTrack) {
+  const settings = L.sanitizeAutoCacheSettings(S.settings);
+  if (!settings.autoCache) return false;
+  const limitBytes = settings.autoCacheLimitMb * 1024 * 1024;
+  const protectedIds = [tid(incomingTrack)];
+  const cur = current(); if (cur) protectedIds.push(tid(cur));
+  const next = peekNextIndex(false);
+  if (next != null && S.queue[next]) protectedIds.push(tid(S.queue[next]));
+  const evict = L.selectAutoCacheEvictions(autoCacheEntries(), limitBytes,
+    incomingTrack.size || 0, protectedIds);
+  if (evict == null) return false; // ni expulsando las antiguas cabe
+  for (const id of evict) {
+    const old = trackById(id);
+    if (!old) continue;
+    await removeDownload(old, { silent: true }).catch(() => {});
+    old.autoCached = false; old.autoCachedAt = 0;
+    await putOf("tracks", old).catch(() => {});
+  }
+  if (evict.length) updateDownloadBadges();
+  return true;
 }
 async function cacheInBackground(track) {
-  // Oportunista y en la misma cola: jamás compite con una descarga pedida.
+  // Oportunista, con ajuste y límite: jamás compite con una descarga pedida.
+  const settings = L.sanitizeAutoCacheSettings(S.settings);
+  if (!settings.autoCache) return;
   if (track.source !== "telegram" || !navigator.onLine) return;
   if (!L.validProxyUrl(S.settings && S.settings.proxyUrl)) return; // opaca solo si la pides
   if (S.downloaded.has(tid(track)) && !S.downloadedOpaque.has(tid(track))) return;
-  if (explicitDownloadActive || downloadInFlight.size) return;
-  try { await downloadTrack(track, true, { forceReadable: true }); } catch { /* la caché es oportunista */ }
+  if ([...downloadInFlight.values()].some((job) => job.priority === "manual")) return;
+  if (!(await enforceAutoCacheLimit(track))) return;
+  try {
+    await downloadTrack(track, true,
+      { forceReadable: true, autoCache: true, priority: "auto" });
+  } catch { /* la caché es oportunista; manual puede haberla pausado */ }
 }
 async function downloadMany(ids, label) {
   await refreshDownloaded().catch(() => {});
@@ -2330,7 +2755,9 @@ async function downloadMany(ids, label) {
   let done = 0, failed = 0; let firstError = "";
   toast(`Descargando ${label}: 0/${list.length}…`);
   for (const t of list) {
-    try { await downloadTrack(t, true); done++; }
+    try {
+      await downloadTrack(t, true, { manual: true, priority: "manual" }); done++;
+    }
     catch (e) { failed++; if (!firstError) firstError = e.message; }
     toast(`Descargando ${label}: ${done + failed}/${list.length}…`);
   }
@@ -2345,6 +2772,10 @@ async function removeDownload(track, opts) {
   await deleteOpaqueAudio(track.id);
   S.downloaded.delete(tid(track)); S.downloadedOpaque.delete(tid(track)); S.opaqueCached.delete(tid(track));
   delete S.opaqueVerified[tid(track)];
+  if (track.autoCached) {
+    track.autoCached = false; track.autoCachedAt = 0;
+    await putOf("tracks", track).catch(() => {});
+  }
   if (!o.silent) { toast("Descarga eliminada de este dispositivo."); updateDownloadBadges(); }
 }
 async function removeAllDownloads() {
@@ -2366,70 +2797,65 @@ async function removeAllDownloads() {
   updateDownloadBadges(); renderMainView();
 }
 function preloadNext() {
-  const next = nextIndex(false);
+  const next = peekNextIndex(false);
   if (next == null || next === S.qIndex) return;
   const t = trackById(S.queue[next]);
   if (t) enqueueArtwork(t, 1); // precargar audio entero competía con la descarga pedida
 }
-function nextIndex(manual) {
-  if (!S.queue.length) return null;
-  if (S.repeat === "one" && !manual) return S.qIndex;
-  if (S.shuffle && S.queue.length > 1) {
-    let i; do { i = Math.floor(Math.random() * S.queue.length); } while (i === S.qIndex);
-    return i;
-  }
-  if (S.qIndex + 1 < S.queue.length) return S.qIndex + 1;
-  return S.repeat === "all" ? 0 : null;
-}
+function nextIndex(manual) { return peekNextIndex(manual); }
 async function step(dir) {
-  if (dir < 0 && audio.currentTime > 3) { audio.currentTime = 0; return; }
-  const i = dir > 0 ? nextIndex(true) : (S.qIndex > 0 ? S.qIndex - 1 : null);
-  if (i == null) { audio.pause(); return; }
-  S.qIndex = i;
+  if (dir < 0 && audio.currentTime > 3) {
+    audio.currentTime = 0; S.sessionPosition = 0; saveSession(); return;
+  }
+  let i = null;
+  if (dir > 0) i = advanceNextIndex(true);
+  else if (S.shuffle) {
+    const previous = L.previousShuffle(S);
+    S.shuffleBag = previous.shuffleBag; S.shuffleHistory = previous.shuffleHistory;
+    i = previous.index;
+    if (i == null && S.qIndex > 0) i = S.qIndex - 1;
+  } else if (S.qIndex > 0) i = S.qIndex - 1;
+  if (i == null) {
+    intendedPlaying = false; audio.pause(); saveSession(); updatePlaybackButtons(); return;
+  }
+  S.qIndex = i; S.sessionPosition = 0;
   const t = current(); if (t) await loadAndPlay(t);
   saveSession(); renderPlaybackChange();
 }
 audio.addEventListener("ended", async () => {
-  const i = nextIndex(false);
-  if (i == null) { updatePlaybackButtons(); return; }
-  S.qIndex = i; const t = current(); if (t) await loadAndPlay(t);
+  const i = advanceNextIndex(false);
+  if (i == null) {
+    intendedPlaying = false; S.sessionPosition = 0;
+    saveSession(); updatePlaybackButtons(); return;
+  }
+  S.qIndex = i; S.sessionPosition = 0;
+  const t = current(); if (t) await loadAndPlay(t);
   saveSession(); renderPlaybackChange();
 });
-audio.addEventListener("error", async () => {
-  { const t0 = current(); if (t0) savePlaybackDiagnostic(t0, currentSourceKind, audio.error || new Error("MediaError")).catch(() => {}); }
-  const t = current(); if (!t || handlingOpaqueError) return;
-  if (currentSourceKind === "opaque" && currentSourceTrackId === t.id) {
-    handlingOpaqueError = true;
-    try {
-      await deleteOpaqueAudio(t.id); await clearDownloadParts(t).catch(() => {});
-      updateDownloadBadges();
-      if (navigator.onLine && t.source === "telegram" && t.fileId) {
-        audio.src = await tgFileUrl(t.fileId);
-        currentSourceKind = "stream"; currentSourceTrackId = t.id;
-        await audio.play(); updateMediaSession(t);
-      } else {
-        toast("La copia sin conexión no quedó completa, conéctate y vuelve a descargarla.");
-      }
-    } catch {
-      toast("La copia sin conexión no quedó completa, conéctate y vuelve a descargarla.");
-    } finally { handlingOpaqueError = false; }
-    return;
-  }
-  if (t.source === "telegram" && navigator.onLine && currentSourceKind === "stream") {
-    // El enlace de Telegram caduca: se renueva una vez.
-    tgFileUrl(t.fileId).then((url) => { const at = audio.currentTime; audio.src = url; audio.currentTime = at; return audio.play(); })
-      .catch(() => toast("Error de audio. Prueba a sincronizar de nuevo."));
-  }
+audio.addEventListener("error", () => {
+  const t = current();
+  if (!t || currentSourceTrackId !== tid(t) ||
+      currentSourceGeneration !== playbackGeneration) return;
+  // La opaca verificada NO se borra aquí: handlePlaybackFailure la conserva,
+  // la marca rota en memoria y, si hay red, sigue por streaming.
+  handlePlaybackFailure(t, currentSourceKind,
+    audio.error || new Error("MediaError"), currentSourceGeneration).catch(() => {});
 });
+let sessionSaveTicks = 0;
 setInterval(() => {
   if (S.sleepUntil && Date.now() >= S.sleepUntil) {
-    S.sleepUntil = 0; audio.pause(); toast("Temporizador: música apagada. Buenas noches."); updatePlaybackButtons(); if (playerOpen) renderPlayerSlot();
+    S.sleepUntil = 0; intendedPlaying = false; audio.pause();
+    toast("Temporizador: música apagada. Buenas noches.");
+    updatePlaybackButtons(); if (playerOpen) renderPlayerSlot();
   }
   const bar = $("#mini-bar"), seek = $("#seek"), cur = $("#t-cur");
   if (bar && audio.duration) bar.style.width = (audio.currentTime / audio.duration * 100) + "%";
   if (seek && document.activeElement !== seek && audio.duration) seek.value = audio.currentTime;
   if (cur) cur.textContent = L.formatTime(audio.currentTime);
   highlightLyric();
+  if (current() && !audio.paused && ++sessionSaveTicks >= 10) {
+    sessionSaveTicks = 0; S.sessionPosition = audio.currentTime || 0; saveSession();
+  }
 }, 500);
 
 async function updateMediaSession(track) {
@@ -2440,15 +2866,28 @@ async function updateMediaSession(track) {
     artwork: art ? [{ src: art, sizes: "1200x1200" }] : [],
   });
   const set = (a, fn) => { try { navigator.mediaSession.setActionHandler(a, fn); } catch {} };
-  set("play", () => audio.play()); set("pause", () => audio.pause());
+  set("play", () => togglePlayback()); set("pause", () => togglePlayback());
   set("nexttrack", () => step(1)); set("previoustrack", () => step(-1));
   set("seekto", (d) => { if (d.seekTime != null) audio.currentTime = d.seekTime; });
   set("seekforward", (d) => { audio.currentTime += d.seekOffset || 10; });
   set("seekbackward", (d) => { audio.currentTime -= d.seekOffset || 10; });
 }
+function sessionSnapshot() {
+  const cur = current();
+  const position = cur && currentSourceTrackId === tid(cur)
+    ? (audio.currentTime || S.sessionPosition || 0)
+    : (S.sessionPosition || 0);
+  return {
+    queue: S.queue.map(tid), qIndex: S.qIndex,
+    currentId: cur ? tid(cur) : "", position,
+    shuffle: S.shuffle, repeat: S.repeat,
+    shuffleBag: [...S.shuffleBag], shuffleHistory: [...S.shuffleHistory],
+    updatedAt: Date.now(),
+  };
+}
 async function saveSession() {
-  await kvSet("session", { queue: S.queue, qIndex: S.qIndex, shuffle: S.shuffle,
-    repeat: S.repeat, position: audio.currentTime || 0 });
+  S.sessionPosition = sessionSnapshot().position;
+  await kvSet("session", sessionSnapshot()).catch(() => {});
 }
 
 /* ---------- Demo sin datos personales ---------- */
@@ -2918,6 +3357,21 @@ function viewSettings() {
         <span class="muted small">y texto secundario sobre negro</span></div></div>
     <div class="card"><h2>Descargas sin conexión</h2>
       <p class="muted small">${downloadedCount} canción(es) guardadas en este dispositivo. ${storageText}</p>
+      ${(() => {
+        const auto = L.sanitizeAutoCacheSettings(S.settings);
+        const entries = autoCacheEntries();
+        const bytes = entries.reduce((n, e) => n + e.size, 0);
+        return `<label class="small"><input type="checkbox" id="auto-cache" ${auto.autoCache ? "checked" : ""}>
+          Caché automática al escuchar (solo con tu relay)</label>
+        <label for="auto-cache-limit">Límite de caché automática</label>
+        <select id="auto-cache-limit" ${auto.autoCache ? "" : "disabled"}>
+          ${[100, 250, 500, 1000, 0].map((mb) =>
+            `<option value="${mb}" ${auto.autoCacheLimitMb === mb ? "selected" : ""}>${mb ? mb + " MB" : "Sin límite"}</option>`).join("")}
+        </select>
+        <p class="muted small">Automáticas ahora: ${entries.length} canción(es), ${L.formatBytes(bytes)}.
+        Al llegar al límite se expulsan primero las automáticas más antiguas sin escuchar.
+        Las que descargas tú a mano quedan fijadas y nunca se expulsan. Una descarga manual siempre va antes que la automática.</p>`;
+      })()}
       <button class="btn secondary" data-act="downloads-clear" ${downloadedCount ? "" : "disabled"}>Borrar solo las descargas</button>
       <p class="muted small">No borra biblioteca, listas, letras ni portadas. Podrás descargarlas otra vez desde Telegram.</p>
     </div>
@@ -2946,7 +3400,7 @@ function viewSettings() {
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></details></div>
     <div class="card"><h2>Copia de seguridad</h2>
-      <p class="muted small">Exporta biblioteca, favoritas, listas y ajustes. <strong>El token no va incluido</strong> salvo que lo pidas expresamente. Al importar, un relay o token que traiga la copia solo entra si lo confirmas aparte.</p>
+      <p class="muted small">Exporta biblioteca, favoritas, listas, letras, sesión/cola y ajustes. Los archivos de descarga no viajan en el JSON: la copia guarda sus ids para saber qué volver a bajar, sin marcar nada como descargado. <strong>El token no va incluido</strong> salvo que lo pidas expresamente. Al importar se fusiona con lo local —lo manual y tu sesión actual mandan— y un relay o token solo entra si lo confirmas aparte.</p>
       <label class="small"><input type="checkbox" id="export-token"> Incluir también el token (trátalo como una contraseña)</label>
       <div class="row row-mt">
         <button class="btn secondary" data-act="export">Exportar copia</button>
@@ -3192,7 +3646,7 @@ function seekToLyric(index) {
     try { navigator.mediaSession.setPositionState({
       duration: audio.duration || target, position: target, playbackRate: audio.playbackRate || 1 }); } catch {}
   }
-  if (!wasPaused && audio.paused) audio.play().catch(() => {});
+  if (!wasPaused && audio.paused) togglePlayback();
   saveSession();
 }
 function highlightLyric(force) {
@@ -3438,17 +3892,30 @@ async function connect() {
       : "No se pudo conectar: " + e.message);
   }
 }
+async function allLyricsForBackup() {
+  const keys = await tx("lyrics", "readonly", (st) => st.getAllKeys()).catch(() => []);
+  const rows = [];
+  for (const key of keys || []) {
+    const value = await tx("lyrics", "readonly", (st) => st.get(key)).catch(() => null);
+    if (value) rows.push({ trackId: tid(key), synced: value.synced || "",
+      plain: value.plain || "", missing: !!value.missing, at: value.at || 0 });
+  }
+  return rows;
+}
 async function exportBackup() {
   const includeToken = !!($("#export-token") && $("#export-token").checked);
   if (includeToken && !confirm("La copia incluirá tu token. Quien tenga ese archivo controla tu bot. ¿Seguro?")) return;
   const data = L.buildExport({ tracks: S.tracks, playlists: S.playlists,
-    artists: [...S.artists.values()], settings: S.settings, token: S.token }, includeToken);
+    artists: [...S.artists.values()], settings: S.settings, token: S.token,
+    session: sessionSnapshot(), lyrics: await allLyricsForBackup(),
+    downloadedIds: [...S.downloaded] }, includeToken);
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "musicp3-copia-" + new Date().toISOString().slice(0, 10) + ".json";
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-  toast(includeToken ? "Copia exportada CON token. Guárdala como una contraseña." : "Copia exportada sin token.");
+  toast(includeToken ? "Copia exportada CON token. Guárdala como una contraseña."
+    : "Copia completa exportada sin token.");
 }
 async function importBackup(file) {
   try {
@@ -3470,29 +3937,43 @@ async function importBackup(file) {
         "\n\n¿Importar también el token?");
     }
     const data = L.validateImport(raw, { includeProxy, includeToken });
-    let addedTracks = 0, skippedTracks = data.importMeta.skippedTracks || 0;
-    for (const t of data.tracks) {
-      if (trackById(t.id)) { skippedTracks++; continue; } // lo local manda
-      S.tracks.push(t); await putOf("tracks", t); addedTracks++;
-    }
-    let addedPlaylists = 0;
-    for (const playlist of data.playlists) {
-      if (S.playlists.some((x) => tid(x) === tid(playlist))) continue;
-      S.playlists.push(playlist); await putOf("playlists", playlist); addedPlaylists++;
-    }
-    for (const a of data.artists) {
-      const existing = S.artists.get(a.key);
-      if (existing && existing.manualPhoto) continue; // foto manual local manda
-      S.artists.set(a.key, a); await putOf("artists", a);
-    }
-    if (data.settings.accent) S.settings.accent = data.settings.accent;
+    const merged = L.mergeImportedData({
+      tracks: S.tracks, playlists: S.playlists,
+      artists: [...S.artists.values()], settings: S.settings,
+      session: sessionSnapshot(), lyrics: await allLyricsForBackup(),
+      downloadedIds: [...S.downloaded],
+    }, data);
+    S.tracks = merged.tracks; S.playlists = merged.playlists;
+    S.artists = new Map(merged.artists.map((a) => [a.key, a]));
+    S.settings = { ...S.settings, ...merged.settings,
+      ...L.sanitizeAutoCacheSettings(merged.settings) };
     if (includeProxy && data.settings.proxyUrl) {
       S.settings.proxyUrl = data.settings.proxyUrl;
       S.settings.relayStatus = "Relay importado: pulsa «Probar y guardar relay» para comprobarlo antes de descargar.";
       S.settings.relayCheckedAt = 0;
     }
+    await Promise.all([
+      ...S.tracks.map((t) => putOf("tracks", t).catch(() => {})),
+      ...S.playlists.map((pl) => putOf("playlists", pl).catch(() => {})),
+      ...merged.artists.map((a) => putOf("artists", a).catch(() => {})),
+      ...merged.lyrics.map((row) => tx("lyrics", "readwrite", (st) =>
+        st.put({ synced: row.synced, plain: row.plain,
+          missing: row.missing, at: row.at }, row.trackId)).catch(() => {})),
+    ]);
     await kvSet("settings", S.settings); applyAccent();
     refreshTrackIndex();
+    if (merged.stats.sessionImported) {
+      S.queue = merged.session.queue; S.qIndex = merged.session.qIndex;
+      S.shuffle = merged.session.shuffle; S.repeat = merged.session.repeat;
+      S.shuffleBag = merged.session.shuffleBag;
+      S.shuffleHistory = merged.session.shuffleHistory;
+      S.sessionPosition = merged.session.position;
+      await saveSession();
+      const track = current();
+      if (track && !audio.src)
+        loadAndPlay(track, { autoplay: false, position: S.sessionPosition, restored: true })
+          .catch(() => {});
+    }
     let tokenNote = "";
     if (includeToken && data.token) {
       const previousToken = S.token, previousBot = S.bot, previousOffset = S.offset;
@@ -3510,9 +3991,12 @@ async function importBackup(file) {
         tokenNote = " El token importado no se pudo validar y no se guardó.";
       }
     }
-    toast(`Copia importada: ${addedTracks} canciones nuevas` +
-      (skippedTracks ? `, ${skippedTracks} ya estaban o no eran válidas` : "") +
-      `. Las descargas no viajan en la copia; se bajan de nuevo de Telegram.${tokenNote}`);
+    const st = merged.stats;
+    toast(`Copia fusionada: ${st.addedTracks} canciones nuevas, ${st.mergedTracks} actualizadas, ` +
+      `${st.addedLyrics + st.mergedLyrics} letras` +
+      (merged.pendingDownloadIds.length
+        ? `. ${merged.pendingDownloadIds.length} descarga(s) de la copia hay que volver a bajarlas` : "") +
+      `. Lo local manual y tu sesión actual mandan.${tokenNote}`);
     replaceRoute({ view: "home", arg: null, player: false, menu: null }); enrichAll();
   } catch (e) { toast("No se pudo importar: " + e.message); }
 }
@@ -3553,6 +4037,32 @@ function bind(root) {
       const safe = L.ensureAccentContrast(chosen);
       S.settings.accent = safe; applyAccent(); await kvSet("settings", S.settings);
       if (safe !== chosen.toLowerCase()) toast("Color aclarado un poco para que se vea sobre negro.");
+    });
+  }
+  const autoCache = find("#auto-cache");
+  if (autoCache && !autoCache.dataset.boundAutoCache) {
+    autoCache.dataset.boundAutoCache = "1";
+    autoCache.addEventListener("change", async () => {
+      S.settings = { ...S.settings, ...L.sanitizeAutoCacheSettings({
+        ...S.settings, autoCache: autoCache.checked }) };
+      await kvSet("settings", S.settings);
+      toast(autoCache.checked
+        ? "Caché automática activada con tu relay."
+        : "Caché automática apagada. Tus descargas manuales se quedan.");
+      renderMainView();
+    });
+  }
+  const autoCacheLimit = find("#auto-cache-limit");
+  if (autoCacheLimit && !autoCacheLimit.dataset.boundAutoCacheLimit) {
+    autoCacheLimit.dataset.boundAutoCacheLimit = "1";
+    autoCacheLimit.addEventListener("change", async () => {
+      S.settings = { ...S.settings, ...L.sanitizeAutoCacheSettings({
+        ...S.settings, autoCacheLimitMb: Number(autoCacheLimit.value) }) };
+      await kvSet("settings", S.settings);
+      const cur = current();
+      if (cur) await enforceAutoCacheLimit(cur).catch(() => {});
+      toast("Límite de caché automática guardado.");
+      renderMainView();
     });
   }
   scope.querySelectorAll("[data-act-file]").forEach((input) => {
@@ -3712,10 +4222,10 @@ document.addEventListener("click", async (ev) => {
         playTrack(ids[Math.floor(Math.random() * ids.length)], ids);
       }
       break; }
-    case "toggle": stop(); audio.paused ? audio.play().catch(() => {}) : audio.pause(); updatePlaybackButtons(); break;
+    case "toggle": stop(); togglePlayback(); break;
     case "next": stop(); step(1); break;
     case "prev": step(-1); break;
-    case "shuffle": S.shuffle = !S.shuffle; saveSession(); updateShuffleRepeatDom(); break;
+    case "shuffle": S.shuffle = !S.shuffle; resetShuffleState([]); saveSession(); updateShuffleRepeatDom(); break;
     case "repeat": S.repeat = S.repeat === "off" ? "all" : S.repeat === "all" ? "one" : "off"; saveSession(); updateShuffleRepeatDom(); break;
     case "sleep": {
       const m = Number(id);
@@ -3743,20 +4253,25 @@ document.addEventListener("click", async (ev) => {
     case "menu-close": if (ev.target === el || el.tagName === "BUTTON") closeMenu(); break;
     case "play-next": {
       if (!S.queue.length) { playTrack(id, [id]); }
-      else { S.queue.splice(S.qIndex + 1, 0, id); toast("Sonará la siguiente."); }
+      else { S.queue.splice(S.qIndex + 1, 0, id); resetShuffleState([]); toast("Sonará la siguiente."); }
       saveSession(); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 }); break; }
     case "queue-add":
       if (!S.queue.length) playTrack(id, [id]);
-      else { S.queue.push(id); toast("Añadida a la cola."); }
+      else { S.queue.push(id); resetShuffleState([]); toast("Añadida a la cola."); }
       menuTrackId = null; saveSession(); renderMenuSlot(); if (playerOpen) renderPlayerSlot(); break;
-    case "queue-jump": S.qIndex = Number(id); { const t = current(); if (t) await loadAndPlay(t); } saveSession(); renderPlaybackChange(); break;
+    case "queue-jump": {
+      const oldIndex = S.qIndex; S.qIndex = Number(id); S.sessionPosition = 0;
+      if (S.shuffle && oldIndex >= 0 && oldIndex !== S.qIndex)
+        resetShuffleState([oldIndex]);
+      const t = current(); if (t) await loadAndPlay(t);
+      saveSession(); renderPlaybackChange(); break; }
     case "queue-up": case "queue-down": {
       const moved = L.queueMove(S.queue, S.qIndex, Number(id), act === "queue-up" ? -1 : 1);
-      S.queue = moved.queue; S.qIndex = moved.qIndex;
+      S.queue = moved.queue; S.qIndex = moved.qIndex; resetShuffleState([]);
       saveSession(); if (playerOpen) renderPlayerSlot(); break; }
     case "queue-clear": {
       const cleared = L.clearQueue(S.queue, S.qIndex);
-      S.queue = cleared.queue; S.qIndex = cleared.qIndex;
+      S.queue = cleared.queue; S.qIndex = cleared.qIndex; resetShuffleState([]);
       toast(cleared.keptCurrent ? "Cola limpia: se queda solo la canción actual." : "Cola vacía.");
       saveSession(); if (playerOpen) renderPlayerSlot(); break; }
     case "queue-save-playlist": {
@@ -3770,14 +4285,15 @@ document.addEventListener("click", async (ev) => {
     case "queue-remove": {
       const wasPlaying = !audio.paused;
       const removed = L.queueRemove(S.queue, S.qIndex, Number(id));
-      S.queue = removed.queue; S.qIndex = removed.qIndex;
+      S.queue = removed.queue; S.qIndex = removed.qIndex; resetShuffleState([]);
       if (removed.removedCurrent) {
         const nextTrack = removed.nextId ? trackById(removed.nextId) : null;
         if (nextTrack) {
           toast("Actual quitada de la cola: sigue «" + nextTrack.title + "».");
           await loadAndPlay(nextTrack, { autoplay: wasPlaying });
         } else {
-          audio.pause(); audio.removeAttribute("src"); audio.load();
+          playbackGeneration++; intendedPlaying = false; currentSourceKind = "";
+          currentSourceTrackId = ""; audio.pause(); audio.removeAttribute("src"); audio.load();
           toast("Actual quitada: la cola quedó vacía y la música se detuvo.");
           saveSession(); replaceRoute({ player: false, menu: null }); break;
         }
@@ -3799,6 +4315,7 @@ document.addEventListener("click", async (ev) => {
         S.tracks = S.tracks.filter((x) => tid(x) !== tid(id));
         refreshTrackIndex();
         S.queue = cleaned.queue; S.qIndex = cleaned.qIndex; S.playlists = cleaned.playlists;
+        resetShuffleState([]);
         await delOf("tracks", t.id);
         await Promise.all(cleaned.playlists.map((pl) => putOf("playlists", pl).catch(() => {})));
         await blobDel("audio:" + tid(id)); await blobDel("art:" + tid(id));
@@ -3811,11 +4328,12 @@ document.addEventListener("click", async (ev) => {
           const nextTrack = cleaned.nextId ? trackById(cleaned.nextId) : null;
           if (nextTrack) await loadAndPlay(nextTrack, { autoplay: wasPlaying });
           else {
-            audio.pause(); audio.removeAttribute("src"); audio.load();
+            playbackGeneration++; intendedPlaying = false; currentSourceKind = "";
+            currentSourceTrackId = ""; audio.pause(); audio.removeAttribute("src"); audio.load();
             playerOpen = false;
           }
         }
-        await kvSet("session", { ...cleaned.session, shuffle: S.shuffle, repeat: S.repeat });
+        await saveSession();
         toast("Quitada de este dispositivo, de la cola y de tus listas.");
         replaceRoute({ menu: null, player: playerOpen }, { scroll: window.scrollY || 0 });
       }
@@ -3932,7 +4450,7 @@ document.addEventListener("keydown", (ev) => {
   if (!current()) return;
   if (ev.key === " " || ev.key.toLowerCase() === "k") {
     if (target && target.tagName === "BUTTON") return;
-    ev.preventDefault(); audio.paused ? audio.play().catch(() => {}) : audio.pause(); updatePlaybackButtons();
+    ev.preventDefault(); togglePlayback();
   } else if (ev.key === "ArrowRight" && ev.shiftKey) step(1);
   else if (ev.key === "ArrowLeft" && ev.shiftKey) step(-1);
   else if (ev.key === "ArrowRight") audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 10);
@@ -3957,6 +4475,7 @@ document.addEventListener("touchend", (ev) => {
 window.addEventListener("online", () => { S.online = true; toast("Conexión recuperada."); renderMainView(); syncTelegram(false); });
 window.addEventListener("offline", () => { S.online = false; toast("Sin conexión: suena lo descargado."); renderMainView(); });
 document.addEventListener("visibilitychange", () => { if (document.hidden) saveSession(); });
+window.addEventListener("pagehide", () => { saveSession(); });
 
 /* Rehace la portada de todo lo que no sea incrustada confirmada, forzando
    la re-extracción desde el archivo, con progreso y conteos. */
@@ -4043,7 +4562,8 @@ async function searchExternalArtworkAll() {
       kvSet("offsetByBot", S.offsetByBot).catch(() => {});
     }
     S.offset = S.bot ? L.telegramOffsetForBot(S.offsetByBot, S.bot) : 0;
-    S.settings = { ...S.settings, ...(settings || {}) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null; S.lastPlaybackDiagnostic = playbackDiagnostic || null;
+    S.settings = { ...S.settings, ...(settings || {}),
+      ...L.sanitizeAutoCacheSettings(settings || {}) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null; S.lastPlaybackDiagnostic = playbackDiagnostic || null;
     const [tracks, playlists, artists] = await Promise.all([
       allOf("tracks"), allOf("playlists"), allOf("artists")]);
     S.tracks = tracks.map((t) => ({ ...t, id: tid(t) }));
@@ -4051,10 +4571,18 @@ async function searchExternalArtworkAll() {
       trackIds: (pl.trackIds || []).map(tid) }));
     S.artists = new Map(artists.map((a) => [a.key, a]));
     refreshTrackIndex();
-    if (session && session.queue && session.queue.length) {
-      S.queue = session.queue.map(tid).filter((id) => trackById(id));
-      S.qIndex = Math.min(session.qIndex || 0, S.queue.length - 1);
-      S.shuffle = !!session.shuffle; S.repeat = session.repeat || "off";
+    {
+      const durations = {};
+      for (const t of S.tracks) durations[tid(t)] = t.duration || 0;
+      const restored = L.sanitizeSession(session, S.tracks.map(tid), durations);
+      S.queue = restored.queue; S.qIndex = restored.qIndex;
+      S.shuffle = restored.shuffle; S.repeat = restored.repeat;
+      S.shuffleBag = restored.shuffleBag; S.shuffleHistory = restored.shuffleHistory;
+      S.sessionPosition = restored.position;
+      if (S.shuffle) {
+        const ensured = L.ensureShuffleBag(S);
+        S.shuffleBag = ensured.shuffleBag; S.shuffleHistory = ensured.shuffleHistory;
+      }
     }
     // Migración v3: miniatura/iTunes sin comprobar se reprocesa para la
     // incrustada. No se borra artworkRetryAt: el backoff se respeta.
@@ -4079,6 +4607,14 @@ async function searchExternalArtworkAll() {
     const background = async () => {
       await ensureServiceWorker().catch(() => null);
       await refreshDownloaded().catch(() => {});
+      // Fuente lista pero pausada, en la posición guardada. Si el usuario ya
+      // tocó reproducir, la generación anti-carreras descarta esta carga.
+      const restoredTrack = current();
+      if (restoredTrack && !audio.src && playbackGeneration === 0) {
+        await loadAndPlay(restoredTrack,
+          { autoplay: false, position: S.sessionPosition, restored: true }).catch(() => {});
+        renderPlaybackChange();
+      }
       updateDownloadBadges();
       await verifyLegacyOpaqueDownloads().catch(() => {});
       await recoverLostOpaqueDownloads().catch(() => {});

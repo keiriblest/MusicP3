@@ -424,3 +424,6 @@ input[type=url]{width:100%;min-width:0;background:var(--surface2);border:1px sol
 @media (min-width:1024px){.queue-tools{margin-left:0;max-width:none}}
 
 #mini-slot,#player-slot,#menu-slot{display:contents}
+
+input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent);vertical-align:-5px;margin-right:8px}
+select{margin-bottom:8px}

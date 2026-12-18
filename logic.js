@@ -204,6 +204,167 @@
     };
   }
 
+
+  /* ---------- Fiabilidad (paquete 2): sesión, shuffle y errores ---------- */
+  function sanitizeIndexList(values, length, excludeCurrent, current) {
+    const out = [], seen = new Set();
+    for (const raw of values || []) {
+      const i = Number(raw);
+      if (!Number.isInteger(i) || i < 0 || i >= length || seen.has(i)) continue;
+      if (excludeCurrent && i === current) continue;
+      seen.add(i); out.push(i);
+    }
+    return out;
+  }
+  function sanitizeSession(raw, validIds, durationsById) {
+    const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const valid = validIds ? new Set([...validIds].map(normalizeId)) : null;
+    const originalQueue = Array.isArray(src.queue) ? src.queue.map(normalizeId).slice(0, 10000) : [];
+    const queue = originalQueue.filter((id) => id && (!valid || valid.has(id)));
+    let qIndex = Number.isInteger(Number(src.qIndex)) ? Number(src.qIndex) : -1;
+    const currentId = normalizeId(src.currentId || (qIndex >= 0 ? originalQueue[qIndex] : ""));
+    if (currentId && queue.includes(currentId)) {
+      // Si la actual sigue, manda su id aunque otras canciones hayan salido.
+      // Con duplicados se conserva la ocurrencia más cercana a qIndex.
+      const occurrences = queue.map((id, i) => id === currentId ? i : -1).filter((i) => i >= 0);
+      qIndex = occurrences.reduce((best, i) =>
+        Math.abs(i - qIndex) < Math.abs(best - qIndex) ? i : best, occurrences[0]);
+    } else if (!queue.length) qIndex = -1;
+    else qIndex = Math.min(Math.max(0, qIndex), queue.length - 1);
+    let position = Number(src.position);
+    if (!queue.length || !isFinite(position) || position < 0) position = 0;
+    const duration = durationsById && qIndex >= 0
+      ? Number(durationsById[queue[qIndex]] || 0) : 0;
+    if (duration > 0 && position >= Math.max(0, duration - 2)) position = 0;
+    if (position > 86400) position = 0;
+    const shuffleHistory = sanitizeIndexList(src.shuffleHistory, queue.length, false, qIndex)
+      .filter((i) => i !== qIndex).slice(-200);
+    const shuffleBag = sanitizeIndexList(src.shuffleBag, queue.length, true, qIndex)
+      .filter((i) => !shuffleHistory.includes(i));
+    return {
+      queue, qIndex, currentId: qIndex >= 0 ? queue[qIndex] : "",
+      position, shuffle: src.shuffle === true,
+      repeat: ["off", "all", "one"].includes(src.repeat) ? src.repeat : "off",
+      shuffleBag, shuffleHistory,
+      updatedAt: Number(src.updatedAt) > 0 ? Number(src.updatedAt) : 0,
+    };
+  }
+  function shuffledIndices(indices, random) {
+    const out = [...indices], rnd = typeof random === "function" ? random : Math.random;
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.min(i, Math.floor(Math.max(0, Math.min(0.999999, rnd())) * (i + 1)));
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
+  }
+  function ensureShuffleBag(state, random) {
+    const st = state || {};
+    const queue = st.queue || [], qIndex = Number(st.qIndex);
+    const history = sanitizeIndexList(st.shuffleHistory, queue.length, false, qIndex)
+      .filter((i) => i !== qIndex);
+    let bag = sanitizeIndexList(st.shuffleBag, queue.length, true, qIndex)
+      .filter((i) => !history.includes(i));
+    if (queue.length > 1 && !bag.length) {
+      // Nuevo ciclo solo cuando ya sonaron todas las demás: anti-repetición.
+      // El historial se conserva para que «anterior» siga volviendo atrás.
+      bag = shuffledIndices(queue.map((_, i) => i).filter((i) => i !== qIndex), random);
+    }
+    return { shuffleBag: bag, shuffleHistory: history };
+  }
+  function peekShuffleIndex(state, random) {
+    const queue = (state && state.queue) || [];
+    if (queue.length < 2) return null;
+    const ensured = ensureShuffleBag(state, random);
+    return { index: ensured.shuffleBag[0] == null ? null : ensured.shuffleBag[0],
+      shuffleBag: ensured.shuffleBag, shuffleHistory: ensured.shuffleHistory };
+  }
+  function advanceShuffle(state, random) {
+    const queue = (state && state.queue) || [], qIndex = Number(state && state.qIndex);
+    if (queue.length < 2 || qIndex < 0 || qIndex >= queue.length)
+      return { index: null, shuffleBag: [], shuffleHistory: [] };
+    const ensured = ensureShuffleBag(state, random);
+    const index = ensured.shuffleBag.shift();
+    if (index == null) return { index: null, ...ensured };
+    const history = [...ensured.shuffleHistory.filter((i) => i !== qIndex), qIndex].slice(-200);
+    return { index, shuffleBag: ensured.shuffleBag, shuffleHistory: history };
+  }
+  function previousShuffle(state) {
+    const queue = (state && state.queue) || [], qIndex = Number(state && state.qIndex);
+    const history = sanitizeIndexList(state && state.shuffleHistory, queue.length, false, qIndex);
+    let bag = sanitizeIndexList(state && state.shuffleBag, queue.length, true, qIndex);
+    while (history.length) {
+      const index = history.pop();
+      if (index === qIndex) continue;
+      // La que dejamos vuelve al frente: «siguiente» regresa a ella.
+      bag = [qIndex, ...bag.filter((i) => i !== qIndex && i !== index)];
+      return { index, shuffleBag: bag, shuffleHistory: history };
+    }
+    return { index: null, shuffleBag: bag, shuffleHistory: history };
+  }
+  function streamRetryDecision(input) {
+    const o = input || {}, attempt = Math.max(0, Number(o.attempt) || 0);
+    if (o.sourceKind !== "stream")
+      return { retry: false, delayMs: 0, message: "La fuente no es streaming." };
+    if (!o.online)
+      return { retry: false, delayMs: 0,
+        message: "Se cortó la conexión. La canción queda donde iba; vuelve a darle a reproducir cuando vuelva la red." };
+    if (attempt >= 3)
+      return { retry: false, delayMs: 0,
+        message: "No se pudo seguir reproduciendo tras varios intentos. Revisa tu conexión y toca reproducir para intentarlo otra vez." };
+    return { retry: true, attempt: attempt + 1,
+      delayMs: [800, 2000, 5000][attempt],
+      message: "El enlace de Telegram se cortó; renovándolo…" };
+  }
+  function opaquePlaybackErrorAction(input) {
+    const o = input || {};
+    // Nunca borrar una opaca verificada por un error transitorio de Safari.
+    return {
+      deleteDownload: false, markBroken: true,
+      retryStream: !!(o.online && o.hasTelegramFile),
+      message: o.online
+        ? "Safari no sirvió la copia opaca; se conserva y se intenta en streaming. Con tu relay queda legible."
+        : "Safari no sirvió esta copia opaca sin conexión, pero no se ha borrado. Conéctate y vuelve a descargarla con tu relay.",
+    };
+  }
+  function imageFailureAction(input) {
+    const o = input || {};
+    if (o.manual) return { deleteBlob: false, clearUrl: false, retry: false, keep: true };
+    if (!o.online || o.reason === "timeout")
+      return { deleteBlob: false, clearUrl: false, retry: true, keep: true };
+    if (o.srcKind === "blob")
+      return { deleteBlob: Number(o.count || 0) >= 3, clearUrl: false,
+        retry: Number(o.count || 0) < 3, keep: Number(o.count || 0) < 3 };
+    return { deleteBlob: false, clearUrl: true, retry: true, keep: false };
+  }
+  const AUTO_CACHE_LIMITS_MB = [100, 250, 500, 1000, 0];
+  function sanitizeAutoCacheSettings(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const limit = Number(src.autoCacheLimitMb);
+    return {
+      autoCache: src.autoCache !== false,
+      autoCacheLimitMb: AUTO_CACHE_LIMITS_MB.includes(limit) ? limit : 500,
+    };
+  }
+  function selectAutoCacheEvictions(entries, limitBytes, incomingBytes, protectedIds) {
+    const limit = Number(limitBytes) || 0;
+    if (!limit) return [];
+    const protectedSet = new Set((protectedIds || []).map(normalizeId));
+    const rows = (entries || []).filter((e) => e && e.autoCached && !protectedSet.has(normalizeId(e.id)))
+      .map((e) => ({ ...e, id: normalizeId(e.id), size: Math.max(0, Number(e.size) || 0) }))
+      .sort((a, b) =>
+        (Number(a.lastPlayedAt || a.autoCachedAt || 0) - Number(b.lastPlayedAt || b.autoCachedAt || 0)) ||
+        (Number(a.autoCachedAt || 0) - Number(b.autoCachedAt || 0)));
+    let total = (entries || []).reduce((n, e) =>
+      n + (e && e.autoCached ? Math.max(0, Number(e.size) || 0) : 0), 0);
+    const incoming = Math.max(0, Number(incomingBytes) || 0);
+    const evict = [];
+    for (const row of rows) {
+      if (total + incoming <= limit) break;
+      evict.push(row.id); total -= row.size;
+    }
+    return total + incoming <= limit ? evict : null; // null: ni expulsando cabe
+  }
+
   function smartLists(tracks, now) {
     const t = [...tracks];
     const day = Math.floor((now || Date.now()) / 86400000);
@@ -222,22 +383,42 @@
   /* Copia de seguridad: nunca incluye token salvo petición explícita.
      Al importar, proxy y token tampoco entran por defecto: la app debe
      pedir confirmación separada para cada uno (ver validateImport). */
+  function sanitizeImportedLyrics(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const trackId = normalizeId(raw.trackId || raw.id).slice(0, 200);
+    if (!trackId) return null;
+    const synced = cleanString(raw.synced, 200000);
+    const plain = cleanString(raw.plain, 200000);
+    if (!synced && !plain && raw.missing !== true) return null;
+    return { trackId, synced, plain, missing: !synced && !plain && raw.missing === true,
+      at: cleanNumber(raw.at, 0) };
+  }
   function buildExport(state, includeToken) {
     const settings = {};
     const rawSettings = (state && state.settings) || {};
     if (/^#[0-9a-f]{6}$/i.test(String(rawSettings.accent || "")))
       settings.accent = String(rawSettings.accent).toLowerCase();
+    Object.assign(settings, sanitizeAutoCacheSettings(rawSettings));
     const proxy = validProxyUrl(rawSettings.proxyUrl);
     if (proxy) settings.proxyUrl = proxy;
+    const tracks = (state && state.tracks) || [];
+    const durations = {};
+    for (const t of tracks) if (t && t.id != null) durations[normalizeId(t.id)] = Number(t.duration) || 0;
     const out = {
-      app: "musicp3-pages", version: 1, exportedAt: new Date().toISOString(),
-      tracks: (state && state.tracks) || [], playlists: (state && state.playlists) || [],
+      app: "musicp3-pages", version: 2, exportedAt: new Date().toISOString(),
+      tracks, playlists: (state && state.playlists) || [],
       artists: (state && state.artists) || [], settings,
+      session: sanitizeSession(state && state.session,
+        tracks.map((t) => t && t.id), durations),
+      lyrics: ((state && state.lyrics) || []).map(sanitizeImportedLyrics).filter(Boolean),
+      // Solo ids: los blobs de descarga no viajan en JSON. Sirven para saber
+      // qué volver a bajar; importar nunca marca nada como descargado.
+      downloadedIds: [...new Set(((state && state.downloadedIds) || []).map(normalizeId).filter(Boolean))],
     };
     if (includeToken && state && state.token) out.token = state.token;
     return out;
   }
-  const IMPORT_LIMITS = { tracks: 10000, playlists: 1000, artists: 5000, playlistTracks: 10000 };
+  const IMPORT_LIMITS = { tracks: 10000, playlists: 1000, artists: 5000, playlistTracks: 10000, lyrics: 10000, downloadedIds: 10000 };
   function cleanString(value, max) {
     return typeof value === "string" ? value.slice(0, max || 500) : "";
   }
@@ -305,6 +486,8 @@
       externalCheckedAt: cleanNumber(raw.externalCheckedAt, 0),
       artworkError: cleanString(raw.artworkError, 500),
       artworkBroken: false, artworkBrokenAt: 0,
+      autoCached: raw.autoCached === true,
+      autoCachedAt: cleanNumber(raw.autoCachedAt, 0),
     };
   }
   function sanitizeImportedArtist(raw) {
@@ -336,7 +519,13 @@
         (data.artists != null && (!Array.isArray(data.artists) ||
           data.artists.length > IMPORT_LIMITS.artists)) ||
         (data.settings != null && (typeof data.settings !== "object" ||
-          Array.isArray(data.settings)))) {
+          Array.isArray(data.settings))) ||
+        (data.lyrics != null && (!Array.isArray(data.lyrics) ||
+          data.lyrics.length > IMPORT_LIMITS.lyrics)) ||
+        (data.downloadedIds != null && (!Array.isArray(data.downloadedIds) ||
+          data.downloadedIds.length > IMPORT_LIMITS.downloadedIds)) ||
+        (data.session != null && (typeof data.session !== "object" ||
+          Array.isArray(data.session)))) {
       throw new Error("El archivo no es una copia válida de MusicP3.");
     }
     const tracks = [], seenTracks = new Set();
@@ -368,11 +557,25 @@
     const settings = {};
     if (/^#[0-9a-f]{6}$/i.test(String(rawSettings.accent || "")))
       settings.accent = ensureAccentContrast(String(rawSettings.accent).toLowerCase());
+    if (rawSettings.autoCache != null || rawSettings.autoCacheLimitMb != null)
+      Object.assign(settings, sanitizeAutoCacheSettings(rawSettings));
     const proxyUrl = validProxyUrl(rawSettings.proxyUrl);
     const token = typeof data.token === "string" &&
       /^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(data.token.trim()) ? data.token.trim() : null;
+    const lyrics = [], seenLyrics = new Set();
+    for (const raw of data.lyrics || []) {
+      const row = sanitizeImportedLyrics(raw);
+      if (!row || seenLyrics.has(row.trackId)) continue;
+      seenLyrics.add(row.trackId); lyrics.push(row);
+    }
+    const durations = {};
+    for (const t of tracks) durations[t.id] = t.duration || 0;
     const out = {
-      app: "musicp3-pages", version: 1, tracks, playlists, artists, settings,
+      app: "musicp3-pages", version: 2, tracks, playlists, artists, settings,
+      session: sanitizeSession(data.session, tracks.map((t) => t.id), durations),
+      lyrics,
+      downloadedIds: [...new Set((data.downloadedIds || [])
+        .map((x) => normalizeId(x).slice(0, 200)).filter(Boolean))],
       importMeta: {
         hasProxy: !!proxyUrl, proxyUrl: proxyUrl || "",
         hasToken: !!token, skippedTracks,
@@ -382,6 +585,103 @@
     if (opts.includeProxy === true && proxyUrl) out.settings.proxyUrl = proxyUrl;
     if (opts.includeToken === true && token) out.token = token;
     return out;
+  }
+
+
+  /* Fusión segura de copia: lo local manda en identidad, portada/foto manual
+     y estado de descarga; la copia rellena huecos y suma favoritas/escuchas.
+     Nunca marca descargas ni sustituye una sesión local con cola. */
+  function mergeImportedData(current, imported) {
+    const cur = current || {}, inc = imported || {};
+    const stats = { addedTracks: 0, mergedTracks: 0, addedPlaylists: 0,
+      mergedPlaylists: 0, addedArtists: 0, mergedArtists: 0,
+      addedLyrics: 0, mergedLyrics: 0, sessionImported: false };
+    const tracksById = new Map((cur.tracks || []).map((t) => [normalizeId(t.id), { ...t }]));
+    for (const raw of inc.tracks || []) {
+      const incoming = { ...raw, id: normalizeId(raw.id) };
+      const local = tracksById.get(incoming.id);
+      if (!local) { tracksById.set(incoming.id, incoming); stats.addedTracks++; continue; }
+      const before = JSON.stringify(local);
+      for (const field of ["fileId", "fileUniqueId", "album", "genre", "artworkSource",
+        "artworkFallbackSource"])
+        if (!local[field] && incoming[field]) local[field] = incoming[field];
+      for (const field of ["duration", "size", "trackNumber"])
+        if (!local[field] && incoming[field]) local[field] = incoming[field];
+      local.favorite = !!(local.favorite || incoming.favorite);
+      local.playCount = Math.max(Number(local.playCount) || 0, Number(incoming.playCount) || 0);
+      local.lastPlayedAt = Math.max(Number(local.lastPlayedAt) || 0, Number(incoming.lastPlayedAt) || 0);
+      const added = [local.addedAt, incoming.addedAt].map(Number).filter((n) => n > 0);
+      if (added.length) local.addedAt = Math.min(...added);
+      if (!["manual", "embedded"].includes(local.artwork) && !local.artworkUrl &&
+          incoming.artworkUrl) {
+        local.artwork = incoming.artwork || "external";
+        local.artworkUrl = incoming.artworkUrl;
+        local.artworkFallbackUrl = incoming.artworkFallbackUrl || local.artworkFallbackUrl || null;
+        local.artworkSource = incoming.artworkSource || local.artworkSource || "";
+      }
+      if (!local.embeddedState && incoming.embeddedState)
+        local.embeddedState = incoming.embeddedState;
+      if (JSON.stringify(local) !== before) stats.mergedTracks++;
+    }
+    const tracks = [...tracksById.values()];
+    const playlistsById = new Map((cur.playlists || []).map((p) =>
+      [normalizeId(p.id), { ...p, id: normalizeId(p.id),
+        trackIds: [...(p.trackIds || [])].map(normalizeId) }]));
+    for (const raw of inc.playlists || []) {
+      const incoming = { ...raw, id: normalizeId(raw.id),
+        trackIds: [...(raw.trackIds || [])].map(normalizeId) };
+      const local = playlistsById.get(incoming.id);
+      if (!local) { playlistsById.set(incoming.id, incoming); stats.addedPlaylists++; continue; }
+      const before = local.trackIds.length;
+      for (const id of incoming.trackIds)
+        if (!local.trackIds.includes(id)) local.trackIds.push(id);
+      if (local.trackIds.length !== before) stats.mergedPlaylists++;
+    }
+    const artistsByKey = new Map((cur.artists || []).map((a) => [a.key, { ...a }]));
+    for (const raw of inc.artists || []) {
+      const incoming = { ...raw };
+      const local = artistsByKey.get(incoming.key);
+      if (!local) { artistsByKey.set(incoming.key, incoming); stats.addedArtists++; continue; }
+      if (local.manualPhoto) continue;
+      const before = JSON.stringify(local);
+      for (const field of ["genre", "bio", "source", "appleUrl", "photoUrl", "photoKind", "deezerId"])
+        if (!local[field] && incoming[field]) local[field] = incoming[field];
+      if (local.photoUrl) local.notFound = false;
+      local.checkedAt = Math.max(Number(local.checkedAt) || 0, Number(incoming.checkedAt) || 0);
+      if (JSON.stringify(local) !== before) stats.mergedArtists++;
+    }
+    const lyricsById = new Map((cur.lyrics || []).map((row) => {
+      const clean = sanitizeImportedLyrics(row);
+      return clean ? [clean.trackId, clean] : null;
+    }).filter(Boolean));
+    for (const raw of inc.lyrics || []) {
+      const incoming = sanitizeImportedLyrics(raw);
+      if (!incoming) continue;
+      const local = lyricsById.get(incoming.trackId);
+      if (!local) { lyricsById.set(incoming.trackId, incoming); stats.addedLyrics++; continue; }
+      const localScore = local.synced ? 2 : local.plain ? 1 : 0;
+      const incomingScore = incoming.synced ? 2 : incoming.plain ? 1 : 0;
+      if (incomingScore > localScore ||
+          (incomingScore === localScore && incomingScore > 0 &&
+            Number(incoming.at || 0) > Number(local.at || 0))) {
+        lyricsById.set(incoming.trackId, incoming); stats.mergedLyrics++;
+      }
+    }
+    const durations = {};
+    for (const t of tracks) durations[normalizeId(t.id)] = Number(t.duration) || 0;
+    const currentSession = sanitizeSession(cur.session, tracks.map((t) => t.id), durations);
+    const importedSession = sanitizeSession(inc.session, tracks.map((t) => t.id), durations);
+    const session = currentSession.queue.length ? currentSession : importedSession;
+    stats.sessionImported = !currentSession.queue.length && !!importedSession.queue.length;
+    const currentDownloaded = new Set((cur.downloadedIds || []).map(normalizeId));
+    return {
+      tracks, playlists: [...playlistsById.values()],
+      artists: [...artistsByKey.values()], lyrics: [...lyricsById.values()],
+      settings: { ...(cur.settings || {}), ...(inc.settings || {}) },
+      session, stats,
+      pendingDownloadIds: [...new Set((inc.downloadedIds || []).map(normalizeId)
+        .filter((id) => id && tracksById.has(id) && !currentDownloaded.has(id)))],
+    };
   }
 
   function formatTime(sec) {
@@ -1226,6 +1526,26 @@ export default {
     let method = opts.method || "range-fetch";
     const sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
     const maxAttempts = opts.maxAttempts || 5;
+    const operationTimeoutMs = opts.operationTimeoutMs == null ? 90000 : Number(opts.operationTimeoutMs);
+    const withOperationTimeout = async (factory, label) => {
+      if (opts.shouldCancel && opts.shouldCancel()) {
+        const e = new Error("cancelled: descarga automática cedió a una manual");
+        e.code = "cancelled"; e.cancelled = true; throw e;
+      }
+      if (!operationTimeoutMs || operationTimeoutMs <= 0) return factory();
+      let timer = null;
+      try {
+        return await Promise.race([
+          Promise.resolve().then(factory),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const e = new Error("timeout: " + label + " no respondió");
+              e.name = "AbortError"; e.code = "timeout"; reject(e);
+            }, operationTimeoutMs);
+          }),
+        ]);
+      } finally { if (timer) clearTimeout(timer); }
+    };
     const diag = { method, chunk: "", attempt: 0, status: "", contentRange: "", contentType: "", receivedBytes };
     const report = (chunk, attempt, extra) => {
       diag.method = method; diag.attempt = attempt || diag.attempt;
@@ -1236,10 +1556,13 @@ export default {
         pct: Math.min(100, Math.floor(receivedBytes / total * 100)), totalChunks: plan.length });
       if (opts.onDiagnostic) opts.onDiagnostic({ ...diag });
     };
-    const savePart = async (chunk, bytes) => {
+    const savePart = async (chunk, bytes, token) => {
+      if (token && !token.active) return;
       const exact = bytes.length === chunk.length ? bytes : bytes.subarray(0, chunk.length);
       if (exact.length !== chunk.length) throw new Error("incompleta: trozo " + (chunk.index + 1) + " corto");
-      await opts.savePart(chunk.index, exact);
+      await withOperationTimeout(() => opts.savePart(chunk.index, exact),
+        "guardar el trozo " + (chunk.index + 1));
+      if (token && !token.active) return;
       if (!done.has(chunk.index)) { done.add(chunk.index); receivedBytes += chunk.length; }
       report(chunk, diag.attempt);
     };
@@ -1253,7 +1576,16 @@ export default {
     const consumeWhole = async (whole, attempt) => {
       if (whole && whole.bytes) { await saveWholeBytes(await bytesFrom(whole.bytes)); return; }
       if (!opts.consumeWhole) throw new Error("incompleta: sin lector de cuerpo entero");
-      await opts.consumeWhole({ response: whole && whole.response, plan, done, savePart, report, method, attempt });
+      const token = { active: true };
+      try {
+        await withOperationTimeout(() => opts.consumeWhole({
+          response: whole && whole.response, wrapped: whole && whole.wrapped, plan, done,
+          savePart: (chunk, bytes) => savePart(chunk, bytes, token),
+          report, method, attempt, shouldCancel: opts.shouldCancel,
+          isActive: () => token.active,
+        }), "leer el cuerpo de la canción");
+      } catch (e) { token.active = false; throw e; }
+      token.active = false;
       if (done.size !== plan.length) {
         const e = new Error("incompleta: faltan trozos tras el cuerpo entero");
         e.receivedBytes = receivedBytes; throw e;
@@ -1261,7 +1593,8 @@ export default {
     };
     const wholeAttempt = async (attempt) => {
       report(plan.find((c) => !done.has(c.index)), attempt);
-      const whole = await opts.fetchWhole({ method, attempt, plan, done });
+      const whole = await withOperationTimeout(
+        () => opts.fetchWhole({ method, attempt, plan, done }), "pedir la canción entera");
       if (whole && whole.status && whole.status >= 400) {
         const e = new Error("HTTP " + whole.status); e.code = whole.status; throw e;
       }
@@ -1280,7 +1613,9 @@ export default {
             await wholeAttempt(attempt);
             break;
           }
-          const res = await opts.requestPart({ chunk, start: chunk.start, end: chunk.end, method, attempt, total });
+          const res = await withOperationTimeout(
+            () => opts.requestPart({ chunk, start: chunk.start, end: chunk.end, method, attempt, total }),
+            "bajar el trozo " + (chunk.index + 1));
           diag.status = res && res.status; diag.contentRange = (res && res.contentRange) || "";
           diag.contentType = (res && res.contentType) || diag.contentType;
           report(chunk, attempt);
@@ -1303,7 +1638,10 @@ export default {
           }
           if (res.status === 200) {
             // Range ignorado: aprovechar ESTE cuerpo entero en una pasada.
-            if (res.response || res.wholeStream) { await consumeWhole({ response: res.response || res.wholeStream }, attempt); break; }
+            if (res.response || res.wholeStream) {
+              await consumeWhole({ response: res.response || res.wholeStream,
+                wrapped: res.wrapped }, attempt); break;
+            }
             const bytes = await bytesFrom(res.bytes);
             if (bytes.length >= total - chunk.start) {
               // Bytes desde el principio o desde este trozo: normalizar.
@@ -1329,7 +1667,7 @@ export default {
           if (e && e.receivedBytes != null) diag.receivedBytes = e.receivedBytes;
           report(chunk, attempt);
           const info = downloadErrorInfo(e);
-          if (!info.retryable) { e.diagnostic = { ...diag }; throw e; }
+          if ((e && e.cancelled) || !info.retryable) { e.diagnostic = { ...diag }; throw e; }
           if (method === "range-fetch") { method = "range-xhr"; continue; }
           if (method === "range-xhr") { method = "plain-fetch"; continue; }
           if (method === "plain-fetch" && attempt >= 2 && opts.fetchWhole) { method = "plain-xhr"; continue; }
@@ -1472,7 +1810,10 @@ export default {
   }
 
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS };
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
+    advanceShuffle, previousShuffle, streamRetryDecision, opaquePlaybackErrorAction,
+    imageFailureAction, AUTO_CACHE_LIMITS_MB, sanitizeAutoCacheSettings,
+    selectAutoCacheEvictions, sanitizeImportedLyrics, mergeImportedData };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
