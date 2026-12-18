@@ -7,6 +7,7 @@
     return String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
   }
   function slug(s) { return normalize(s).replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "sin-nombre"; }
+  function normalizeId(id) { return id == null ? "" : String(id); }
 
   /* "A & B, C feat. D" -> ["A","B","C","D"]; conserva el principal primero. */
   function parseArtists(artist) {
@@ -515,6 +516,12 @@
       "duración esperada: " + clean(d.expectedDuration || ""),
       "caché opaca presente: " + clean(d.cachePresent == null ? "" : d.cachePresent ? "sí" : "no"),
       "partes limpiadas: " + clean(d.partsCleared == null ? "" : d.partsCleared),
+      "id normalizado: " + clean(d.trackId || ""),
+      "scope service worker: " + String(d.swScope || "").replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot[oculto]").slice(0, 200),
+      "almacenamiento persistido: " + clean(d.storagePersisted == null ? "" : d.storagePersisted ? "sí" : "no"),
+      "uso almacenamiento: " + clean(d.storageUsage == null ? "" : d.storageUsage),
+      "cuota almacenamiento: " + clean(d.storageQuota == null ? "" : d.storageQuota),
+      "caché presente tras refresh: " + clean(d.cachePresentAfterRefresh == null ? "" : d.cachePresentAfterRefresh ? "sí" : "no"),
     ].join("\n");
   }
   function musicHoardersUrl(track) {
@@ -525,9 +532,10 @@
       "&country=es&sources=deezer,tidal,applemusic,itunes,musicbrainz,bandcamp,amazonmusic,discogs,qobuz";
   }
   function artworkStats(tracks) {
-    const out = { embedded: 0, external: 0, deezer: 0, caa: 0, itunes: 0, manual: 0, missing: 0, failed: 0, pending: 0, total: 0 };
+    const out = { embedded: 0, external: 0, deezer: 0, caa: 0, itunes: 0, manual: 0, missing: 0, failed: 0, pending: 0, broken: 0, total: 0 };
     for (const t of tracks || []) {
       out.total++;
+      if (t.artworkBroken) out.broken++;
       if (t.artwork === "manual") out.manual++;
       else if (t.artwork === "embedded" || t.embeddedState === "found") out.embedded++;
       else if (t.artwork === "external" || t.artwork === "itunes") {
@@ -599,7 +607,9 @@
       "iTunes: " + clean(d.itunes || ""),
       "conteos: incrustadas " + (c.embedded || 0) + " · Deezer " + (c.deezer || 0) + " · CAA " + (c.caa || 0) +
         " · iTunes " + (c.itunes || 0) + " · manuales " + (c.manual || 0) +
-        " · sin portada " + ((c.missing || 0) + (c.pending || 0)) + " · fallidas " + (c.failed || 0),
+        " · sin portada " + ((c.missing || 0) + (c.pending || 0)) + " · fallidas " + (c.failed || 0) +
+        " · rotas al pintar " + (c.broken || d.brokenCount || 0),
+      "portada rota ejemplo: " + clean(d.brokenTitle || ""),
     ].join("\n");
   }
 
@@ -637,11 +647,25 @@
   /* Caché opaca offline: clave interna same-origin SIN token ni URL de
      Telegram. El service worker sirve esta ruta desde Cache API. */
   const OFFLINE_AUDIO_CACHE = "musicp3-offline-audio-v1";
-  function offlineAudioPath(id) { return "__offline_audio__/" + encodeURIComponent(String(id)); }
+  function offlineAudioPath(id) { return "__offline_audio__/" + encodeURIComponent(normalizeId(id)); }
+  function canonicalOfflineAudioUrl(id, scopeOrBase, verifyOnly) {
+    let base = String(scopeOrBase || "");
+    if (!base) base = "https://musicp3.invalid/";
+    if (!base.endsWith("/")) base += "/";
+    const url = new URL(offlineAudioPath(id), base);
+    if (verifyOnly) url.searchParams.set("musicp3_verify", "1");
+    return url.href;
+  }
   function offlineAudioIdFromUrl(url) {
     const m = String(url || "").match(/__offline_audio__\/([^/?#]+)/);
     if (!m) return null;
-    try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+    try { return normalizeId(decodeURIComponent(m[1])); } catch { return normalizeId(m[1]); }
+  }
+  function opaqueVerifyFailureAction(input) {
+    const o = input || {};
+    if (!o.cachePresent) return "missing";
+    if (!o.online || o.timeout || o.noController) return "keep";
+    return o.freshDownload ? "delete" : "keep";
   }
 
   /* Arreglo 6: una opaca solo cuenta como descargada si el navegador puede
@@ -677,13 +701,14 @@
      solo se conservan las que el llamador marque reanudables. */
   function reconcileDownloadSets(input) {
     const o = input || {};
-    const validBlobs = new Set(o.validBlobIds || []);
-    const opaquePresent = new Set(o.opaqueIds || []);
-    const verified = new Set(o.verifiedOpaqueIds || []);
+    const ids = (xs) => new Set((xs || []).map(normalizeId).filter(Boolean));
+    const validBlobs = ids(o.validBlobIds);
+    const opaquePresent = ids(o.opaqueIds);
+    const verified = ids(o.verifiedOpaqueIds);
     const downloadedOpaque = new Set([...opaquePresent].filter((id) => verified.has(id)));
     const downloaded = new Set([...validBlobs, ...downloadedOpaque]);
-    const keepParts = new Set(o.keepPartIds || []);
-    const partIds = [...new Set(o.partIds || [])];
+    const keepParts = ids(o.keepPartIds);
+    const partIds = [...ids(o.partIds)];
     return {
       downloaded: [...downloaded],
       downloadedOpaque: [...downloadedOpaque],
@@ -691,6 +716,7 @@
       unverifiedOpaque: [...opaquePresent].filter((id) => !verified.has(id)),
       partsToClear: partIds.filter((id) => downloaded.has(id) || !keepParts.has(id)),
       staleVerified: [...verified].filter((id) => !opaquePresent.has(id)),
+      lostVerified: [...verified].filter((id) => !opaquePresent.has(id)),
     };
   }
   /* Proxy propio opcional: solo https en *.workers.dev (CSP lo permite sin
@@ -896,7 +922,7 @@
     return { method, totalChunks: plan.length, receivedBytes, diagnostic: { ...diag, method, receivedBytes } };
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, offlineAudioPath, offlineAudioIdFromUrl, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets };
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

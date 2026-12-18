@@ -94,6 +94,7 @@ const S = {
   settings: { accent: "#ff7a29", proxyUrl: "" }, view: "home", viewArg: null, query: "",
   queue: [], qIndex: -1, shuffle: false, repeat: "off", sleepUntil: 0,
   downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
+  swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
   lastDownloadDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null,
   syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
 };
@@ -115,7 +116,8 @@ function applyAccent() {
   const lum = (0.299 * (n >> 16 & 255) + 0.587 * (n >> 8 & 255) + 0.114 * (n & 255)) / 255;
   document.documentElement.style.setProperty("--on-accent", lum > 0.62 ? "#161006" : "#ffffff");
 }
-const trackById = (id) => S.tracks.find((t) => t.id === id);
+const tid = (id) => L.normalizeId(id && typeof id === "object" ? id.id : id);
+const trackById = (id) => S.tracks.find((t) => tid(t) === tid(id));
 const current = () => (S.qIndex >= 0 ? trackById(S.queue[S.qIndex]) : null);
 
 /* ---------- Telegram (directo, sin intermediario) ---------- */
@@ -397,6 +399,33 @@ async function fetchJson(url, label, timeoutMs) {
     return await r.json();
   } finally { clearTimeout(timer); }
 }
+function clearArtUrl(id) {
+  const key = tid(id), old = S.artUrls.get(key);
+  if (old && String(old).startsWith("blob:")) { try { URL.revokeObjectURL(old); } catch {} }
+  S.artUrls.delete(key);
+}
+function probeImageUrl(src, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!src) return resolve(false);
+    if (typeof Image === "undefined") return resolve(true);
+    const img = new Image(); let done = false;
+    const finish = (ok) => { if (!done) { done = true; clearTimeout(timer); resolve(!!ok && img.naturalWidth > 0); } };
+    const timer = setTimeout(() => finish(false), timeoutMs || 12000);
+    img.onload = () => finish(true); img.onerror = () => finish(false);
+    img.decoding = "async"; img.src = src;
+    if (img.complete && img.naturalWidth > 0) finish(true);
+  });
+}
+async function validateImageBlob(blob) {
+  if (!blob || !blob.size || blob.size <= 32) return false;
+  try {
+    const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+    if (!L.sniffImageMime(head)) return false;
+  } catch { return false; }
+  const src = URL.createObjectURL(blob);
+  try { return await probeImageUrl(src, 8000); }
+  finally { try { URL.revokeObjectURL(src); } catch {} }
+}
 async function fetchImageBlob(url, label) {
   const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
@@ -404,8 +433,7 @@ async function fetchImageBlob(url, label) {
     if (!r.ok) throw new Error(label + " HTTP " + r.status);
     const blob = await r.blob();
     if (!blob || blob.size <= 1024) throw new Error(label + " imagen vacía");
-    const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
-    if (!L.sniffImageMime(head)) throw new Error(label + " no devolvió una imagen");
+    if (!(await validateImageBlob(blob))) throw new Error(label + " no devolvió una imagen válida");
     return blob;
   } finally { clearTimeout(timer); }
 }
@@ -508,14 +536,25 @@ async function itunesCover(track, diag) {
 }
 async function saveExternalCover(track, found) {
   if (!found || track.artwork === "manual" || track.artwork === "embedded" || track.embeddedState === "found") return false;
-  if (found.blob) await blobSet("art:" + track.id, found.blob);
+  let blob = found.blob || null;
+  if (blob && !(await validateImageBlob(blob))) blob = null;
+  if (!blob && !found.url && found.fallback) return saveExternalCover(track, found.fallback);
+  if (blob) await blobSet("art:" + tid(track), blob);
+  else await blobDel("art:" + tid(track)).catch(() => {});
+  const fb = found.fallback || null;
+  if (fb && fb.blob && await validateImageBlob(fb.blob)) await blobSet("art-fallback:" + tid(track), fb.blob);
+  else if (fb) await blobDel("art-fallback:" + tid(track)).catch(() => {});
   track.artwork = "external"; track.artworkSource = found.source;
-  track.artworkUrl = found.url || null; track.artworkError = "";
+  track.artworkUrl = found.url || null;
+  track.artworkFallbackUrl = fb ? (fb.url || null) : (track.artworkFallbackUrl || null);
+  track.artworkFallbackSource = fb ? fb.source : (track.artworkFallbackSource || "");
+  track.artworkError = ""; track.artworkBroken = false; track.artworkBrokenAt = 0;
+  S.brokenArtwork.delete(tid(track));
   track.externalCheckedAt = Date.now();
-  S.artUrls.delete(track.id);
+  clearArtUrl(track.id);
   await putOf("tracks", track);
   updateArtworkDom(track);
-  const cur = current(); if (cur && cur.id === track.id) updateMediaSession(track);
+  const cur = current(); if (cur && tid(cur) === tid(track)) updateMediaSession(track);
   return true;
 }
 async function externalCover(track, diag, onProvisional) {
@@ -527,11 +566,20 @@ async function externalCover(track, diag, onProvisional) {
     .catch((e) => { diag[key] = diag[key] || ("error: " + (e.message || e)); return null; });
   const [deezer, caa, itunes] = await Promise.all([
     wrap("deezer", deezerCover), wrap("caa", musicBrainzCover), wrap("itunes", itunesCover)]);
-  return deezer || caa || itunes || null;
+  const found = deezer || caa || itunes || null;
+  if (found) {
+    const fallback = [deezer, caa, itunes].find((x) => x && x !== found && (x.blob || x.url));
+    if (fallback) found.fallback = fallback;
+  }
+  return found;
 }
 async function saveArtworkDiagnostic(track, diag) {
+  const broken = [...S.brokenArtwork.values()];
+  const brokenTrack = broken.length ? trackById(broken[broken.length - 1].id) : S.tracks.find((t) => t.artworkBroken);
   const d = { at: new Date().toISOString(), title: track ? track.title : "",
     embedded: diag.embedded || "", deezer: diag.deezer || "", caa: diag.caa || "", itunes: diag.itunes || "",
+    brokenCount: Math.max(broken.length, S.tracks.filter((t) => t.artworkBroken).length),
+    brokenTitle: brokenTrack ? brokenTrack.title : "",
     counts: L.artworkStats(S.tracks) };
   S.lastArtworkDiagnostic = d;
   if (track) track.artworkDiag = { embedded: d.embedded, deezer: d.deezer, caa: d.caa, itunes: d.itunes, at: d.at };
@@ -541,13 +589,13 @@ async function saveArtworkDiagnostic(track, diag) {
 async function enrichTrackArtwork(track, force, opts) {
   if (!track) return false;
   const options = opts || {};
-  if (artInFlight.has(track.id) && !force && !options.forceExternal) return artInFlight.get(track.id);
+  if (artInFlight.has(tid(track)) && !force && !options.forceExternal) return artInFlight.get(tid(track));
   const job = (async () => {
     if (track.artwork === "manual") { updateArtworkDom(track); return true; }
     const diag = { embedded: "", deezer: "", caa: "", itunes: "" };
     const action = L.artworkAction(track, Date.now(), !!force);
     if (action === "done" && !options.forceExternal) {
-      const blob = await blobGet("art:" + track.id).catch(() => null);
+      const blob = await blobGet("art:" + tid(track)).catch(() => null);
       if (blob || track.artworkUrl) { updateArtworkDom(track); return true; }
       track.embeddedState = null; if (track.artwork === "embedded") track.artwork = null;
     }
@@ -573,17 +621,18 @@ async function enrichTrackArtwork(track, force, opts) {
         applyEmbeddedTags(track, parsed.tags);
         if (parsed.state === "found" && parsed.artwork) {
           const blob = new Blob([parsed.artwork.bytes], { type: parsed.artwork.mime });
-          await blobSet("art:" + track.id, blob);
+          if (!(await validateImageBlob(blob))) throw new Error("portada incrustada no decodifica como imagen");
+          await blobSet("art:" + tid(track), blob);
           track.artwork = "embedded"; track.artworkSource = ""; track.artworkUrl = null;
           track.embeddedState = "found"; track.artworkError = ""; S.lastArtworkError = "";
           track.embeddedCheckedAt = Date.now(); track.embeddedRetryAt = 0;
           track.artworkCheckedAt = Date.now();
           diag.embedded = "ok";
-          S.artUrls.delete(track.id);
+          clearArtUrl(track.id);
           await putOf("tracks", track);
           await saveArtworkDiagnostic(track, diag);
           updateArtworkDom(track);
-          const cur = current(); if (cur && cur.id === track.id) updateMediaSession(track);
+          const cur = current(); if (cur && tid(cur) === tid(track)) updateMediaSession(track);
           return true;
         }
         if (parsed.state === "missing") {
@@ -639,8 +688,8 @@ async function enrichTrackArtwork(track, force, opts) {
       return false;
     }
   })();
-  artInFlight.set(track.id, job);
-  try { return await job; } finally { artInFlight.delete(track.id); }
+  artInFlight.set(tid(track), job);
+  try { return await job; } finally { artInFlight.delete(tid(track)); }
 }
 
 /* Cola con prioridades: actual/siguiente > visibles > recientes > resto. */
@@ -648,8 +697,8 @@ function enqueueArtwork(track, priority, force) {
   if (!track) return;
   const action = L.artworkAction(track, Date.now(), !!force);
   if ((action === "done" || action === "wait") && !force) { updateArtworkDom(track); return; }
-  const prev = artQueue.get(track.id);
-  artQueue.set(track.id, {
+  const prev = artQueue.get(tid(track));
+  artQueue.set(tid(track), {
     track, force: !!(force || (prev && prev.force)),
     priority: Math.min(priority == null ? 60 : priority, prev ? prev.priority : 999),
   });
@@ -775,7 +824,7 @@ async function enrichAll(opts) {
     ((b.playCount || 0) - (a.playCount || 0)) || ((b.addedAt || 0) - (a.addedAt || 0)));
   sorted.forEach((t, i) => {
     if (forceRetry && t.artwork !== "embedded") { t.embeddedRetryAt = 0; t.artworkRetryAt = 0; }
-    enqueueArtwork(t, cur && t.id === cur.id ? 0 : 60 + Math.min(i, 300) / 10);
+    enqueueArtwork(t, cur && tid(t) === tid(cur) ? 0 : 60 + Math.min(i, 300) / 10);
   });
   if (artistEnrichRunning) return;
   artistEnrichRunning = true;
@@ -818,18 +867,29 @@ async function getLyrics(track, force) {
 }
 
 /* ---------- Reproducción, caché y descargas ---------- */
-const offlineAudioUrl = (id) => new URL(L.offlineAudioPath(id), location.href).href;
+const APP_BASE_URL = (() => {
+  try {
+    const script = document.querySelector('script[src$="app.js"]');
+    if (script && script.src) return new URL(".", script.src).href;
+  } catch {}
+  try { return new URL(".", location.href).href; } catch { return location.origin + "/"; }
+})();
+const offlineAudioUrl = (id, verifyOnly) =>
+  L.canonicalOfflineAudioUrl(id, S.swScope || APP_BASE_URL, !!verifyOnly);
 async function ensureServiceWorker() {
   if (!("serviceWorker" in navigator)) return null;
   try {
-    await navigator.serviceWorker.register("sw.js");
-    const reg = await navigator.serviceWorker.ready;
+    const reg = await navigator.serviceWorker.register(new URL("sw.js", APP_BASE_URL).href,
+      { scope: APP_BASE_URL });
+    const ready = await navigator.serviceWorker.ready;
+    const registration = ready && ready.scope ? ready : reg;
+    if (registration && registration.scope) S.swScope = registration.scope;
     if (!navigator.serviceWorker.controller) {
       await Promise.race([
         new Promise((r) => navigator.serviceWorker.addEventListener("controllerchange", r, { once: true })),
-        new Promise((r) => setTimeout(r, 3000))]);
+        new Promise((r) => setTimeout(r, 5000))]);
     }
-    return reg;
+    return registration;
   } catch { return null; }
 }
 function swMessage(message, timeoutMs) {
@@ -841,28 +901,85 @@ function swMessage(message, timeoutMs) {
     const channel = new MessageChannel();
     const timer = setTimeout(() => reject(new Error("opaque-cache: timeout guardando")), timeoutMs || 180000);
     channel.port1.onmessage = (e) => { clearTimeout(timer); resolve(e.data); };
-    target.postMessage(message, [channel.port2]);
+    target.postMessage({ ...message, id: message.id == null ? message.id : tid(message.id) }, [channel.port2]);
   });
+}
+async function storageDiagnostics(requestPersist) {
+  const out = { persisted: null, usage: null, quota: null };
+  try {
+    if (navigator.storage) {
+      if (navigator.storage.persisted) out.persisted = await navigator.storage.persisted();
+      if (requestPersist && !out.persisted && navigator.storage.persist)
+        out.persisted = await navigator.storage.persist();
+      if (navigator.storage.estimate) {
+        const est = await navigator.storage.estimate();
+        out.usage = est && est.usage != null ? est.usage : null;
+        out.quota = est && est.quota != null ? est.quota : null;
+      }
+    }
+  } catch {}
+  S.storageInfo = out;
+  return out;
 }
 async function loadOpaqueVerified() {
   const saved = await kvGet("opaqueVerified").catch(() => null);
-  S.opaqueVerified = saved && typeof saved === "object" ? saved : {};
+  const normalized = {};
+  if (saved && typeof saved === "object")
+    for (const [id, value] of Object.entries(saved)) normalized[tid(id)] = value;
+  S.opaqueVerified = normalized;
   return S.opaqueVerified;
 }
 async function saveOpaqueVerified() {
-  await kvSet("opaqueVerified", S.opaqueVerified || {}).catch(() => {});
+  const normalized = {};
+  for (const [id, value] of Object.entries(S.opaqueVerified || {})) normalized[tid(id)] = value;
+  S.opaqueVerified = normalized;
+  await kvSet("opaqueVerified", normalized).catch(() => {});
+}
+async function migrateOpaqueCacheKeys() {
+  if (!("caches" in window)) return { migrated: 0, ids: [] };
+  let migrated = 0; const ids = new Set();
+  try {
+    const cache = await caches.open(L.OFFLINE_AUDIO_CACHE);
+    const keys = await cache.keys();
+    const byId = new Map();
+    for (const req of keys) {
+      const id = L.offlineAudioIdFromUrl(req.url);
+      if (!id) continue;
+      ids.add(id);
+      if (!byId.has(id)) byId.set(id, []);
+      byId.get(id).push(req);
+    }
+    for (const [id, reqs] of byId) {
+      const canonical = offlineAudioUrl(id);
+      let hit = await cache.match(canonical).catch(() => null);
+      if (!hit) {
+        for (const req of reqs) {
+          if (req.url === canonical) continue;
+          const res = await cache.match(req).catch(() => null);
+          if (!res) continue;
+          try { await cache.put(canonical, res.clone ? res.clone() : res); migrated++; hit = await cache.match(canonical); break; }
+          catch {}
+        }
+      }
+      if (hit) for (const req of reqs) if (req.url !== canonical) await cache.delete(req).catch(() => {});
+    }
+  } catch {}
+  return { migrated, ids: [...ids] };
 }
 async function opaqueCachePresent(id) {
   if (!("caches" in window)) return false;
   try {
+    await migrateOpaqueCacheKeys();
     const cache = await caches.open(L.OFFLINE_AUDIO_CACHE);
+    if (await cache.match(offlineAudioUrl(id))) return true;
     const keys = await cache.keys();
-    return keys.some((req) => L.offlineAudioIdFromUrl(req.url) === String(id));
+    return keys.some((req) => L.offlineAudioIdFromUrl(req.url) === tid(id));
   } catch { return false; }
 }
 /* Verificación real de una copia local/opaca: cargar la ruta con un audio
-   temporal (metadata + canplay) y exigir duración finita cercana. Existir
-   en Cache API no basta: una respuesta truncada también "existe". */
+   temporal (metadata + canplay) y exigir duración finita cercana. La ruta
+   de verificación lleva musicp3_verify=1: el SW responde solo desde Cache
+   API o 404, nunca desde red, así que online no enmascara un offline roto. */
 function verifyAudioSource(src, expectedDuration, timeoutMs) {
   return new Promise((resolve, reject) => {
     const probe = new Audio();
@@ -876,6 +993,7 @@ function verifyAudioSource(src, expectedDuration, timeoutMs) {
       if (err) {
         err.opaqueDuration = isFinite(duration) ? Math.round(duration * 10) / 10 : String(duration || "");
         err.expectedDuration = expected || "";
+        err.timeout = /timeout/i.test(err.message || "");
         reject(err);
       } else resolve({ duration, expectedDuration: expected });
     };
@@ -890,13 +1008,12 @@ function verifyAudioSource(src, expectedDuration, timeoutMs) {
     };
     const timer = setTimeout(() => {
       const err = new Error("verificación-opaca: timeout esperando metadata/canplay");
-      err.stage = "verificación-opaca"; finish(err);
+      err.stage = "verificación-opaca"; err.timeout = true; finish(err);
     }, timeoutMs || 25000);
     probe.preload = "auto"; probe.muted = true; probe.playsInline = true;
     probe.addEventListener("loadedmetadata", () => {
       metadata = true;
       if (!isFinite(probe.duration)) {
-        // Algunos MP3 anuncian Infinity hasta buscar: se fuerza una vez.
         try { probe.currentTime = expected > 0 ? Math.max(0, expected - 1) : 1e7; } catch {}
         setTimeout(check, 3000);
       }
@@ -912,7 +1029,8 @@ function verifyAudioSource(src, expectedDuration, timeoutMs) {
     try { probe.load(); } catch (e) { finish(e); }
   });
 }
-async function verifyOpaqueAudio(track) {
+async function verifyOpaqueAudio(track, opts) {
+  const options = opts || {};
   await ensureServiceWorker();
   const present = await opaqueCachePresent(track.id);
   if (!present) {
@@ -921,8 +1039,15 @@ async function verifyOpaqueAudio(track) {
     err.expectedDuration = track.duration || "";
     throw err;
   }
+  if (!navigator.serviceWorker || !navigator.serviceWorker.controller) {
+    const err = new Error("verificación-opaca: service worker aún no controla la página");
+    err.stage = "verificación-opaca"; err.cachePresent = true; err.noController = true;
+    err.expectedDuration = track.duration || "";
+    throw err;
+  }
   try {
-    const checked = await verifyAudioSource(offlineAudioUrl(track.id), track.duration);
+    const checked = await verifyAudioSource(offlineAudioUrl(track.id, true), track.duration,
+      options.timeoutMs);
     return { ...checked, cachePresent: true };
   } catch (e) {
     e.cachePresent = true;
@@ -932,14 +1057,20 @@ async function verifyOpaqueAudio(track) {
 }
 async function cacheOpaqueAudio(track, url, stage) {
   // Telegram no permite leer bytes (CORS): respuesta opaca no-cors a Cache
-  // API, clave interna sin token. Arreglo 6: se borra cualquier copia vieja,
-  // se refrescan las claves y NO se marca descargada hasta verificar con un
-  // audio temporal que la ruta interna carga con la duración esperada.
+  // API, clave canónica del scope sin token. No se marca descargada hasta
+  // verificar por la ruta solo-caché del SW con la duración esperada.
+  const storage = await storageDiagnostics(true);
+  if (stage) {
+    stage.storagePersisted = storage.persisted;
+    stage.storageUsage = storage.usage; stage.storageQuota = storage.quota;
+    stage.trackId = tid(track); stage.swScope = S.swScope || APP_BASE_URL;
+  }
   await deleteOpaqueAudio(track.id);
   let via = "service-worker";
   try {
-    const res = await swMessage({ type: "CACHE_OPAQUE_AUDIO", id: track.id, url });
+    const res = await swMessage({ type: "CACHE_OPAQUE_AUDIO", id: tid(track), url });
     if (!res || !res.ok) throw new Error((res && res.error) || "opaque-cache: fallo");
+    if (res.scope) S.swScope = res.scope;
   } catch (e) {
     if (!("caches" in window)) throw e;
     const res = await fetch(url, { mode: "no-cors", credentials: "omit",
@@ -948,47 +1079,70 @@ async function cacheOpaqueAudio(track, url, stage) {
     await cache.put(offlineAudioUrl(track.id), res);
     via = "cache-api";
   }
-  S.opaqueCached.add(track.id);
+  S.opaqueCached.add(tid(track));
   if (stage) { stage.name = "verificación-opaca"; stage.method = "opaque-cache"; }
   setDownloadState(track, 0, "Verificando copia sin conexión…");
   try {
     const checked = await verifyOpaqueAudio(track);
     await loadOpaqueVerified();
-    S.opaqueVerified[track.id] = { duration: checked.duration,
+    S.opaqueVerified[tid(track)] = { duration: checked.duration,
       expectedDuration: track.duration || 0, at: Date.now() };
     await saveOpaqueVerified();
+    await refreshDownloaded().catch(() => {});
+    const presentAfter = await opaqueCachePresent(track.id);
+    if (!presentAfter) throw new Error("verificación-opaca: desapareció tras refresh");
     if (stage) {
       stage.opaqueDuration = Math.round(checked.duration * 10) / 10;
       stage.expectedDuration = track.duration || "";
-      stage.cachePresent = true;
+      stage.cachePresent = true; stage.cachePresentAfterRefresh = presentAfter;
+      stage.trackId = tid(track); stage.swScope = S.swScope || APP_BASE_URL;
+      const after = await storageDiagnostics(false);
+      stage.storagePersisted = after.persisted;
+      stage.storageUsage = after.usage; stage.storageQuota = after.quota;
     }
-    return { via, ...checked };
+    S.downloadedOpaque.add(tid(track)); S.downloaded.add(tid(track));
+    return { via, ...checked, cachePresentAfterRefresh: presentAfter };
   } catch (e) {
-    await deleteOpaqueAudio(track.id);
+    const action = L.opaqueVerifyFailureAction({ cachePresent: e.cachePresent !== false,
+      online: navigator.onLine, timeout: !!e.timeout, noController: !!e.noController,
+      freshDownload: true });
+    if (action === "delete") await deleteOpaqueAudio(track.id);
     if (stage) {
       stage.name = "verificación-opaca"; stage.method = "opaque-cache";
       stage.opaqueDuration = e.opaqueDuration || "";
       stage.expectedDuration = e.expectedDuration || track.duration || "";
       stage.cachePresent = e.cachePresent == null ? await opaqueCachePresent(track.id) : e.cachePresent;
+      stage.cachePresentAfterRefresh = stage.cachePresent;
+      stage.trackId = tid(track); stage.swScope = S.swScope || APP_BASE_URL;
     }
     throw e;
   }
 }
 async function deleteOpaqueAudio(id) {
-  S.downloadedOpaque.delete(id); S.opaqueCached.delete(id); S.downloaded.delete(id);
-  if (S.opaqueVerified && S.opaqueVerified[id]) {
-    delete S.opaqueVerified[id]; await saveOpaqueVerified();
+  const key = tid(id);
+  S.downloadedOpaque.delete(key); S.opaqueCached.delete(key); S.downloaded.delete(key);
+  S.opaqueBroken.delete(key);
+  S.lostOpaqueDownloads = (S.lostOpaqueDownloads || []).filter((x) => tid(x) !== key);
+  if (S.opaqueVerified && S.opaqueVerified[key]) {
+    delete S.opaqueVerified[key]; await saveOpaqueVerified();
   }
-  try { await swMessage({ type: "DELETE_OPAQUE_AUDIO", id }, 10000); } catch {}
+  try { await swMessage({ type: "DELETE_OPAQUE_AUDIO", id: key }, 10000); } catch {}
   if ("caches" in window) {
     const cache = await caches.open(L.OFFLINE_AUDIO_CACHE).catch(() => null);
-    if (cache) await cache.delete(offlineAudioUrl(id)).catch(() => {});
+    if (cache) {
+      await cache.delete(offlineAudioUrl(key)).catch(() => {});
+      for (const req of await cache.keys().catch(() => []))
+        if (L.offlineAudioIdFromUrl(req.url) === key) await cache.delete(req).catch(() => {});
+    }
   }
 }
-/* Reconciliación al arrancar: descargada solo si hay blob válido u opaca
-   presente Y verificada. Lo marcado sin copia se desmarca; las partes
-   huérfanas/viejas se limpian y nunca cuentan como descarga. */
+/* Reconciliación: descargada solo si hay blob válido u opaca presente Y
+   verificada. Si una verificada desapareció (eviction de Safari), NO se
+   borra su registro: queda como perdida para re-descargar online y nunca
+   se muestra como descargada mientras no esté. */
 async function refreshDownloaded() {
+  await ensureServiceWorker().catch(() => null);
+  await migrateOpaqueCacheKeys().catch(() => null);
   await loadOpaqueVerified();
   const keys = await tx("blobs", "readonly", (s) => s.getAllKeys()).catch(() => []);
   const validBlobIds = [], partIds = new Set();
@@ -997,9 +1151,9 @@ async function refreshDownloaded() {
     const k = String(key);
     if (k.startsWith("part:")) {
       const rest = k.slice(5), cut = rest.lastIndexOf(":");
-      if (cut > 0) partIds.add(rest.slice(0, cut));
+      if (cut > 0) partIds.add(tid(rest.slice(0, cut)));
     } else if (k.startsWith("audio:")) {
-      const id = k.slice(6), track = trackById(id);
+      const id = tid(k.slice(6)), track = trackById(id);
       const blob = await blobGet(k).catch(() => null);
       const verdict = blob ? L.verifyDownload(blob.size, track ? track.size || 0 : 0, blob.type) : { ok: false };
       if (blob && verdict.ok) validBlobIds.push(id);
@@ -1012,7 +1166,7 @@ async function refreshDownloaded() {
       const cache = await caches.open(L.OFFLINE_AUDIO_CACHE);
       for (const req of await cache.keys()) {
         const id = L.offlineAudioIdFromUrl(req.url);
-        if (id) opaqueIds.push(id);
+        if (id && !opaqueIds.includes(id)) opaqueIds.push(id);
       }
     } catch {}
   }
@@ -1021,7 +1175,7 @@ async function refreshDownloaded() {
   const active = typeof downloadInFlight !== "undefined" && downloadInFlight.size > 0;
   for (const id of partIds) {
     if (active && downloadInFlight.has(id)) { keepPartIds.push(id); continue; }
-    if (!proxy || !trackById(id)) continue; // sin proxy las partes no sirven
+    if (!proxy || !trackById(id)) continue;
     const meta = await kvGet("download:" + id).catch(() => null);
     if (meta && meta.at && Date.now() - meta.at < 7 * 86400000) keepPartIds.push(id);
   }
@@ -1029,8 +1183,7 @@ async function refreshDownloaded() {
     validBlobIds, opaqueIds, verifiedOpaqueIds: Object.keys(S.opaqueVerified || {}),
     partIds: [...partIds], keepPartIds,
   });
-  for (const id of reconciled.staleVerified) delete S.opaqueVerified[id];
-  if (reconciled.staleVerified.length) await saveOpaqueVerified();
+  S.lostOpaqueDownloads = (reconciled.lostVerified || []).filter((id) => trackById(id));
   S.downloaded = new Set(reconciled.downloaded);
   S.downloadedOpaque = new Set(reconciled.downloadedOpaque);
   S.opaqueCached = new Set(reconciled.opaqueCached);
@@ -1041,15 +1194,18 @@ async function refreshDownloaded() {
   }
   S.lastReconcile = { at: Date.now(), invalidBlobs, partsCleared,
     opaquePresent: opaqueIds.length, opaqueVerified: S.downloadedOpaque.size,
-    unverifiedOpaque: reconciled.unverifiedOpaque };
+    unverifiedOpaque: reconciled.unverifiedOpaque,
+    lostOpaqueDownloads: [...S.lostOpaqueDownloads] };
   return S.lastReconcile;
 }
-/* Opacas de arreglos anteriores: no cuentan hasta verificarlas una vez. */
+/* Opacas sin verificar de arreglos anteriores: solo se verifican online y
+   un fallo/timeout NO las borra; quedan pendientes, no cuentan aún. */
 async function verifyLegacyOpaqueDownloads() {
-  const pending = [...(S.opaqueCached || [])].filter((id) => !S.downloadedOpaque.has(id));
-  for (const id of pending) {
-    const track = trackById(id);
-    if (!track) { await deleteOpaqueAudio(id); continue; }
+  if (!navigator.onLine) return 0;
+  const pending = [...(S.opaqueCached || [])].filter((id) => !S.downloadedOpaque.has(tid(id)));
+  for (const rawId of pending) {
+    const id = tid(rawId), track = trackById(id);
+    if (!track) continue;
     try {
       const checked = await verifyOpaqueAudio(track);
       S.opaqueVerified[id] = { duration: checked.duration,
@@ -1057,86 +1213,200 @@ async function verifyLegacyOpaqueDownloads() {
       await saveOpaqueVerified();
       S.downloadedOpaque.add(id); S.downloaded.add(id);
       await clearDownloadParts(track).catch(() => {});
-    } catch { await deleteOpaqueAudio(id); }
+    } catch { /* no destructivo: se reintenta en otro arranque online */ }
   }
   if (pending.length) render();
   return pending.length;
 }
-/* Antes de reproducir/descargar una canción concreta: verificar su copia.
-   Si está marcada pero incompleta, se limpia y se rehace; nunca cache-hit
-   ciego ni error de trozo como resultado final. */
+let recoveringLostOpaque = false;
+async function recoverLostOpaqueDownloads() {
+  if (recoveringLostOpaque || !navigator.onLine || !S.token) return 0;
+  const lost = [...(S.lostOpaqueDownloads || [])].map(tid).filter((id) => trackById(id));
+  if (!lost.length) return 0;
+  recoveringLostOpaque = true;
+  let recovered = 0;
+  try {
+    toast("Safari había soltado " + lost.length + " descarga(s); recuperándolas…");
+    for (const id of lost) {
+      const track = trackById(id);
+      if (!track) continue;
+      try { await downloadTrack(track, true); recovered++; } catch {}
+    }
+    await refreshDownloaded().catch(() => {});
+    if (recovered) toast("Descargas recuperadas: " + recovered + ".");
+    else if (S.lostOpaqueDownloads.length)
+      toast("Hay descargas que Safari soltó y no se pudieron recuperar; vuelve a descargarlas.");
+    render();
+  } finally { recoveringLostOpaque = false; }
+  return recovered;
+}
+/* Antes de reproducir/descargar: una opaca verificada y presente se cree
+   sin re-verificar (clave: offline no debe destruirla por timeout). Solo
+   se verifica online si nunca se verificó, y el fallo no la borra. */
 async function reconcileTrackDownload(track) {
+  const id = tid(track);
   let partsCleared = 0;
-  const blob = await blobGet("audio:" + track.id).catch(() => null);
+  const blob = await blobGet("audio:" + id).catch(() => null);
   if (blob) {
     const sizeCheck = L.verifyDownload(blob.size, track.size || 0, blob.type);
     if (sizeCheck.ok) {
-      const src = URL.createObjectURL(blob);
-      try {
-        const checked = await verifyAudioSource(src, track.duration);
-        URL.revokeObjectURL(src);
-        partsCleared += await clearDownloadParts(track).catch(() => 0);
-        S.downloaded.add(track.id);
-        return { kind: "blob", blob, duration: checked.duration,
-          cachePresent: await opaqueCachePresent(track.id), partsCleared };
-      } catch { URL.revokeObjectURL(src); }
-    }
-    await blobDel("audio:" + track.id).catch(() => {});
-    S.downloaded.delete(track.id);
-  }
-  const present = await opaqueCachePresent(track.id);
-  if (present) {
-    S.opaqueCached.add(track.id);
-    try {
-      const checked = await verifyOpaqueAudio(track);
-      await loadOpaqueVerified();
-      S.opaqueVerified[track.id] = { duration: checked.duration,
-        expectedDuration: track.duration || 0, at: Date.now() };
-      await saveOpaqueVerified();
-      S.downloadedOpaque.add(track.id); S.downloaded.add(track.id);
       partsCleared += await clearDownloadParts(track).catch(() => 0);
-      return { kind: "opaque", duration: checked.duration, cachePresent: true, partsCleared };
-    } catch { await deleteOpaqueAudio(track.id); }
-  } else {
-    S.opaqueCached.delete(track.id); S.downloadedOpaque.delete(track.id);
-    if (!blob) S.downloaded.delete(track.id);
+      S.downloaded.add(id);
+      return { kind: "blob", blob, duration: track.duration || 0,
+        cachePresent: await opaqueCachePresent(id), partsCleared };
+    }
+    if (navigator.onLine) {
+      await blobDel("audio:" + id).catch(() => {});
+      S.downloaded.delete(id);
+    } else {
+      return { kind: "blob", blob, duration: track.duration || 0,
+        cachePresent: await opaqueCachePresent(id), partsCleared };
+    }
   }
+  const present = await opaqueCachePresent(id);
+  if (present) {
+    S.opaqueCached.add(id);
+    await loadOpaqueVerified();
+    const verified = S.opaqueVerified[id];
+    if (verified && !S.opaqueBroken.has(id)) {
+      S.downloadedOpaque.add(id); S.downloaded.add(id);
+      partsCleared += await clearDownloadParts(track).catch(() => 0);
+      return { kind: "opaque", duration: verified.duration || track.duration || 0,
+        cachePresent: true, partsCleared, verified: true };
+    }
+    if (navigator.onLine && !S.opaqueBroken.has(id)) {
+      try {
+        const checked = await verifyOpaqueAudio(track);
+        S.opaqueVerified[id] = { duration: checked.duration,
+          expectedDuration: track.duration || 0, at: Date.now() };
+        await saveOpaqueVerified();
+        S.downloadedOpaque.add(id); S.downloaded.add(id);
+        partsCleared += await clearDownloadParts(track).catch(() => 0);
+        return { kind: "opaque", duration: checked.duration, cachePresent: true, partsCleared, verified: true };
+      } catch {
+        // Presente pero no verificable ahora: no se borra ni cuenta como
+        // descargada verificada; reproducir puede intentarlo igualmente.
+        return { kind: "opaque-unverified", duration: track.duration || 0,
+          cachePresent: true, partsCleared, verified: false };
+      }
+    }
+    return { kind: "opaque-unverified", duration: track.duration || 0,
+      cachePresent: true, partsCleared, verified: false };
+  }
+  S.opaqueCached.delete(id); S.downloadedOpaque.delete(id);
+  if (!blob) S.downloaded.delete(id);
+  if (S.opaqueVerified && S.opaqueVerified[id] && !S.lostOpaqueDownloads.includes(id))
+    S.lostOpaqueDownloads.push(id);
   partsCleared += await clearDownloadParts(track).catch(() => 0);
   return { kind: null, cachePresent: false, partsCleared };
 }
-async function artUrl(track) {
-  const cached = S.artUrls.get(track.id);
+async function artUrl(track, allowFallback) {
+  const cached = S.artUrls.get(tid(track));
   if (cached) return cached;
   let url = null;
-  const blob = await blobGet("art:" + track.id).catch(() => null);
-  if (blob && blob.size) url = URL.createObjectURL(blob); // manual/incrustada/externa guardada
-  else if (track.artworkUrl && (track.artwork === "external" || track.artwork === "itunes" || track.embeddedState === "missing")) url = track.artworkUrl;
-  // Externa provisional visible mientras la incrustada se reintenta; cuando
-  // la incrustada llega, su blob sustituye. Nunca miniatura de Telegram.
-  if (url) S.artUrls.set(track.id, url);
+  const blob = await blobGet("art:" + tid(track)).catch(() => null);
+  if (blob && await validateImageBlob(blob)) url = URL.createObjectURL(blob);
+  else if (blob) await blobDel("art:" + tid(track)).catch(() => {});
+  if (!url && track.artworkUrl && (track.artwork === "external" || track.artwork === "itunes" || track.embeddedState === "missing"))
+    url = track.artworkUrl;
+  if (!url && allowFallback !== false) {
+    const fb = await blobGet("art-fallback:" + tid(track)).catch(() => null);
+    if (fb && await validateImageBlob(fb)) url = URL.createObjectURL(fb);
+    else if (track.artworkFallbackUrl) url = track.artworkFallbackUrl;
+  }
+  if (url) S.artUrls.set(tid(track), url);
   return url;
 }
 function artImg(track, cls) {
-  const cached = S.artUrls.get(track.id);
-  const src = cached || ((track.artwork === "external" || track.artwork === "itunes" || track.embeddedState === "missing") ? track.artworkUrl || "" : "");
+  const cached = S.artUrls.get(tid(track));
+  const src = cached || ((track.artwork === "external" || track.artwork === "itunes" || track.embeddedState === "missing") ? track.artworkUrl || track.artworkFallbackUrl || "" : "");
   const initial = esc((track.title || "M").trim().slice(0, 1).toUpperCase() || "M");
-  return `<span class="art ${cls || ""}" data-art-track="${esc(track.id)}" aria-hidden="true">` +
-    (src ? `<img src="${esc(src)}" alt="" loading="lazy" decoding="async">` : "") +
+  return `<span class="art ${cls || ""}" data-art-track="${esc(tid(track))}" aria-hidden="true">` +
+    (src ? `<img data-art-img="${esc(tid(track))}" src="${esc(src)}" alt="" loading="lazy" decoding="async">` : "") +
     `<span class="art-ph">${initial}</span></span>`;
 }
-/* Pinta la portada ya resuelta en todos sus sitios sin re-renderizar. */
+/* Pinta la portada ya resuelta en todos sus sitios sin re-renderizar.
+   Antes de pintar se prueba que decodifica: nada de icono roto del navegador. */
 async function updateArtworkDom(track) {
   if (!track) return;
   const url = await artUrl(track);
   if (!url) return;
+  if (!(await probeImageUrl(url))) { await handleBrokenArtwork(track, url, null); return; }
   document.querySelectorAll("[data-art-track]").forEach((el) => {
-    if (el.dataset.artTrack !== track.id) return;
+    if (el.dataset.artTrack !== tid(track)) return;
     let img = el.querySelector("img");
-    if (!img) { img = document.createElement("img"); img.alt = ""; img.decoding = "async"; el.prepend(img); }
+    if (!img) {
+      img = document.createElement("img"); img.alt = ""; img.decoding = "async";
+      img.dataset.artImg = tid(track); el.prepend(img);
+    }
     if (img.getAttribute("src") !== url) img.src = url;
     el.classList.add("has-art");
   });
 }
+const brokenArtworkTimers = new Map();
+async function handleBrokenArtwork(track, brokenSrc, imgEl) {
+  if (!track) return;
+  const id = tid(track);
+  const prev = S.brokenArtwork.get(id) || { id, count: 0 };
+  prev.count++; prev.at = Date.now(); prev.title = track.title || "";
+  S.brokenArtwork.set(id, prev);
+  track.artworkBroken = true; track.artworkBrokenAt = Date.now();
+  // Marcador de marca visible en todos los sitios, nunca icono de error.
+  document.querySelectorAll("[data-art-track]").forEach((el) => {
+    if (el.dataset.artTrack !== id) return;
+    el.classList.remove("has-art");
+    el.querySelectorAll("img").forEach((img) => img.remove());
+  });
+  if (imgEl) imgEl.remove();
+  clearArtUrl(id);
+  const wasBlob = String(brokenSrc || "").startsWith("blob:");
+  if (wasBlob) await blobDel("art:" + id).catch(() => {});
+  if (track.artworkUrl && brokenSrc === track.artworkUrl) track.artworkUrl = null;
+  await putOf("tracks", track).catch(() => {});
+  await saveArtworkDiagnostic(track, track.artworkDiag || {}).catch(() => {});
+  // Fallback alternativo (p. ej. CAA si Deezer pintó roto) antes de rebuscar.
+  const fbBlob = await blobGet("art-fallback:" + id).catch(() => null);
+  let fallbackUrl = null;
+  if (fbBlob && await validateImageBlob(fbBlob)) fallbackUrl = URL.createObjectURL(fbBlob);
+  else if (track.artworkFallbackUrl && track.artworkFallbackUrl !== brokenSrc)
+    fallbackUrl = track.artworkFallbackUrl;
+  if (fallbackUrl && await probeImageUrl(fallbackUrl)) {
+    S.artUrls.set(id, fallbackUrl);
+    track.artworkBroken = false;
+    await putOf("tracks", track).catch(() => {});
+    await updateArtworkDom(track);
+    return;
+  }
+  if (fallbackUrl && String(fallbackUrl).startsWith("blob:")) URL.revokeObjectURL(fallbackUrl);
+  // Reencolar Deezer/CAA una vez por intento con backoff acotado.
+  if (!navigator.onLine || prev.count > 3 || brokenArtworkTimers.has(id)) return;
+  const delay = Math.min(60000, 3000 * Math.pow(2, prev.count - 1));
+  track.artworkRetryAt = Date.now() + delay;
+  await putOf("tracks", track).catch(() => {});
+  const timer = setTimeout(() => {
+    brokenArtworkTimers.delete(id);
+    enrichTrackArtwork(track, false, { externalOnly: true, forceExternal: true }).catch(() => {});
+  }, delay);
+  brokenArtworkTimers.set(id, timer);
+}
+document.addEventListener("error", (ev) => {
+  const img = ev.target;
+  if (!img || img.tagName !== "IMG") return;
+  const holder = img.closest ? img.closest(".art") : null;
+  if (!holder) return;
+  holder.classList.remove("has-art");
+  const src = img.getAttribute("src") || "";
+  const id = img.dataset.artImg || holder.dataset.artTrack || "";
+  img.remove();
+  const track = id ? trackById(id) : null;
+  if (track) handleBrokenArtwork(track, src, null).catch(() => {});
+  else if (holder.dataset.artist) {
+    const key = holder.dataset.artist;
+    const old = S.artistUrls.get(key);
+    if (old && String(old).startsWith("blob:")) URL.revokeObjectURL(old);
+    S.artistUrls.delete(key);
+  }
+}, true);
 let artObserver = null;
 async function hydrateArtwork(root, onlyIds) {
   const els = [...(root || document).querySelectorAll("[data-art-track]")];
@@ -1163,9 +1433,10 @@ async function hydrateArtwork(root, onlyIds) {
 
 async function playTrack(id, queueIds) {
   const track = trackById(id); if (!track) return;
-  if (queueIds && queueIds.length) { S.queue = [...queueIds]; S.qIndex = S.queue.indexOf(id); }
-  else if (!S.queue.includes(id)) { S.queue = [id]; S.qIndex = 0; }
-  else S.qIndex = S.queue.indexOf(id);
+  id = tid(track);
+  if (queueIds && queueIds.length) { S.queue = queueIds.map(tid); S.qIndex = S.queue.indexOf(id); }
+  else if (!S.queue.map(tid).includes(id)) { S.queue = [id]; S.qIndex = 0; }
+  else { S.queue = S.queue.map(tid); S.qIndex = S.queue.indexOf(id); }
   enqueueArtwork(track, 0);
   await loadAndPlay(track);
   const next = nextIndex(false);
@@ -1181,19 +1452,19 @@ async function loadAndPlay(track) {
     const local = await reconcileTrackDownload(track);
     if (local.kind === "blob" && local.blob) {
       objectUrl = URL.createObjectURL(local.blob); audio.src = objectUrl; sourceKind = "blob";
-    } else if (local.kind === "opaque") {
+    } else if (local.kind === "opaque" || local.kind === "opaque-unverified") {
       await ensureServiceWorker();
       audio.src = offlineAudioUrl(track.id); sourceKind = "opaque";
     } else if (track.source === "telegram" && track.fileId) {
       if (!navigator.onLine) {
-        toast(S.opaqueCached.has(track.id) || local.cachePresent
+        toast(S.opaqueCached.has(tid(track)) || local.cachePresent
           ? "La copia sin conexión no quedó completa, conéctate y vuelve a descargarla."
           : "Esta canción no está descargada y no hay conexión.");
         return;
       }
       audio.src = await tgFileUrl(track.fileId); sourceKind = "stream";
     } else { toast("No hay audio para esta canción."); return; }
-    currentSourceKind = sourceKind; currentSourceTrackId = track.id;
+    currentSourceKind = sourceKind; currentSourceTrackId = tid(track);
     await audio.play();
     track.playCount = (track.playCount || 0) + 1; track.lastPlayedAt = Date.now();
     await putOf("tracks", track);
@@ -1202,12 +1473,16 @@ async function loadAndPlay(track) {
   } catch (e) {
     if (e.name === "AbortError") return;
     if (sourceKind === "opaque") {
-      await deleteOpaqueAudio(track.id); await clearDownloadParts(track).catch(() => {});
+      // No borrar una opaca verificada por un fallo de reproducción: puede
+      // ser Safari/Range. Queda marcada rota en memoria para rehacerla
+      // online; si Safari la soltó, refresh la detecta como perdida.
+      S.opaqueBroken.add(tid(track));
+      await refreshDownloaded().catch(() => {});
       render();
       if (navigator.onLine && track.source === "telegram" && track.fileId) {
         try {
           audio.src = await tgFileUrl(track.fileId);
-          currentSourceKind = "stream"; currentSourceTrackId = track.id;
+          currentSourceKind = "stream"; currentSourceTrackId = tid(track);
           await audio.play(); updateMediaSession(track); return;
         } catch {}
       }
@@ -1227,10 +1502,10 @@ let explicitDownloadActive = false;
 const downloadInFlight = new Map(); // id -> Promise (dedupe total)
 let downloadChain = Promise.resolve();
 function setDownloadState(track, pct, label) {
-  if (pct == null) S.downloading.delete(track.id);
-  else S.downloading.set(track.id, { pct, label: label || "" });
+  if (pct == null) S.downloading.delete(tid(track));
+  else S.downloading.set(tid(track), { pct, label: label || "" });
   document.querySelectorAll("[data-dl-status]").forEach((el) => {
-    if (el.dataset.dlStatus !== track.id) return;
+    if (el.dataset.dlStatus !== tid(track)) return;
     el.textContent = pct == null ? "" : (label || ("Descargando " + pct + "%"));
     el.hidden = pct == null;
   });
@@ -1248,7 +1523,7 @@ const partKey = (id, index) => "part:" + id + ":" + index;
 async function loadDownloadParts(track, total) {
   const existing = new Map();
   const keys = await tx("blobs", "readonly", (st) => st.getAllKeys()).catch(() => []);
-  const prefix = "part:" + track.id + ":";
+  const prefix = "part:" + tid(track) + ":";
   for (const key of keys || []) {
     if (!String(key).startsWith(prefix)) continue;
     const index = Number(String(key).slice(prefix.length));
@@ -1264,12 +1539,12 @@ async function loadDownloadParts(track, total) {
 }
 async function clearDownloadParts(track) {
   const keys = await tx("blobs", "readonly", (st) => st.getAllKeys()).catch(() => []);
-  const prefix = "part:" + track.id + ":";
+  const prefix = "part:" + tid(track) + ":";
   let cleared = 0;
   for (const key of keys || []) if (String(key).startsWith(prefix)) {
     await blobDel(key).catch(() => {}); cleared++;
   }
-  await kvDel("download:" + track.id).catch(() => {});
+  await kvDel("download:" + tid(track)).catch(() => {});
   return cleared;
 }
 function xhrArrayBuffer(url, range) {
@@ -1478,7 +1753,9 @@ async function probeCorsChunk(track, info) {
 async function downloadTrackInner(track, silent) {
   const stage = { name: "caché local", bytes: 0, expected: track.size || 0, mime: track.mime || "",
     method: "", chunk: "", receivedBytes: "", status: "", contentRange: "", contentType: "", attempt: "",
-    opaqueDuration: "", expectedDuration: track.duration || "", cachePresent: "", partsCleared: 0 };
+    opaqueDuration: "", expectedDuration: track.duration || "", cachePresent: "", partsCleared: 0,
+    trackId: tid(track), swScope: S.swScope || APP_BASE_URL, storagePersisted: null,
+    storageUsage: null, storageQuota: null, cachePresentAfterRefresh: "" };
   let opaqueAttempted = false;
   const diagnosticFields = () => ({
     bytes: stage.bytes, expected: stage.expected, mime: stage.mime,
@@ -1486,7 +1763,9 @@ async function downloadTrackInner(track, silent) {
     status: stage.status, contentRange: stage.contentRange, contentType: stage.contentType,
     attempt: stage.attempt, opaqueDuration: stage.opaqueDuration,
     expectedDuration: stage.expectedDuration, cachePresent: stage.cachePresent,
-    partsCleared: stage.partsCleared,
+    partsCleared: stage.partsCleared, trackId: stage.trackId, swScope: stage.swScope,
+    storagePersisted: stage.storagePersisted, storageUsage: stage.storageUsage,
+    storageQuota: stage.storageQuota, cachePresentAfterRefresh: stage.cachePresentAfterRefresh,
   });
   const fail = async (e) => {
     const info = L.downloadErrorInfo(e);
@@ -1518,10 +1797,10 @@ async function downloadTrackInner(track, silent) {
     setDownloadState(track, 0, "Guardando para sin conexión…");
     const checked = await cacheOpaqueAudio(track, info.directUrl || info.url, stage);
     // Solo tras verificar duración/canplay se marca descargada.
-    S.downloadedOpaque.add(track.id); S.downloaded.add(track.id);
+    S.downloadedOpaque.add(tid(track)); S.downloaded.add(tid(track));
     stage.partsCleared += await clearDownloadParts(track).catch(() => 0);
     stage.name = "verificación-opaca"; stage.method = "opaque-cache";
-    stage.cachePresent = true;
+    stage.cachePresent = true; stage.cachePresentAfterRefresh = true;
     return finishOk(resultText + " vía " + checked.via +
       "; verificada con duración " + (Math.round(checked.duration * 10) / 10) + " s", "ok-opaque");
   };
@@ -1532,7 +1811,7 @@ async function downloadTrackInner(track, silent) {
     const local = await reconcileTrackDownload(track);
     stage.partsCleared += local.partsCleared || 0;
     stage.cachePresent = !!local.cachePresent;
-    if (local.kind) {
+    if (local.kind === "blob" || local.kind === "opaque") {
       stage.name = "caché local";
       stage.method = local.kind === "opaque" ? "opaque-cache" : "caché local";
       stage.bytes = local.blob ? local.blob.size : "";
@@ -1569,7 +1848,7 @@ async function downloadTrackInner(track, silent) {
       stage.opaqueDuration = Math.round(checked.duration * 10) / 10;
     } finally { URL.revokeObjectURL(src); }
     stage.partsCleared += await clearDownloadParts(track).catch(() => 0);
-    S.downloaded.add(track.id);
+    S.downloaded.add(tid(track));
     return finishOk(proxy ? "descargada legible vía tu proxy propio y verificada"
       : "descargada legible por trozos y verificada", "ok");
   } catch (e) {
@@ -1580,7 +1859,7 @@ async function downloadTrackInner(track, silent) {
     if (!opaqueAttempted && L.shouldFallbackToOpaque(e, stage.name, navigator.onLine)) {
       try {
         await blobDel("audio:" + track.id).catch(() => {});
-        S.downloaded.delete(track.id);
+        S.downloaded.delete(tid(track));
         const info = await tgFileInfo(track.fileId);
         stage.expected = info.size || stage.expected;
         return await saveOpaqueOnce(info,
@@ -1593,7 +1872,7 @@ async function downloadTrackInner(track, silent) {
 }
 function downloadTrack(track, silent) {
   if (!track) return Promise.resolve(false);
-  if (downloadInFlight.has(track.id)) return downloadInFlight.get(track.id);
+  if (downloadInFlight.has(tid(track))) return downloadInFlight.get(tid(track));
   const job = downloadChain.then(async () => {
     const wasExplicit = !silent;
     if (wasExplicit) explicitDownloadActive = true;
@@ -1605,20 +1884,20 @@ function downloadTrack(track, silent) {
   });
   // La cadena sigue aunque esta falle: una descarga mala no bloquea las demás.
   downloadChain = job.catch(() => {});
-  downloadInFlight.set(track.id, job);
-  job.catch(() => {}).finally(() => downloadInFlight.delete(track.id));
+  downloadInFlight.set(tid(track), job);
+  job.catch(() => {}).finally(() => downloadInFlight.delete(tid(track)));
   return job;
 }
 async function cacheInBackground(track) {
   // Oportunista y en la misma cola: jamás compite con una descarga pedida.
-  if (S.downloaded.has(track.id) || track.source !== "telegram" || !navigator.onLine) return;
+  if (S.downloaded.has(tid(track)) || track.source !== "telegram" || !navigator.onLine) return;
   if (!L.validProxyUrl(S.settings && S.settings.proxyUrl)) return; // opaca solo si la pides
   if (explicitDownloadActive || downloadInFlight.size) return;
   try { await downloadTrack(track, true); } catch { /* la caché es oportunista */ }
 }
 async function downloadMany(ids, label) {
   await refreshDownloaded().catch(() => {});
-  const list = ids.map(trackById).filter(Boolean).filter((t) => !S.downloaded.has(t.id));
+  const list = ids.map(tid).map(trackById).filter(Boolean).filter((t) => !S.downloaded.has(tid(t)));
   if (!list.length) { toast("Ya está todo descargado."); return; }
   let done = 0, failed = 0; let firstError = "";
   toast(`Descargando ${label}: 0/${list.length}…`);
@@ -1633,8 +1912,8 @@ async function downloadMany(ids, label) {
   render();
 }
 async function removeDownload(track) {
-  await blobDel("audio:" + track.id); await clearDownloadParts(track);
-  await deleteOpaqueAudio(track.id); S.downloaded.delete(track.id); S.opaqueCached.delete(track.id);
+  await blobDel("audio:" + tid(track)); await clearDownloadParts(track);
+  await deleteOpaqueAudio(track.id); S.downloaded.delete(tid(track)); S.opaqueCached.delete(tid(track));
   toast("Descarga eliminada de este dispositivo."); render();
 }
 function preloadNext() {
@@ -1705,7 +1984,7 @@ setInterval(() => {
 
 async function updateMediaSession(track) {
   if (!("mediaSession" in navigator)) return;
-  const art = S.artUrls.get(track.id) || (await artUrl(track).catch(() => null));
+  const art = S.artUrls.get(tid(track)) || (await artUrl(track).catch(() => null));
   navigator.mediaSession.metadata = new MediaMetadata({
     title: track.title, artist: track.artist, album: track.album || "",
     artwork: art ? [{ src: art, sizes: "1200x1200" }] : [],
@@ -1848,8 +2127,8 @@ function routeFromHash() {
 
 /* ---------- Vistas ---------- */
 function trackRow(t, queueIds) {
-  const isCur = current() && current().id === t.id;
-  const downloaded = S.downloaded.has(t.id);
+  const isCur = current() && tid(current()) === tid(t);
+  const downloaded = S.downloaded.has(tid(t));
   return `<div class="track-row ${isCur ? "playing" : ""}">
     <button class="track-main" data-act="play" data-id="${esc(t.id)}" data-queue="${esc((queueIds || []).join(","))}"
       aria-label="Reproducir ${esc(t.title)} de ${esc(t.artist)}">
@@ -1956,10 +2235,10 @@ function artistPhoto(entry, cls) {
   if (saved && saved.manualPhoto) {
     const url = S.artistUrls.get(entry.key);
     return `<span class="art artist-art ${cls || ""}" data-artist="${esc(entry.key)}" aria-hidden="true">` +
-      (url ? `<img src="${esc(url)}" alt="">` : "") + `<span class="art-ph">${initial}</span></span>`;
+      (url ? `<img data-artist-img="${esc(entry.key)}" src="${esc(url)}" alt="">` : "") + `<span class="art-ph">${initial}</span></span>`;
   }
   if (saved && saved.photoUrl) {
-    return `<span class="art artist-art ${cls || ""}" aria-hidden="true"><img src="${esc(saved.photoUrl)}" alt="" loading="lazy" decoding="async"><span class="art-ph">${initial}</span></span>`;
+    return `<span class="art artist-art ${cls || ""}" data-artist="${esc(entry.key)}" aria-hidden="true"><img data-artist-img="${esc(entry.key)}" src="${esc(saved.photoUrl)}" alt="" loading="lazy" decoding="async"><span class="art-ph">${initial}</span></span>`;
   }
   const sample = entry.main[0] || entry.collab[0];
   return sample ? artImg(sample, "artist-art " + (cls || ""))
@@ -2075,7 +2354,8 @@ function viewSettings() {
         <div class="stat"><div class="n">${a.itunes}</div><div class="l">iTunes</div></div>
         <div class="stat"><div class="n">${a.manual}</div><div class="l">manuales</div></div>
         <div class="stat"><div class="n">${a.missing + a.pending}</div><div class="l">sin portada</div></div>
-        <div class="stat"><div class="n">${a.failed}</div><div class="l">fallidas</div></div></div>`; })()}
+        <div class="stat"><div class="n">${a.failed}</div><div class="l">fallidas</div></div>
+        <div class="stat"><div class="n">${a.broken || 0}</div><div class="l">rotas al pintar</div></div></div>`; })()}
       ${S.lastArtworkError ? `<p class="error small">Último fallo de portada: ${esc(S.lastArtworkError)}</p>` : ""}
       <div class="row row-mt"><button class="btn secondary" data-act="artwork-reprocess">Rehacer portadas desde los archivos</button>
       <button class="btn secondary" data-act="artwork-external">Buscar portadas en Deezer, Cover Art Archive e iTunes</button>
@@ -2279,7 +2559,7 @@ function menuView() {
     ${item("play-next", "next", "Reproducir siguiente")}
     ${item("queue-add", "plus", "Añadir a la cola")}
     ${item("fav", t.favorite ? "heartFill" : "heart", t.favorite ? "Quitar de favoritas" : "Añadir a favoritas")}
-    ${S.downloaded.has(t.id)
+    ${S.downloaded.has(tid(t))
       ? item("download-remove", "downloaded", "Eliminar descarga")
       : S.downloading.has(t.id)
         ? item("download", "download", esc(S.downloading.get(t.id).label || "Descargando…"))
@@ -2390,9 +2670,11 @@ async function exportBackup() {
 async function importBackup(file) {
   try {
     const data = L.validateImport(JSON.parse(await file.text()));
-    for (const t of data.tracks) { if (!trackById(t.id)) S.tracks.push(t); await putOf("tracks", t); }
-    for (const p of data.playlists || []) {
-      if (!S.playlists.some((x) => x.id === p.id)) S.playlists.push(p);
+    for (const raw of data.tracks) { const t = { ...raw, id: tid(raw) };
+      if (!trackById(t.id)) S.tracks.push(t); await putOf("tracks", t); }
+    for (const raw of data.playlists || []) {
+      const p = { ...raw, id: tid(raw), trackIds: (raw.trackIds || []).map(tid) };
+      if (!S.playlists.some((x) => tid(x) === tid(p))) S.playlists.push(p);
       await putOf("playlists", p);
     }
     for (const a of data.artists || []) { S.artists.set(a.key, a); await putOf("artists", a); }
@@ -2423,8 +2705,9 @@ function bind() {
       if (input.dataset.actFile === "import") importBackup(file);
       if (input.dataset.actFile === "track-art") {
         const t = trackById(input.dataset.id); if (!t) return;
-        await blobSet("art:" + t.id, file);
-        t.artwork = "manual"; t.artworkError = ""; S.artUrls.delete(t.id);
+        if (!(await validateImageBlob(file))) { toast("Esa imagen no se puede leer como portada."); return; }
+        await blobSet("art:" + tid(t), file);
+        t.artwork = "manual"; t.artworkError = ""; t.artworkBroken = false; clearArtUrl(t.id);
         await putOf("tracks", t);
         toast("Portada manual guardada. Manda siempre."); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
       }
@@ -2478,7 +2761,7 @@ document.addEventListener("click", async (ev) => {
       catch { toast("No se pudo copiar; selecciónalo en Ajustes."); }
       break; }
     case "track-art-remove": { const t = trackById(id); if (t) {
-      await blobDel("art:" + t.id); S.artUrls.delete(t.id);
+      await blobDel("art:" + tid(t)); clearArtUrl(t.id);
       t.artwork = null; t.embeddedState = null; t.embeddedRetryAt = 0; t.artworkRetryAt = 0;
       await putOf("tracks", t); toast("Portada manual quitada; se buscará la incrustada.");
       replaceRoute({ menu: null }, { scroll: window.scrollY || 0 }); enqueueArtwork(t, 0, true);
@@ -2716,12 +2999,13 @@ async function searchExternalArtworkAll() {
     ]);
     S.token = token || null; S.bot = bot || null; S.offset = offset || 0;
     S.settings = { ...S.settings, ...(settings || {}) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null;
-    S.tracks = await allOf("tracks");
-    S.playlists = await allOf("playlists");
+    S.tracks = (await allOf("tracks")).map((t) => ({ ...t, id: tid(t) }));
+    S.playlists = (await allOf("playlists")).map((pl) => ({ ...pl, id: tid(pl),
+      trackIds: (pl.trackIds || []).map(tid) }));
     S.artists = new Map((await allOf("artists")).map((a) => [a.key, a]));
     await refreshDownloaded();
     if (session && session.queue && session.queue.length) {
-      S.queue = session.queue.filter((id) => trackById(id));
+      S.queue = session.queue.map(tid).filter((id) => trackById(id));
       S.qIndex = Math.min(session.qIndex || 0, S.queue.length - 1);
       S.shuffle = !!session.shuffle; S.repeat = session.repeat || "off";
     }
@@ -2749,7 +3033,10 @@ async function searchExternalArtworkAll() {
     }
     render();
     writeHistory(true);
-    ensureServiceWorker().then(() => refreshDownloaded()).then(() => verifyLegacyOpaqueDownloads()).then(() => render()).catch(() => {});
+    ensureServiceWorker().then(() => refreshDownloaded())
+      .then(() => verifyLegacyOpaqueDownloads())
+      .then(() => recoverLostOpaqueDownloads())
+      .then(() => render()).catch(() => {});
     if (S.token && navigator.onLine) syncTelegram(false);
     else enrichAll();
   } catch (e) {
