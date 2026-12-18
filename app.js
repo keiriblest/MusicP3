@@ -893,25 +893,82 @@ async function searchArtistPhotosAll() {
 /* ---------- Letras (LRCLIB), guardadas en el dispositivo ---------- */
 async function getLyrics(track, force) {
   const saved = await tx("lyrics", "readonly", (s) => s.get(track.id));
-  if (saved && !force && (saved.synced || saved.plain || (saved.missing && Date.now() - saved.at < NEG_TTL))) return saved;
-  if (!navigator.onLine) return saved || { synced: "", plain: "", missing: false, error: true, offline: true, at: Date.now() };
-  try {
-    const q = new URLSearchParams({ track_name: track.title, artist_name: L.primaryArtist(track.artist) });
-    if (track.album) q.set("album_name", track.album);
-    if (track.duration) q.set("duration", String(Math.round(track.duration)));
-    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 8000);
-    let r; try { r = await fetch("https://lrclib.net/api/get?" + q, { signal: ctrl.signal }); }
+  // Una letra guardada válida manda siempre, incluso al reintentar: nunca se
+  // sustituye por un fallo de red ni por otra coincidencia peor.
+  if (saved && (saved.synced || saved.plain)) return saved;
+  // Los "missing" antiguos venían solo del /api/get exacto (sin fallback de
+  // búsqueda): se consideran incompletos y se rebuscan una vez. Solo un
+  // missing con búsqueda completa (searchVersion 2) se respeta durante NEG_TTL.
+  // Reintentar (force) ignora cualquier missing, sea de la versión que sea.
+  if (saved && saved.missing && !force && saved.searchVersion >= 2 &&
+      Date.now() - saved.at < NEG_TTL) return saved;
+  if (!navigator.onLine)
+    return { synced: "", plain: "", missing: false, error: true, offline: true, at: Date.now() };
+
+  const variants = L.lyricsQueryVariants(track);
+  const deadline = Date.now() + 9500;
+  let incomplete = false; // alguna petición falló: no se puede cachear missing
+  let plainFallback = null;
+  const fetchJson = async (path, params) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 250) { incomplete = true; return { ok: false, status: 0, data: null }; }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.min(4000, remaining));
+    try {
+      const r = await fetch("https://lrclib.net" + path + "?" + new URLSearchParams(params),
+        { signal: ctrl.signal });
+      if (r.status === 404) return { ok: true, status: 404, data: null };
+      if (!r.ok) { incomplete = true; return { ok: false, status: r.status, data: null }; }
+      return { ok: true, status: r.status, data: await r.json() };
+    } catch { incomplete = true; return { ok: false, status: 0, data: null }; }
     finally { clearTimeout(timer); }
-    if (r.status === 404) {
-      const miss = { synced: "", plain: "", missing: true, at: Date.now() };
-      await tx("lyrics", "readwrite", (s) => s.put(miss, track.id)); return miss;
-    }
-    if (!r.ok) throw new Error("LRCLIB " + r.status);
-    const data = await r.json();
-    const out = { synced: data.syncedLyrics || "", plain: data.plainLyrics || "", missing: false, at: Date.now() };
-    await tx("lyrics", "readwrite", (s) => s.put(out, track.id));
+  };
+  const save = async (data, source) => {
+    const out = { synced: data.syncedLyrics || "", plain: data.plainLyrics || "",
+      missing: false, source, searchVersion: 2, at: Date.now() };
+    await tx("lyrics", "readwrite", (s) => s.put(out, track.id)).catch(() => {});
     return out;
-  } catch { return saved || { synced: "", plain: "", missing: false, error: true, at: Date.now() }; } // fallo != sin letra; no se cachea
+  };
+
+  // 1) Exacto: original y título limpio (featuring/remix fuera), con álbum
+  //    y duración. Si solo trae texto plano, se sigue buscando sincronizada.
+  for (const params of variants.exact) {
+    const res = await fetchJson("/api/get", params);
+    if (!res.ok || !res.data) continue;
+    if (res.data.syncedLyrics) return save(res.data, "exact");
+    if (res.data.plainLyrics && !plainFallback) plainFallback = res.data;
+  }
+
+  // 2) Búsqueda LRCLIB con variantes limpias; se elige por título, artista,
+  //    álbum y duración, prefiriendo sincronizada sobre plana.
+  const candidates = [], seenCandidates = new Set();
+  for (const params of variants.search) {
+    const res = await fetchJson("/api/search", params);
+    if (!res.ok) continue;
+    if (!Array.isArray(res.data)) { incomplete = true; continue; }
+    for (const c of res.data) {
+      const sig = c && (c.id != null ? "id:" + c.id
+        : [c.trackName, c.artistName, c.albumName, c.duration].join("|"));
+      if (sig && !seenCandidates.has(sig)) { seenCandidates.add(sig); candidates.push(c); }
+    }
+    // Con una sincronizada claramente buena no hace falta gastar más red.
+    const early = L.pickLyricsCandidate(candidates, track);
+    if (early && early.syncedLyrics && L.lyricsCandidateScore(early, track) >= 125) break;
+  }
+  const best = L.pickLyricsCandidate(candidates, track);
+  if (best && best.syncedLyrics) return save(best, "search");
+  if (plainFallback) return save(plainFallback, "exact");
+  if (best && best.plainLyrics) return save(best, "search");
+
+  // 3) Sin letra solo si la búsqueda fue completa. Si algo falló (red,
+  //    timeout, 5xx), es error reintentable y NO se cachea como missing.
+  if (!incomplete) {
+    const miss = { synced: "", plain: "", missing: true, searchVersion: 2,
+      complete: true, at: Date.now() };
+    await tx("lyrics", "readwrite", (s) => s.put(miss, track.id)).catch(() => {});
+    return miss;
+  }
+  return { synced: "", plain: "", missing: false, error: true, incomplete: true, at: Date.now() };
 }
 
 /* ---------- Reproducción, caché y descargas ---------- */

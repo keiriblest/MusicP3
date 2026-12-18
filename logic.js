@@ -78,6 +78,104 @@
     return gaps;
   }
 
+  /* LRCLIB: el /api/get exacto es frágil si el título trae featuring/remix,
+     el álbum difiere o la duración no coincide al segundo. Estas variantes
+     limpias alimentan el fallback /api/search sin perder la consulta exacta. */
+  function cleanLyricsTitle(value) {
+    let out = String(value || "").replace(/_/g, " ").trim();
+    const noisy = "feat\\.?|ft\\.?|featuring|remix|version|versión|edit|remaster(?:ed)?|live|en vivo|explicit|clean|single|radio|sped up|slowed|nightcore|official(?: audio| video)?|audio oficial|video oficial|lyrics?|letra";
+    out = out.replace(new RegExp("\\s*[\\(\\[][^\\(\\)\\[\\]]*(?:" + noisy + ")[^\\)\\]]*[\\)\\]]", "gi"), " ");
+    out = out.replace(new RegExp("\\s+[-–—]\\s+.*(?:(?:" + noisy + ")\\b.*)$", "i"), " ");
+    out = out.replace(/\s+\b(?:feat\.?|ft\.?|featuring)\b.*$/i, " ");
+    return out.replace(/\s+/g, " ").replace(/^[\s\-–—:]+|[\s\-–—:]+$/g, "").trim() || String(value || "").trim();
+  }
+  function cleanLyricsAlbum(value) {
+    return String(value || "")
+      .replace(/\s*[\(\[][^\(\)\[\]]*(?:deluxe|expanded|remaster(?:ed)?|explicit|clean|single|ep)[^\)\]]*[\)\]]/gi, " ")
+      .replace(/\s+/g, " ").trim();
+  }
+  function lyricsQueryVariants(track) {
+    const t = track || {};
+    const title = String(t.title || "").trim();
+    const cleanTitle = cleanLyricsTitle(title);
+    const artist = primaryArtist(t.artist || "");
+    const fullArtist = String(t.artist || artist).trim();
+    const album = String(t.album || "").trim();
+    const cleanAlbum = cleanLyricsAlbum(album);
+    const duration = Number(t.duration) > 0 ? Math.round(Number(t.duration)) : 0;
+    const exact = [], search = [], seen = new Set();
+    const add = (list, params) => {
+      const clean = {};
+      for (const [k, v] of Object.entries(params)) if (v !== "" && v != null) clean[k] = v;
+      const key = list === exact ? "get:" : "search:";
+      const sig = key + Object.entries(clean).sort().map(([k, v]) => k + "=" + normalize(v)).join("&");
+      if (!seen.has(sig)) { seen.add(sig); list.push(clean); }
+    };
+    if (title && artist) add(exact, { track_name: title, artist_name: artist,
+      album_name: album, duration: duration || "" });
+    if (cleanTitle && artist) add(exact, { track_name: cleanTitle, artist_name: artist,
+      album_name: cleanAlbum, duration: duration || "" });
+    if (cleanTitle && artist) add(search, { track_name: cleanTitle, artist_name: artist });
+    if (cleanTitle && artist) add(search, { q: cleanTitle + " " + artist });
+    if (title && fullArtist && (normalize(title) !== normalize(cleanTitle) ||
+        normalize(fullArtist) !== normalize(artist)))
+      add(search, { track_name: cleanTitle || title, artist_name: fullArtist });
+    if (cleanTitle && cleanAlbum && artist)
+      add(search, { track_name: cleanTitle, artist_name: artist, album_name: cleanAlbum });
+    return { exact, search, cleanTitle, primaryArtist: artist };
+  }
+  function lyricsTextScore(candidate, target) {
+    const a = normalize(cleanLyricsTitle(candidate)), b = normalize(cleanLyricsTitle(target));
+    if (!a || !b) return 0;
+    if (a === b) return 50;
+    if (a.includes(b) || b.includes(a)) return 40;
+    const at = new Set(a.split(/[^a-z0-9]+/).filter((x) => x.length > 1));
+    const bt = b.split(/[^a-z0-9]+/).filter((x) => x.length > 1);
+    if (!at.size || !bt.length) return 0;
+    const hits = bt.filter((x) => at.has(x)).length;
+    return Math.round(38 * hits / Math.max(at.size, bt.length));
+  }
+  function lyricsCandidateScore(candidate, track) {
+    const c = candidate || {}, t = track || {};
+    const synced = String(c.syncedLyrics || "").trim();
+    const plain = String(c.plainLyrics || "").trim();
+    if (!synced && !plain) return -Infinity;
+    const titleScore = lyricsTextScore(c.trackName || c.title || "", t.title || "");
+    const candidateArtists = parseArtists(c.artistName || c.artist || "");
+    const wantedArtists = parseArtists(t.artist || "");
+    let artistScore = 0;
+    for (const wanted of wantedArtists)
+      for (const got of candidateArtists)
+        artistScore = Math.max(artistScore, lyricsTextScore(got, wanted));
+    // Sin coincidencia clara de título Y artista no se acepta: mejor sin
+    // letra que la letra de otra canción con el mismo nombre.
+    if (titleScore < 30 || artistScore < 30) return -Infinity;
+    let score = titleScore + artistScore;
+    if (t.album && (c.albumName || c.album))
+      score += Math.round(lyricsTextScore(c.albumName || c.album, t.album) / 5);
+    const wantedDuration = Number(t.duration) || 0;
+    const gotDuration = Number(c.duration) || 0;
+    if (wantedDuration && gotDuration) {
+      const diff = Math.abs(wantedDuration - gotDuration);
+      if (diff <= 2) score += 28;
+      else if (diff <= 5) score += 20;
+      else if (diff <= 10) score += 10;
+      else if (diff <= 20) score -= 8;
+      else if (diff <= 45) score -= 35;
+      else return -Infinity;
+    }
+    score += synced ? 14 : 4; // sincronizada manda sobre texto plano
+    return score;
+  }
+  function pickLyricsCandidate(candidates, track) {
+    let best = null, bestScore = -Infinity;
+    for (const c of candidates || []) {
+      const score = lyricsCandidateScore(c, track);
+      if (score > bestScore) { bestScore = score; best = c; }
+    }
+    return best && bestScore >= 70 ? best : null;
+  }
+
   /* Clasifica un mensaje de canal. Devuelve {kind, track?|reason}. */
   function classifyChannelPost(post, existingUniqueIds) {
     if (!post || typeof post !== "object") return { kind: "ignored", reason: "sin-mensaje" };
@@ -1074,7 +1172,7 @@ export default {
     return { method, totalChunks: plan.length, receivedBytes, diagnostic: { ...diag, method, receivedBytes } };
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricLineProgress, lyricWordStates, lyricGaps, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode };
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricLineProgress, lyricWordStates, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

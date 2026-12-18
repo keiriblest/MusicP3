@@ -7,7 +7,7 @@
      same-origin. La ruta ?musicp3_verify=1 responde SOLO desde caché o
      404, nunca desde red: verificar online prueba de verdad el offline.
      Claves viejas (otra ruta/index.html) se migran a la canónica. */
-const CACHE = "musicp3-pages-v11";
+const CACHE = "musicp3-pages-v12";
 const OFFLINE_CACHE = "musicp3-offline-audio-v1";
 const SHELL = ["./", "index.html", "styles.css", "logic.js", "app.js",
   "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
