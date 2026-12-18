@@ -422,3 +422,5 @@ input[type=url]{width:100%;min-width:0;background:var(--surface2);border:1px sol
   .track-row{gap:0}
 }
 @media (min-width:1024px){.queue-tools{margin-left:0;max-width:none}}
+
+#mini-slot,#player-slot,#menu-slot{display:contents}

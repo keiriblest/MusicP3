@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.14.0";
-const SW_VERSION = "v15";
+const APP_VERSION = "1.15.0";
+const SW_VERSION = "v16";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -103,6 +103,7 @@ const S = {
   lastDownloadDiagnostic: null, lastPlaybackDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null, artistPhotoStats: null,
   syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
   relayTestOnlyStatus: "", storageRequested: false,
+  offsetByBot: {}, syncLimitReached: false, booted: false,
 };
 const IS_IOS = L.isIOSPlatform({ userAgent: navigator.userAgent, platform: navigator.platform,
   maxTouchPoints: navigator.maxTouchPoints });
@@ -162,8 +163,47 @@ function applyAccent() {
   document.documentElement.style.setProperty("--on-accent", lum > 0.62 ? "#161006" : "#ffffff");
 }
 const tid = (id) => L.normalizeId(id && typeof id === "object" ? id.id : id);
-const trackById = (id) => S.tracks.find((t) => tid(t) === tid(id));
+let trackIndex = new Map();
+let artistKeysCache = null;
+let albumsCache = null;
+let artistCacheSource = null, artistCacheLength = -1;
+let albumsCacheSource = null, albumsCacheLength = -1;
+const trackSearchText = new WeakMap();
+function refreshTrackIndex() {
+  trackIndex = new Map(S.tracks.map((t) => [tid(t), t]));
+  artistKeysCache = null;
+  albumsCache = null;
+  artistCacheSource = null; artistCacheLength = -1;
+  albumsCacheSource = null; albumsCacheLength = -1;
+}
+const trackById = (id) => trackIndex.get(tid(id)) ||
+  S.tracks.find((t) => tid(t) === tid(id)) || null;
 const current = () => (S.qIndex >= 0 ? trackById(S.queue[S.qIndex]) : null);
+function searchTextFor(track) {
+  let text = trackSearchText.get(track);
+  if (text == null) {
+    text = L.normalize(track.title + " " + track.artist + " " + (track.album || ""));
+    trackSearchText.set(track, text);
+  }
+  return text;
+}
+/* Registro de colas de vista: cada lista se guarda una vez en memoria y
+   las filas solo llevan una clave corta. Antes cada fila repetía la cola
+   entera en data-queue (381 x 381 IDs en Biblioteca). */
+const viewQueueRegistry = new Map();
+let viewQueueSeq = 0;
+function registerViewQueue(ids) {
+  const clean = (ids || []).map(tid).filter(Boolean);
+  const key = "q" + (++viewQueueSeq);
+  viewQueueRegistry.set(key, clean);
+  while (viewQueueRegistry.size > 128)
+    viewQueueRegistry.delete(viewQueueRegistry.keys().next().value);
+  return key;
+}
+function resolveViewQueue(key) {
+  return key && viewQueueRegistry.has(key) ? [...viewQueueRegistry.get(key)] : null;
+}
+const queueKeyAttr = (ids) => `data-queue-key="${registerViewQueue(ids)}"`;
 
 /* ---------- Telegram (directo, sin intermediario) ---------- */
 async function tg(method, params, timeoutMs) {
@@ -197,12 +237,19 @@ async function tgFileUrl(fileId) { return (await tgFileInfo(fileId)).url; }
 /* Sincroniza novedades del canal. getUpdates consume la cola del bot: por eso
    un bot por dispositivo. Solo se procesan channel_post; el resto se cuenta
    y se descarta (documentado en README/SECURITY). */
+async function persistSyncOffset() {
+  S.offsetByBot = L.withTelegramOffset(S.offsetByBot, S.bot, S.offset);
+  await Promise.all([
+    kvSet("offsetByBot", S.offsetByBot),
+    kvSet("offset", S.offset),
+  ]);
+}
 async function syncTelegram(manual) {
   if (S.syncing) return;
   if (!S.token) { toast("Conecta primero tu bot en Ajustes."); return; }
   if (!navigator.onLine) { toast("Sin conexión: la sincronización espera a que vuelva la red."); return; }
-  S.syncing = true; renderSyncPill();
-  const report = { added: 0, duplicate: 0, tooLarge: 0, ignored: 0 };
+  S.syncing = true; S.syncLimitReached = false; renderSyncPill();
+  const report = { added: 0, duplicate: 0, tooLarge: 0, ignored: 0, processed: 0, limitReached: false };
   try {
     const known = new Set(S.tracks.map((t) => t.fileUniqueId).filter(Boolean));
     for (let round = 0; round < 60; round++) {
@@ -211,30 +258,46 @@ async function syncTelegram(manual) {
       }, 30000);
       if (!updates.length) break;
       for (const u of updates) {
-        S.offset = Math.max(S.offset, u.update_id + 1);
         const c = L.classifyChannelPost(u.channel_post, known);
         if (c.kind === "track") {
-          known.add(c.track.fileUniqueId);
           const track = { ...c.track, favorite: false, playCount: 0, lastPlayedAt: 0,
             artwork: null, artworkCheckedAt: 0, albumCheckedAt: 0 }; // nunca miniatura: manda la incrustada
-          S.tracks.push(track); await putOf("tracks", track); report.added++;
+          // Persistir la pista ANTES de confirmar su update: si guardar
+          // falla, el offset no avanza y Telegram la volverá a entregar.
+          await putOf("tracks", track);
+          known.add(c.track.fileUniqueId);
+          S.tracks.push(track); report.added++;
         } else if (c.kind === "duplicate") report.duplicate++;
         else if (c.kind === "tooLarge") report.tooLarge++;
         else report.ignored++;
+        S.offset = Math.max(S.offset, u.update_id + 1);
+        await persistSyncOffset();
+        report.processed++;
+        if (report.processed >= L.SYNC_UPDATE_LIMIT) break;
       }
-      await kvSet("offset", S.offset);
+      if (report.processed >= L.SYNC_UPDATE_LIMIT) {
+        // Tope visible, nunca silencioso: puede quedar cola por recoger.
+        report.limitReached = updates.length >= 100;
+        S.syncLimitReached = report.limitReached;
+        break;
+      }
       if (updates.length < 100) break;
     }
+    refreshTrackIndex();
     S.lastSync = Date.now(); await kvSet("lastSync", S.lastSync);
-    const msg = report.added
+    const msg = (report.added
       ? `Sincronizado: ${report.added} nuevas` +
         (report.duplicate ? `, ${report.duplicate} duplicadas` : "") +
         (report.tooLarge ? `, ${report.tooLarge} de más de 20 MB omitidas` : "")
       : "Sin canciones nuevas en el canal." +
-        (report.tooLarge ? ` (${report.tooLarge} de más de 20 MB omitidas)` : "");
+        (report.tooLarge ? ` (${report.tooLarge} de más de 20 MB omitidas)` : "")) +
+      (report.limitReached
+        ? ` Se alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades por sincronización: pulsa Sincronizar otra vez para seguir recogiendo.`
+        : "");
     toast(msg);
-    render(); enrichAll();
+    renderMainView(); enrichAll();
   } catch (e) {
+    refreshTrackIndex();
     if (e.code === 401) toast("Telegram rechaza el token (401). Revísalo en Ajustes.");
     else if (e.code === 409) toast("Otro dispositivo o servidor está sincronizando con este mismo bot. Usa un bot por dispositivo.");
     else if (manual) toast("No se pudo sincronizar: " + e.message);
@@ -350,7 +413,7 @@ const bigArt = (u) => L.itunesArtworkUrl(u, 600);
 
 function applyEmbeddedTags(track, tags) {
   if (!tags) return;
-  if (tags.album && !track.album) track.album = tags.album;
+  if (tags.album && !track.album) { track.album = tags.album; albumsCache = null; }
   if (tags.trackNumber && !track.trackNumber) track.trackNumber = parseInt(tags.trackNumber, 10) || null;
   if (tags.genre && !track.genre) track.genre = tags.genre;
 }
@@ -444,8 +507,11 @@ async function fetchJson(url, label, timeoutMs) {
     return await r.json();
   } finally { clearTimeout(timer); }
 }
+const validatedArtUrls = new Set();
+const validatedImageBlobs = new WeakSet();
 function clearArtUrl(id) {
   const key = tid(id), old = S.artUrls.get(key);
+  if (old) validatedArtUrls.delete(old);
   if (old && String(old).startsWith("blob:")) { try { URL.revokeObjectURL(old); } catch {} }
   S.artUrls.delete(key);
 }
@@ -463,13 +529,17 @@ function probeImageUrl(src, timeoutMs) {
 }
 async function validateImageBlob(blob) {
   if (!blob || !blob.size || blob.size <= 32) return false;
+  if (validatedImageBlobs.has(blob)) return true;
   try {
     const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
     if (!L.sniffImageMime(head)) return false;
   } catch { return false; }
   const src = URL.createObjectURL(blob);
-  try { return await probeImageUrl(src, 8000); }
-  finally { try { URL.revokeObjectURL(src); } catch {} }
+  try {
+    const ok = await probeImageUrl(src, 8000);
+    if (ok) validatedImageBlobs.add(blob);
+    return ok;
+  } finally { try { URL.revokeObjectURL(src); } catch {} }
 }
 async function fetchImageBlob(url, label) {
   const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 20000);
@@ -604,16 +674,41 @@ async function saveExternalCover(track, found) {
 }
 async function externalCover(track, diag, onProvisional) {
   // Orden: Deezer (JSONP, funciona en iOS) > Cover Art Archive > iTunes
-  // (solo fuera de iOS). La primera que llegue se pinta provisional; la
-  // ganadora final sustituye. MusicHoarders: solo manual.
+  // (solo fuera de iOS). Si Deezer acierta se devuelve ya: no se espera a
+  // MusicBrainz/CAA, que es la fuente lenta. MusicHoarders: solo manual.
   const wrap = (key, fn) => fn(track, diag)
     .then(async (found) => { if (found && onProvisional) await onProvisional(found); return found; })
     .catch((e) => { diag[key] = diag[key] || ("error: " + (e.message || e)); return null; });
-  const [deezer, caa, itunes] = await Promise.all([
-    wrap("deezer", deezerCover), wrap("caa", musicBrainzCover), wrap("itunes", itunesCover)]);
-  const found = deezer || caa || itunes || null;
+  const deezer = await wrap("deezer", deezerCover);
+  if (deezer) return deezer;
+  const caaPromise = wrap("caa", musicBrainzCover);
+  const itunesPromise = wrap("itunes", itunesCover);
+  // CAA manda sobre iTunes, pero si iTunes ya llegó y CAA tarda, se pinta
+  // iTunes sin bloquear la cola minutos; CAA podrá sustituir en otro pase.
+  const first = await Promise.race([
+    caaPromise.then((found) => ({ source: "caa", found })),
+    itunesPromise.then((found) => ({ source: "itunes", found })),
+  ]);
+  if (first.source === "caa" && first.found) {
+    const itunes = await Promise.race([
+      itunesPromise, new Promise((res) => setTimeout(() => res(null), 400))]);
+    if (itunes && (itunes.blob || itunes.url)) first.found.fallback = itunes;
+    return first.found;
+  }
+  if (first.source === "itunes" && first.found) {
+    const caa = await Promise.race([
+      caaPromise, new Promise((res) => setTimeout(() => res(null), 2500))]);
+    if (caa) {
+      caa.fallback = first.found;
+      if (onProvisional) await onProvisional(caa).catch(() => {});
+      return caa;
+    }
+    return first.found;
+  }
+  const [caa, itunes] = await Promise.all([caaPromise, itunesPromise]);
+  const found = caa || itunes || null;
   if (found) {
-    const fallback = [deezer, caa, itunes].find((x) => x && x !== found && (x.blob || x.url));
+    const fallback = [caa, itunes].find((x) => x && x !== found && (x.blob || x.url));
     if (fallback) found.fallback = fallback;
   }
   return found;
@@ -638,7 +733,8 @@ async function enrichTrackArtwork(track, force, opts) {
   const job = (async () => {
     if (track.artwork === "manual") { updateArtworkDom(track); return true; }
     const diag = { embedded: "", deezer: "", caa: "", itunes: "" };
-    const action = L.artworkAction(track, Date.now(), !!force);
+    const action = L.artworkAction(track, Date.now(), !!force,
+      { hasRelay: !!L.validProxyUrl(S.settings && S.settings.proxyUrl) });
     if (action === "done" && !options.forceExternal) {
       const blob = await blobGet("art:" + tid(track)).catch(() => null);
       if (blob || track.artworkUrl) { updateArtworkDom(track); return true; }
@@ -704,6 +800,9 @@ async function enrichTrackArtwork(track, force, opts) {
       updateArtworkDom(track); return true;
     }
     if (!navigator.onLine) { await saveArtworkDiagnostic(track, diag); return false; }
+    // Backoff externo: no martillar Deezer/CAA en cada apertura.
+    if (!force && !options.forceExternal && track.artworkRetryAt &&
+        Date.now() < track.artworkRetryAt) return false;
     try {
       const found = await externalCover(track, diag, async (provisional) => {
         await saveExternalCover(track, provisional);
@@ -739,15 +838,17 @@ async function enrichTrackArtwork(track, force, opts) {
 
 /* Cola con prioridades: actual/siguiente > visibles > recientes > resto. */
 function enqueueArtwork(track, priority, force) {
-  if (!track) return;
-  const action = L.artworkAction(track, Date.now(), !!force);
-  if ((action === "done" || action === "wait") && !force) { updateArtworkDom(track); return; }
+  if (!track) return false;
+  const action = L.artworkAction(track, Date.now(), !!force,
+    { hasRelay: !!L.validProxyUrl(S.settings && S.settings.proxyUrl) });
+  if ((action === "done" || action === "wait") && !force) return false;
   const prev = artQueue.get(tid(track));
   artQueue.set(tid(track), {
     track, force: !!(force || (prev && prev.force)),
     priority: Math.min(priority == null ? 60 : priority, prev ? prev.priority : 999),
   });
   pumpArtwork();
+  return true;
 }
 function pumpArtwork() {
   if (typeof explicitDownloadActive !== "undefined" && explicitDownloadActive) return;
@@ -765,16 +866,9 @@ function pumpArtwork() {
   }
 }
 function enqueueVisibleArtwork(root) {
-  const seen = new Set();
-  const vh = window.innerHeight || 800;
-  (root || document).querySelectorAll("[data-art-track]").forEach((el) => {
-    const id = el.dataset.artTrack;
-    if (seen.has(id)) return; seen.add(id);
-    const t = trackById(id); if (!t) return;
-    const r = el.getBoundingClientRect();
-    const visible = r.bottom > -80 && r.top < vh + 240;
-    enqueueArtwork(t, visible ? 10 : 45);
-  });
+  // Solo actual/siguiente aquí. Las visibles las encola el
+  // IntersectionObserver al entrar en pantalla: nada de escanear y medir
+  // las 381 filas (layout thrash) en cada render.
   const cur = current();
   if (cur) {
     enqueueArtwork(cur, 0);
@@ -782,9 +876,26 @@ function enqueueVisibleArtwork(root) {
     if (next != null && S.queue[next]) enqueueArtwork(trackById(S.queue[next]), 1);
   }
 }
+async function retryEmbeddedAfterRelay() {
+  const pending = S.tracks.filter((t) => L.embeddedArtworkBlocked(t));
+  if (!pending.length) return 0;
+  const cur = current();
+  const sorted = [...pending].sort((a, b) =>
+    ((cur && tid(b) === tid(cur)) - (cur && tid(a) === tid(cur))) ||
+    ((b.playCount || 0) - (a.playCount || 0)) ||
+    ((b.addedAt || 0) - (a.addedAt || 0)));
+  for (const t of sorted) {
+    t.embeddedRetryAt = 0; t.artworkRetryAt = 0;
+    putOf("tracks", t).catch(() => {});
+  }
+  sorted.forEach((t, i) => enqueueArtwork(t, cur && tid(t) === tid(cur) ? 0 : 20 + Math.min(i, 200) / 10));
+  toast("Relay activo: reintentando la portada incrustada de " + pending.length + " canción(es).");
+  return pending.length;
+}
 
 /* ---------- Artistas: Apple Music/iTunes, nunca Wikipedia ---------- */
 function artistKeys() {
+  if (artistKeysCache && artistCacheSource === S.tracks && artistCacheLength === S.tracks.length) return artistKeysCache;
   const map = new Map();
   for (const t of S.tracks) {
     L.parseArtists(t.artist).forEach((name, i) => {
@@ -793,6 +904,7 @@ function artistKeys() {
       (i === 0 ? map.get(key).main : map.get(key).collab).push(t);
     });
   }
+  artistKeysCache = map; artistCacheSource = S.tracks; artistCacheLength = S.tracks.length;
   return map;
 }
 async function enrichArtist(entry, force) {
@@ -887,8 +999,11 @@ async function enrichAll(opts) {
   const cur = current();
   const sorted = [...S.tracks].sort((a, b) =>
     ((b.playCount || 0) - (a.playCount || 0)) || ((b.addedAt || 0) - (a.addedAt || 0)));
+  // Solo pendientes y respetando backoffs: las hechas/en espera ni se
+  // encolan ni se repintan. forceRetry ya no borra artworkRetryAt.
   sorted.forEach((t, i) => {
-    if (forceRetry && t.artwork !== "embedded") { t.embeddedRetryAt = 0; t.artworkRetryAt = 0; }
+    if (!L.artworkNeedsWork(t, Date.now(),
+      { hasRelay: !!L.validProxyUrl(S.settings && S.settings.proxyUrl) })) return;
     enqueueArtwork(t, cur && tid(t) === tid(cur) ? 0 : 60 + Math.min(i, 300) / 10);
   });
   if (artistEnrichRunning) return;
@@ -902,8 +1017,9 @@ async function enrichAll(opts) {
     // De dos en dos y cediendo el paso a las portadas visibles.
     for (let i = 0; i < artists.length && navigator.onLine; i += 2) {
       while (explicitDownloadActive || downloadInFlight.size) await new Promise((r) => setTimeout(r, 600));
-      await Promise.allSettled(artists.slice(i, i + 2).map((a) => enrichArtist(a)));
-      hydrateArtistPhotos(document);
+      const batch = artists.slice(i, i + 2);
+      await Promise.allSettled(batch.map((a) => enrichArtist(a)));
+      batch.forEach((a) => updateArtistPhotoDom(a.key));
       await new Promise((r) => setTimeout(r, 150));
     }
   } finally { artistEnrichRunning = false; S.enriching = false; }
@@ -927,13 +1043,13 @@ async function searchArtistPhotosAll() {
     }));
     const el = $("#artwork-progress");
     if (el) el.textContent = "Fotos de artista: " + done + "/" + entries.length + " · Deezer " + deezer;
-    hydrateArtistPhotos(document);
+    entries.slice(i, i + 2).forEach((e) => updateArtistPhotoDom(e.key));
     await new Promise((r) => setTimeout(r, 120));
   }
   S.artistPhotoStats = { total: entries.length, deezer, manual, missing, failed, at: Date.now() };
   toast("Fotos de artista: " + deezer + " de Deezer · " + manual + " manuales · " +
     missing + " sin foto exacta" + (failed ? " · " + failed + " fallaron" : "") + ".");
-  render();
+  renderMainView();
 }
 /* ---------- Letras (LRCLIB), guardadas en el dispositivo ---------- */
 async function getLyrics(track, force) {
@@ -1365,7 +1481,7 @@ async function verifyLegacyOpaqueDownloads() {
       await clearDownloadParts(track).catch(() => {});
     } catch { /* no destructivo: se reintenta en otro arranque online */ }
   }
-  if (pending.length) render();
+  if (pending.length) updateDownloadBadges();
   return pending.length;
 }
 let recoveringLostOpaque = false;
@@ -1386,7 +1502,7 @@ async function recoverLostOpaqueDownloads() {
     if (recovered) toast("Descargas recuperadas: " + recovered + ".");
     else if (S.lostOpaqueDownloads.length)
       toast("Hay descargas que Safari soltó y no se pudieron recuperar; vuelve a descargarlas.");
-    render();
+    updateDownloadBadges();
   } finally { recoveringLostOpaque = false; }
   return recovered;
 }
@@ -1477,16 +1593,28 @@ function artImg(track, cls) {
 }
 /* Pinta la portada ya resuelta en todos sus sitios sin re-renderizar.
    Antes de pintar se prueba que decodifica: nada de icono roto del navegador. */
+function artElementsFor(id) {
+  const key = tid(id);
+  try {
+    if (typeof CSS !== "undefined" && CSS.escape)
+      return [...document.querySelectorAll(`[data-art-track="${CSS.escape(key)}"]`)];
+  } catch {}
+  return [...document.querySelectorAll("[data-art-track]")]
+    .filter((el) => el.dataset.artTrack === key);
+}
 async function updateArtworkDom(track) {
   if (!track) return;
   const url = await artUrl(track);
   if (!url) return;
-  if (!(await probeImageUrl(url))) { await handleBrokenArtwork(track, url, null); return; }
-  document.querySelectorAll("[data-art-track]").forEach((el) => {
-    if (el.dataset.artTrack !== tid(track)) return;
+  if (!validatedArtUrls.has(url)) {
+    if (!(await probeImageUrl(url))) { await handleBrokenArtwork(track, url, null); return; }
+    validatedArtUrls.add(url);
+  }
+  artElementsFor(track.id).forEach((el) => {
     let img = el.querySelector("img");
     if (!img) {
       img = document.createElement("img"); img.alt = ""; img.decoding = "async";
+      img.loading = "lazy";
       img.dataset.artImg = tid(track); el.prepend(img);
     }
     if (img.getAttribute("src") !== url) img.src = url;
@@ -1502,8 +1630,7 @@ async function handleBrokenArtwork(track, brokenSrc, imgEl) {
   S.brokenArtwork.set(id, prev);
   track.artworkBroken = true; track.artworkBrokenAt = Date.now();
   // Marcador de marca visible en todos los sitios, nunca icono de error.
-  document.querySelectorAll("[data-art-track]").forEach((el) => {
-    if (el.dataset.artTrack !== id) return;
+  artElementsFor(id).forEach((el) => {
     el.classList.remove("has-art");
     el.querySelectorAll("img").forEach((img) => img.remove());
   });
@@ -1521,6 +1648,7 @@ async function handleBrokenArtwork(track, brokenSrc, imgEl) {
   else if (track.artworkFallbackUrl && track.artworkFallbackUrl !== brokenSrc)
     fallbackUrl = track.artworkFallbackUrl;
   if (fallbackUrl && await probeImageUrl(fallbackUrl)) {
+    validatedArtUrls.add(fallbackUrl);
     S.artUrls.set(id, fallbackUrl);
     track.artworkBroken = false;
     await putOf("tracks", track).catch(() => {});
@@ -1561,31 +1689,103 @@ document.addEventListener("error", (ev) => {
       blobDel("artist:" + key).catch(() => {});
       putOf("artists", saved).catch(() => {});
       const entry = artistKeys().get(key);
-      if (entry && navigator.onLine) setTimeout(() => enrichArtist(entry, true).then(() => render()).catch(() => {}), 800);
+      if (entry && navigator.onLine) setTimeout(() => enrichArtist(entry, true).then(() => updateArtistPhotoDom(key)).catch(() => {}), 800);
     }
   }
 }, true);
 let artObserver = null;
+let artistObserver = null;
+const artistUrlPromises = new Map();
 async function hydrateArtwork(root, onlyIds) {
-  const els = [...(root || document).querySelectorAll("[data-art-track]")];
-  const ids = [...new Set(onlyIds || els.map((el) => el.dataset.artTrack))];
-  // En paralelo con límite: antes era una a una y las últimas tardaban siglos.
-  for (let i = 0; i < ids.length; i += 6) {
-    await Promise.allSettled(ids.slice(i, i + 6).map(async (id) => {
-      const t = trackById(id); if (t) await updateArtworkDom(t);
-    }));
+  const scope = root || document;
+  if (onlyIds && onlyIds.length) {
+    for (const id of [...new Set(onlyIds.map(tid))]) {
+      const t = trackById(id);
+      if (t) { enqueueArtwork(t, 8); updateArtworkDom(t); }
+    }
+    return;
   }
-  enqueueVisibleArtwork(root || document);
+  const els = [...scope.querySelectorAll("[data-art-track]")];
+  enqueueVisibleArtwork(scope);
   if ("IntersectionObserver" in window) {
     if (artObserver) artObserver.disconnect();
     artObserver = new IntersectionObserver((entries) => {
       for (const e of entries) {
         if (!e.isIntersecting) continue;
+        artObserver.unobserve(e.target);
         const t = trackById(e.target.dataset.artTrack);
         if (t) { enqueueArtwork(t, 8); updateArtworkDom(t); }
       }
     }, { rootMargin: "320px" });
     els.forEach((el) => artObserver.observe(el));
+  } else {
+    // Sin IntersectionObserver: solo la primera pantalla aproximada.
+    const vh = window.innerHeight || 800;
+    els.filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.bottom > -80 && r.top < vh + 320;
+    }).slice(0, 36).forEach((el) => {
+      const t = trackById(el.dataset.artTrack);
+      if (t) { enqueueArtwork(t, 8); updateArtworkDom(t); }
+    });
+  }
+}
+async function artistPhotoUrl(key) {
+  const cached = S.artistUrls.get(key);
+  if (cached) return cached;
+  if (artistUrlPromises.has(key)) return artistUrlPromises.get(key);
+  const job = (async () => {
+    const blob = await blobGet("artist:" + key).catch(() => null);
+    if (!blob) return null;
+    const url = URL.createObjectURL(blob);
+    S.artistUrls.set(key, url);
+    return url;
+  })();
+  artistUrlPromises.set(key, job);
+  try { return await job; } finally { artistUrlPromises.delete(key); }
+}
+async function updateArtistPhotoDom(key) {
+  let els;
+  try {
+    els = typeof CSS !== "undefined" && CSS.escape
+      ? [...document.querySelectorAll(`[data-artist="${CSS.escape(key)}"]`)]
+      : [...document.querySelectorAll("[data-artist]")].filter((el) => el.dataset.artist === key);
+  } catch { els = []; }
+  if (!els.length) return;
+  const saved = S.artists.get(key);
+  const url = S.artistUrls.get(key) || await artistPhotoUrl(key) ||
+    (saved && !saved.manualPhoto ? saved.photoUrl : null);
+  if (!url) return;
+  els.forEach((el) => {
+    if (!el.isConnected) return;
+    let img = el.querySelector("img");
+    if (!img) {
+      img = document.createElement("img"); img.alt = ""; img.decoding = "async";
+      img.loading = "lazy"; img.dataset.artistImg = key; el.prepend(img);
+    }
+    if (img.getAttribute("src") !== url) img.src = url;
+    el.classList.add("has-art");
+  });
+}
+async function hydrateArtistPhotos(root) {
+  const scope = root || document;
+  const els = [...scope.querySelectorAll("[data-artist]")];
+  if ("IntersectionObserver" in window) {
+    if (artistObserver) artistObserver.disconnect();
+    artistObserver = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        artistObserver.unobserve(e.target);
+        updateArtistPhotoDom(e.target.dataset.artist);
+      }
+    }, { rootMargin: "320px" });
+    els.forEach((el) => artistObserver.observe(el));
+  } else {
+    const vh = window.innerHeight || 800;
+    els.filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.bottom > -80 && r.top < vh + 320;
+    }).slice(0, 36).forEach((el) => updateArtistPhotoDom(el.dataset.artist));
   }
 }
 
@@ -1599,7 +1799,7 @@ async function playTrack(id, queueIds) {
   await loadAndPlay(track);
   const next = nextIndex(false);
   if (next != null && S.queue[next]) enqueueArtwork(trackById(S.queue[next]), 1);
-  saveSession(); render();
+  saveSession(); renderPlaybackChange();
 }
 let currentSourceKind = "", currentSourceTrackId = "", handlingOpaqueError = false;
 async function loadAndPlay(track, opts = {}) {
@@ -1639,7 +1839,7 @@ async function loadAndPlay(track, opts = {}) {
       // online; si Safari la soltó, refresh la detecta como perdida.
       S.opaqueBroken.add(tid(track));
       await refreshDownloaded().catch(() => {});
-      render();
+      updateDownloadBadges();
       if (navigator.onLine && track.source === "telegram" && track.fileId) {
         try {
           audio.src = await tgFileUrl(track.fileId);
@@ -1735,7 +1935,7 @@ async function migrateOpaqueToReadable(reason) {
     }
     await refreshDownloaded().catch(() => {});
     if (done) toast("Descargas legibles listas: " + done + ". Ya no dependen de la caché opaca.");
-    render();
+    updateDownloadBadges();
   } finally { migratingOpaque = false; }
   return done;
 }
@@ -1952,7 +2152,7 @@ async function finishDownloadExtras(track) {
   // Best-effort DESPUÉS de marcar descargada: jamás tumba la descarga.
   try { await enrichTrackArtwork(track, true); } catch {}
   try { await getLyrics(track); } catch {}
-  render();
+  updateDownloadBadges();
 }
 async function probeCorsChunk(track, info) {
   // Una sola prueba rápida: si Telegram deja leer un trozo (CORS), se baja
@@ -2012,7 +2212,7 @@ async function downloadTrackInner(track, silent, opts) {
     await saveDiagnostic({ at: new Date().toISOString(), title: track.title, stage: stage.name,
       result, code, ...diagnosticFields() });
     if (!silent) toast("Descargada para sin conexión: " + track.title);
-    render(); finishDownloadExtras(track);
+    updateDownloadBadges(); finishDownloadExtras(track);
     return true;
   };
   const saveOpaqueOnce = async (info, resultText) => {
@@ -2137,7 +2337,7 @@ async function downloadMany(ids, label) {
   toast(failed
     ? `Descargadas ${done} de ${list.length}. ${failed} fallaron: ${firstError}`
     : `Descarga terminada: ${done} canciones con portada y letra.`);
-  render();
+  updateDownloadBadges(); if (S.view === "settings") renderMainView();
 }
 async function removeDownload(track, opts) {
   const o = opts || {};
@@ -2145,7 +2345,7 @@ async function removeDownload(track, opts) {
   await deleteOpaqueAudio(track.id);
   S.downloaded.delete(tid(track)); S.downloadedOpaque.delete(tid(track)); S.opaqueCached.delete(tid(track));
   delete S.opaqueVerified[tid(track)];
-  if (!o.silent) { toast("Descarga eliminada de este dispositivo."); render(); }
+  if (!o.silent) { toast("Descarga eliminada de este dispositivo."); updateDownloadBadges(); }
 }
 async function removeAllDownloads() {
   await refreshDownloaded().catch(() => {});
@@ -2163,7 +2363,7 @@ async function removeAllDownloads() {
   await kvSet("opaqueVerified", S.opaqueVerified).catch(() => {});
   S.storageRequested = false;
   toast("Descargas borradas. Biblioteca y listas intactas.");
-  render();
+  updateDownloadBadges(); renderMainView();
 }
 function preloadNext() {
   const next = nextIndex(false);
@@ -2187,13 +2387,13 @@ async function step(dir) {
   if (i == null) { audio.pause(); return; }
   S.qIndex = i;
   const t = current(); if (t) await loadAndPlay(t);
-  saveSession(); render();
+  saveSession(); renderPlaybackChange();
 }
 audio.addEventListener("ended", async () => {
   const i = nextIndex(false);
-  if (i == null) { render(); return; }
+  if (i == null) { updatePlaybackButtons(); return; }
   S.qIndex = i; const t = current(); if (t) await loadAndPlay(t);
-  saveSession(); render();
+  saveSession(); renderPlaybackChange();
 });
 audio.addEventListener("error", async () => {
   { const t0 = current(); if (t0) savePlaybackDiagnostic(t0, currentSourceKind, audio.error || new Error("MediaError")).catch(() => {}); }
@@ -2202,7 +2402,7 @@ audio.addEventListener("error", async () => {
     handlingOpaqueError = true;
     try {
       await deleteOpaqueAudio(t.id); await clearDownloadParts(t).catch(() => {});
-      render();
+      updateDownloadBadges();
       if (navigator.onLine && t.source === "telegram" && t.fileId) {
         audio.src = await tgFileUrl(t.fileId);
         currentSourceKind = "stream"; currentSourceTrackId = t.id;
@@ -2223,7 +2423,7 @@ audio.addEventListener("error", async () => {
 });
 setInterval(() => {
   if (S.sleepUntil && Date.now() >= S.sleepUntil) {
-    S.sleepUntil = 0; audio.pause(); toast("Temporizador: música apagada. Buenas noches."); render();
+    S.sleepUntil = 0; audio.pause(); toast("Temporizador: música apagada. Buenas noches."); updatePlaybackButtons(); if (playerOpen) renderPlayerSlot();
   }
   const bar = $("#mini-bar"), seek = $("#seek"), cur = $("#t-cur");
   if (bar && audio.duration) bar.style.width = (audio.currentTime / audio.duration * 100) + "%";
@@ -2291,6 +2491,7 @@ async function loadDemo() {
       plain: "Esta es una canción de prueba", missing: false, at: Date.now(),
     }, id));
   }
+  refreshTrackIndex();
   await refreshDownloaded();
   toast("Demo cargada: 6 canciones de prueba, sin datos personales.");
   replaceRoute({ view: "home", arg: null, player: false, menu: null });
@@ -2329,6 +2530,7 @@ function writeHistory(replace) {
 }
 function navigate(patch, opts) {
   const o = opts || {};
+  const beforeRoute = { ...routeNow() };
   if (navStack[navIndex]) navStack[navIndex].scroll = window.scrollY || 0;
   const route = { ...routeNow(), ...patch, scroll: o.scroll == null ? 0 : o.scroll };
   if (o.replace) {
@@ -2344,6 +2546,33 @@ function navigate(patch, opts) {
     writeHistory(false);
   }
   syncRoute(routeNow());
+  const afterRoute = routeNow();
+  const sameMain = beforeRoute.view === afterRoute.view &&
+    (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+    (beforeRoute.query || "") === (afterRoute.query || "") &&
+    !!beforeRoute.player === !!afterRoute.player;
+  const samePlayer = !!beforeRoute.player === !!afterRoute.player;
+  if (sameMain && beforeRoute.menu !== afterRoute.menu && $("#menu-slot")) {
+    renderMenuSlot();
+    if (afterRoute.menu) {
+      const first = document.querySelector(".menu .sheet button, .menu .sheet a, .menu .sheet label");
+      if (first && first.focus) first.focus({ preventScroll: true });
+    }
+    return;
+  }
+  if (beforeRoute.view === afterRoute.view &&
+      (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+      (beforeRoute.query || "") === (afterRoute.query || "") &&
+      !samePlayer && $("#player-slot")) {
+    renderPlayerSlot(); renderMiniSlot(); renderMenuSlot();
+    document.body.classList.toggle("player-open", playerOpen);
+    document.body.classList.toggle("has-mini", !!current() && !playerOpen);
+    if (o.focusBack) {
+      const back = document.querySelector(".player [data-autofocus]");
+      if (back) back.focus({ preventScroll: true });
+    }
+    return;
+  }
   render({ scroll: route.scroll, focusBack: !!o.focusBack });
 }
 function replaceRoute(patch, opts) { navigate(patch, { ...(opts || {}), replace: true }); }
@@ -2360,10 +2589,28 @@ function closeMenu() {
 window.addEventListener("popstate", (ev) => {
   const st = ev.state;
   if (!st || !st.musicp3) return;
+  const beforeRoute = { ...routeNow() };
   if (navStack[navIndex]) navStack[navIndex].scroll = window.scrollY || 0;
   navIndex = Math.max(0, Math.min(st.index || 0, navStack.length - 1));
   if (st.route) navStack[navIndex] = st.route;
   syncRoute(routeNow());
+  const afterRoute = routeNow();
+  if (beforeRoute.view === afterRoute.view &&
+      (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+      (beforeRoute.query || "") === (afterRoute.query || "") &&
+      !!beforeRoute.player === !!afterRoute.player &&
+      beforeRoute.menu !== afterRoute.menu && $("#menu-slot")) {
+    renderMenuSlot(); return;
+  }
+  if (beforeRoute.view === afterRoute.view &&
+      (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+      (beforeRoute.query || "") === (afterRoute.query || "") &&
+      !!beforeRoute.player !== !!afterRoute.player && $("#player-slot")) {
+    renderPlayerSlot(); renderMiniSlot(); renderMenuSlot();
+    document.body.classList.toggle("player-open", playerOpen);
+    document.body.classList.toggle("has-mini", !!current() && !playerOpen);
+    return;
+  }
   render({ scroll: routeNow().scroll || 0 });
 });
 function routeFromHash() {
@@ -2378,11 +2625,11 @@ function routeFromHash() {
 }
 
 /* ---------- Vistas ---------- */
-function trackRow(t, queueIds, playlistId, index, total) {
+function trackRow(t, queueKey, playlistId, index, total) {
   const isCur = current() && tid(current()) === tid(t);
   const downloaded = S.downloaded.has(tid(t));
   return `<div class="track-row ${isCur ? "playing" : ""}">
-    <button class="track-main" data-act="play" data-id="${esc(t.id)}" data-queue="${esc((queueIds || []).join(","))}"
+    <button class="track-main" data-act="play" data-id="${esc(t.id)}" data-queue-key="${esc(queueKey || "")}"
       aria-label="Reproducir ${esc(t.title)} de ${esc(t.artist)}">
       ${artImg(t)}
       <span class="meta"><span class="t">${esc(t.title)}</span>
@@ -2401,17 +2648,21 @@ function trackRow(t, queueIds, playlistId, index, total) {
     <button class="iconbtn" data-act="menu" data-id="${esc(t.id)}" aria-label="Opciones de ${esc(t.title)}">${icon("dots")}</button>
   </div>`;
 }
-const trackList = (list, playlistId) => list.length
-  ? `<div class="track-list">${list.map((t, i) => trackRow(t, list.map((x) => x.id), playlistId, i, list.length)).join("")}</div>`
-  : `<p class="muted">Nada por aquí todavía.</p>`;
-function tile(t) {
-  return `<button class="tile" data-act="play" data-id="${esc(t.id)}" aria-label="Reproducir ${esc(t.title)}">${artImg(t)}
+function trackList(list, playlistId) {
+  if (!list.length) return `<p class="muted">Nada por aquí todavía.</p>`;
+  const queueKey = registerViewQueue(list.map((x) => x.id));
+  return `<div class="track-list">${list.map((t, i) =>
+    trackRow(t, queueKey, playlistId, i, list.length)).join("")}</div>`;
+}
+function tile(t, queueKey) {
+  return `<button class="tile" data-act="play" data-id="${esc(t.id)}" data-queue-key="${esc(queueKey || "")}" aria-label="Reproducir ${esc(t.title)}">${artImg(t)}
     <span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}</span></button>`;
 }
 function backButton(label) {
   return `<button class="btn small secondary back-btn" data-act="back" data-autofocus>${icon("back")}<span>${esc(label)}</span></button>`;
 }
 function albums() {
+  if (albumsCache && albumsCacheSource === S.tracks && albumsCacheLength === S.tracks.length) return albumsCache;
   const map = new Map();
   for (const t of S.tracks) {
     if (!t.album) continue;
@@ -2420,7 +2671,9 @@ function albums() {
     map.get(key).tracks.push(t);
   }
   for (const a of map.values()) a.tracks.sort((x, y) => (x.trackNumber || 99) - (y.trackNumber || 99) || x.title.localeCompare(y.title));
-  return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+  albumsCache = [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+  albumsCacheSource = S.tracks; albumsCacheLength = S.tracks.length;
+  return albumsCache;
 }
 function syncPill() {
   if (!S.token) return `<span class="pill">Sin bot conectado</span>`;
@@ -2437,17 +2690,19 @@ function viewHome() {
   const mix = L.smartLists(S.tracks)[0].trackIds.map(trackById).filter(Boolean);
   const albs = albums().slice(0, 10);
   const cur = current();
+  const recentQueueKey = registerViewQueue(recent.map((x) => x.id));
   return `<div class="wrap">
     <span class="sticker">tu cinta · desde Telegram</span>
     <div class="section"><h2>Inicio</h2><span id="sync-pill-home">${syncPill()}</span></div>
     ${!S.online ? `<p class="pill">Sin conexión · suena lo descargado</p>` : ""}
-    ${cur ? `<div class="card"><h2>Seguir escuchando</h2>${trackRow(cur, S.queue)}</div>` : ""}
+    ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa Sincronizar otra vez para seguir.</p>` : ""}
+    ${cur ? `<div class="card"><h2>Seguir escuchando</h2>${trackRow(cur, registerViewQueue(S.queue))}</div>` : ""}
     ${mix.length ? `<div class="card"><h2>Mix del día</h2>
       <p class="muted small">${mix.length} canciones de tu biblioteca, distintas cada día.</p>
-      <div class="row"><button class="btn" data-act="play-list" data-ids="${esc(mix.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir mix</span></button>
+      <div class="row"><button class="btn" data-act="play-list" ${queueKeyAttr(mix.map((t) => t.id))}>${icon("play")}<span>Reproducir mix</span></button>
       <button class="btn secondary" data-act="shuffle-all">${icon("shuffle")}<span>Aleatorio total</span></button></div></div>` : ""}
     ${recent.length ? `<div class="section"><h2>Añadidas hace poco</h2></div>
-      <div class="carousel">${recent.map(tile).join("")}</div>` : ""}
+      <div class="carousel">${recent.map((t) => tile(t, recentQueueKey)).join("")}</div>` : ""}
     ${albs.length ? `<div class="section"><h2>Álbumes</h2></div><div class="carousel">
       ${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">${artImg(a.tracks[0])}
         <span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)}</span></button>`).join("")}</div>` : ""}
@@ -2458,17 +2713,25 @@ function viewHome() {
       <button class="btn secondary" data-act="demo">Cargar demo</button></div></div>` : ""}
   </div>`;
 }
-function viewLibrary() {
+function libraryList() {
   const q = L.normalize(S.query);
-  const list = S.tracks.filter((t) => !q || L.normalize(t.title + " " + t.artist + " " + (t.album || "")).includes(q))
+  return S.tracks.filter((t) => !q || searchTextFor(t).includes(q))
     .sort((a, b) => a.title.localeCompare(b.title));
+}
+function libraryResultsHtml(list) {
+  const rows = list || libraryList();
+  const queueKey = registerViewQueue(rows.map((t) => t.id));
+  const allKey = registerViewQueue(S.tracks.map((t) => t.id));
+  return `<div class="row row-my">
+      <button class="btn small" data-act="play-list" data-queue-key="${queueKey}">${icon("play")}<span>Reproducir</span></button>
+      <button class="btn small secondary" data-act="shuffle-list" data-queue-key="${queueKey}">${icon("shuffle")}<span>Aleatorio</span></button>
+      <button class="btn small secondary" data-act="download-many" data-label="la biblioteca" data-queue-key="${allKey}">${icon("download")}<span>Descargar todo</span></button>
+    </div>${trackList(rows)}`;
+}
+function viewLibrary() {
   return `<div class="wrap"><div class="section"><h2>Biblioteca</h2><span class="muted">${S.tracks.length} canciones</span></div>
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar canción, artista o álbum…" value="${esc(S.query)}" aria-label="Buscar" autocomplete="off"></div>
-    <div class="row row-my">
-      <button class="btn small" data-act="play-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir</span></button>
-      <button class="btn small secondary" data-act="shuffle-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("shuffle")}<span>Aleatorio</span></button>
-      <button class="btn small secondary" data-act="download-many" data-label="la biblioteca" data-ids="${esc(S.tracks.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar todo</span></button>
-    </div>${trackList(list)}</div>`;
+    <div id="search-results">${libraryResultsHtml()}</div></div>`;
 }
 function viewAlbums() {
   if (S.viewArg) {
@@ -2476,8 +2739,8 @@ function viewAlbums() {
     if (a) return `<div class="wrap">${backButton("Álbumes")}
       <div class="section"><h2>${esc(a.name)}</h2><span class="muted">${esc(a.artist)} · ${a.tracks.length} canciones</span></div>
       <div class="row row-mb">
-        <button class="btn small" data-act="play-list" data-ids="${esc(a.tracks.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir en orden</span></button>
-        <button class="btn small secondary" data-act="download-many" data-label="el álbum" data-ids="${esc(a.tracks.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar álbum</span></button>
+        <button class="btn small" data-act="play-list" ${queueKeyAttr(a.tracks.map((t) => t.id))}>${icon("play")}<span>Reproducir en orden</span></button>
+        <button class="btn small secondary" data-act="download-many" data-label="el álbum" ${queueKeyAttr(a.tracks.map((t) => t.id))}>${icon("download")}<span>Descargar álbum</span></button>
       </div>${trackList(a.tracks)}</div>`;
   }
   const albs = albums();
@@ -2502,6 +2765,15 @@ function artistPhoto(entry, cls) {
   return sample ? artImg(sample, "artist-art " + (cls || ""))
     : `<span class="art artist-art ${cls || ""}" aria-hidden="true"><span class="art-ph">${initial}</span></span>`;
 }
+function artistsResultsHtml(map) {
+  const artists = map || artistKeys();
+  const q = L.normalize(S.query);
+  const list = [...artists.values()].filter((a) => !q || L.normalize(a.name).includes(q))
+    .sort((a, b) => (b.main.length + b.collab.length) - (a.main.length + a.collab.length));
+  return `<div class="grid grid-mt">${list.map((a) => `<button class="tile" data-act="open-artist" data-id="${esc(a.key)}">
+      ${artistPhoto(a)}<span class="t">${esc(a.name)}</span>
+      <span class="s">${a.main.length ? a.main.length + " canciones" : "solo en colaboración"}</span></button>`).join("")}</div>`;
+}
 function viewArtists() {
   const map = artistKeys();
   if (S.viewArg && map.has(S.viewArg)) {
@@ -2525,14 +2797,9 @@ function viewArtists() {
       ${e.collab.length ? `<div class="section"><h2>En colaboración</h2></div>${trackList(e.collab)}` : ""}
     </div>`;
   }
-  const q = L.normalize(S.query);
-  const list = [...map.values()].filter((a) => !q || L.normalize(a.name).includes(q))
-    .sort((a, b) => (b.main.length + b.collab.length) - (a.main.length + a.collab.length));
   return `<div class="wrap"><div class="section"><h2>Artistas</h2><span class="muted">${map.size} contando colaboraciones</span></div>
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar artista…" value="${esc(S.query)}" aria-label="Buscar artista" autocomplete="off"></div>
-    <div class="grid grid-mt">${list.map((a) => `<button class="tile" data-act="open-artist" data-id="${esc(a.key)}">
-      ${artistPhoto(a)}<span class="t">${esc(a.name)}</span>
-      <span class="s">${a.main.length ? a.main.length + " canciones" : "solo en colaboración"}</span></button>`).join("")}</div></div>`;
+    <div id="search-results">${artistsResultsHtml(map)}</div></div>`;
 }
 function viewPlaylists() {
   if (S.viewArg) {
@@ -2546,8 +2813,8 @@ function viewPlaylists() {
       return `<div class="wrap">${backButton("Listas")}
         <div class="section"><h2>${esc(p.name)}</h2><span class="muted">${list.length} canciones</span></div>
         <div class="row row-mb">
-          <button class="btn small" data-act="play-list" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("play")}<span>Reproducir</span></button>
-          <button class="btn small secondary" data-act="download-many" data-label="la lista" data-ids="${esc(list.map((t) => t.id).join(","))}">${icon("download")}<span>Descargar</span></button>
+          <button class="btn small" data-act="play-list" ${queueKeyAttr(list.map((t) => t.id))}>${icon("play")}<span>Reproducir</span></button>
+          <button class="btn small secondary" data-act="download-many" data-label="la lista" ${queueKeyAttr(list.map((t) => t.id))}>${icon("download")}<span>Descargar</span></button>
           ${own ? `<button class="btn small secondary" data-act="playlist-duplicate" data-id="${esc(own.id)}">Duplicar lista</button>
           <button class="btn small danger" data-act="playlist-delete" data-id="${esc(own.id)}">Borrar lista</button>` : ""}
         </div>
@@ -2578,7 +2845,7 @@ function viewSettings() {
   const plays = S.tracks.reduce((n, t) => n + (t.playCount || 0), 0);
   if (!S.storageRequested) {
     S.storageRequested = true;
-    setTimeout(() => refreshStorageInfo().then(() => { if (S.view === "settings") render(); }), 0);
+    setTimeout(() => refreshStorageInfo().then(() => { if (S.view === "settings" && !playerOpen) renderMainView(); }), 0);
   }
   const storageText = S.storageInfo && S.storageInfo.unavailable
     ? "Almacenamiento: este navegador no da una estimación."
@@ -2615,6 +2882,7 @@ function viewSettings() {
       <input type="password" id="token-input" autocomplete="off" placeholder="123456789:AA…">
       <p><button class="btn" data-act="connect">Conectar y sincronizar</button></p>`}
       <p class="muted small">Un bot por dispositivo: si dos aparatos sincronizan con el mismo bot, se roban las canciones nuevas. Crea un bot para cada uno y hazlos administradores del mismo canal.</p>
+      ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa «Sincronizar ahora» otra vez para seguir.</p>` : ""}
     </div>
     <div class="card"><h2>Descargas fiables con tu relay propio (gratis)</h2>
       <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión. No es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible, verificada por bytes, guardada offline y con portada incrustada real. Tu token solo va a Telegram y a tu worker; nunca uses el de otra persona.</p>
@@ -2678,7 +2946,7 @@ function viewSettings() {
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></details></div>
     <div class="card"><h2>Copia de seguridad</h2>
-      <p class="muted small">Exporta biblioteca, favoritas, listas y ajustes. <strong>El token no va incluido</strong> salvo que lo pidas expresamente.</p>
+      <p class="muted small">Exporta biblioteca, favoritas, listas y ajustes. <strong>El token no va incluido</strong> salvo que lo pidas expresamente. Al importar, un relay o token que traiga la copia solo entra si lo confirmas aparte.</p>
       <label class="small"><input type="checkbox" id="export-token"> Incluir también el token (trátalo como una contraseña)</label>
       <div class="row row-mt">
         <button class="btn secondary" data-act="export">Exportar copia</button>
@@ -2886,7 +3154,7 @@ async function loadLyricsForPlayer(force) {
     : data && data.plain ? data.plain.split("\n").filter((x) => x.trim()).map((text) => ({ t: -1, text })) : [];
   lyricState = lyricLines.length ? "ready" : data && data.missing ? "missing" : "error";
   lyricEls = null; lyricGapEls = null; lyricActiveShown = -2;
-  if (playerOpen && playerTab === "lyrics") render(); // una sola vez: estado terminal no relanza
+  if (playerOpen && playerTab === "lyrics") renderPlayerSlot(); // una sola vez: estado terminal no relanza
 }
 let lyricActiveShown = -2, lyricGapShown = null;
 function setLyricFollow(follow) {
@@ -3015,12 +3283,12 @@ function render(opts) {
       ${S.token ? `<button class="btn small secondary sync-btn" data-act="sync" ${S.syncing ? "disabled" : ""}
         aria-label="Sincronizar con Telegram">${icon("sync")}<span>Sincronizar</span></button>` : ""}
     </header>
-    <main>${(views[S.view] || viewHome)()}</main>
-    ${miniPlayer()}
+    <main id="main-view">${(views[S.view] || viewHome)()}</main>
+    <div id="mini-slot">${miniPlayer()}</div>
     <nav class="nav" aria-label="Secciones">${nav.map(([id, ic, name]) =>
       `<button data-act="nav" data-id="${id}" class="${S.view === id && !playerOpen ? "active" : ""}"
         ${S.view === id ? 'aria-current="page"' : ""}>${icon(ic)}<span>${name}</span></button>`).join("")}</nav>
-    ${playerView()}${menuView()}`;
+    <div id="player-slot">${playerView()}</div><div id="menu-slot">${menuView()}</div>`;
   bind(); lyricEls = null; lyricGapEls = null;
   window.scrollTo(0, keepScroll);
   const newPlayer = app.querySelector(".player");
@@ -3032,23 +3300,118 @@ function render(opts) {
   hydrateArtwork(app); hydrateArtistPhotos(app);
   if (playerOpen && playerTab === "lyrics") loadLyricsForPlayer();
 }
-async function hydrateArtistPhotos(root) {
-  const els = [...(root || document).querySelectorAll("[data-artist]")];
-  await Promise.allSettled(els.map(async (el) => {
-    const key = el.dataset.artist;
-    let url = S.artistUrls.get(key);
-    if (!url) {
-      const blob = await blobGet("artist:" + key).catch(() => null);
-      if (!blob) return;
-      url = URL.createObjectURL(blob); S.artistUrls.set(key, url);
-    }
-    if (!el.isConnected) return;
-    let img = el.querySelector("img");
-    if (!img) { img = document.createElement("img"); img.alt = ""; el.prepend(img); }
-    img.src = url; el.classList.add("has-art");
-  }));
+/* Renders parciales: pausar, favorita, menú, shuffle/repeat o cambiar de
+   canción no reconstruyen la vista tapada ni la lista entera. */
+function renderMainView() {
+  // Si Keiri está escribiendo en el buscador, un sync en segundo plano no
+  // debe recrear el input ni cerrar el teclado: solo resultados.
+  if (document.activeElement && document.activeElement.id === "search") {
+    renderSearchResults(); return;
+  }
+  const main = $("#main-view");
+  if (!main) { render(); return; }
+  const views = { home: viewHome, library: viewLibrary, albums: viewAlbums,
+    artists: viewArtists, playlists: viewPlaylists, settings: viewSettings };
+  main.innerHTML = (views[S.view] || viewHome)();
+  bind(main);
+  hydrateArtwork(main); hydrateArtistPhotos(main);
 }
-
+function renderMiniSlot() {
+  const slot = $("#mini-slot");
+  if (!slot) { render(); return; }
+  slot.innerHTML = miniPlayer();
+  document.body.classList.toggle("has-mini", !!current() && !playerOpen);
+  hydrateArtwork(slot);
+}
+function renderPlayerSlot() {
+  const slot = $("#player-slot");
+  if (!slot) { render(); return; }
+  const oldPlayer = slot.querySelector(".player");
+  const playerScroll = oldPlayer ? oldPlayer.scrollTop : 0;
+  slot.innerHTML = playerView();
+  lyricEls = null; lyricGapEls = null;
+  bind(slot);
+  const newPlayer = slot.querySelector(".player");
+  if (newPlayer && playerScroll) newPlayer.scrollTop = playerScroll;
+  hydrateArtwork(slot); hydrateArtistPhotos(slot);
+  if (playerOpen && playerTab === "lyrics") {
+    loadLyricsForPlayer();
+    highlightLyric(true);
+  }
+}
+function renderMenuSlot() {
+  const slot = $("#menu-slot");
+  if (!slot) { render(); return; }
+  slot.innerHTML = menuView();
+  document.body.classList.toggle("menu-open", !!menuTrackId);
+  bind(slot);
+  hydrateArtwork(slot);
+}
+function updatePlaybackButtons() {
+  document.querySelectorAll('[data-act="toggle"]').forEach((btn) => {
+    btn.innerHTML = icon(audio.paused ? "play" : "pause");
+    btn.setAttribute("aria-label", audio.paused ? "Reproducir" : "Pausar");
+  });
+}
+function updateShuffleRepeatDom() {
+  document.querySelectorAll('[data-act="shuffle"]').forEach((btn) => {
+    btn.classList.toggle("active", S.shuffle);
+    btn.setAttribute("aria-pressed", String(S.shuffle));
+  });
+  document.querySelectorAll('[data-act="repeat"]').forEach((btn) => {
+    btn.classList.toggle("active", S.repeat !== "off");
+    btn.setAttribute("aria-pressed", String(S.repeat !== "off"));
+    btn.setAttribute("aria-label", "Repetir: " +
+      (S.repeat === "off" ? "no" : S.repeat === "all" ? "todas" : "esta"));
+    const badge = btn.querySelector(".repeat-one");
+    if (S.repeat === "one" && !badge) btn.insertAdjacentHTML("beforeend", '<span class="repeat-one">1</span>');
+    if (S.repeat !== "one" && badge) badge.remove();
+  });
+}
+function updateFavoriteDom(track) {
+  document.querySelectorAll('[data-act="fav"]').forEach((btn) => {
+    if (tid(btn.dataset.id) !== tid(track)) return;
+    if (btn.classList.contains("item")) {
+      btn.innerHTML = icon(track.favorite ? "heartFill" : "heart") +
+        `<span>${track.favorite ? "Quitar de favoritas" : "Añadir a favoritas"}</span>`;
+    } else {
+      btn.classList.toggle("active", !!track.favorite);
+      btn.innerHTML = icon(track.favorite ? "heartFill" : "heart");
+    }
+    btn.setAttribute("aria-label", track.favorite ? "Quitar de favoritas" : "Añadir a favoritas");
+    btn.setAttribute("aria-pressed", String(!!track.favorite));
+  });
+}
+function updateCurrentRows() {
+  const cur = current();
+  document.querySelectorAll(".track-row").forEach((row) => {
+    const main = row.querySelector('[data-act="play"]');
+    row.classList.toggle("playing", !!cur && !!main && tid(main.dataset.id) === tid(cur));
+  });
+}
+function renderPlaybackChange() {
+  updateCurrentRows();
+  if (playerOpen) renderPlayerSlot();
+  renderMiniSlot();
+  updatePlaybackButtons();
+}
+function updateDownloadBadges() {
+  document.querySelectorAll(".track-row").forEach((row) => {
+    const main = row.querySelector('[data-act="play"]');
+    if (!main) return;
+    const downloaded = S.downloaded.has(tid(main.dataset.id));
+    let badge = row.querySelector(".dl-badge");
+    if (downloaded && !badge) {
+      badge = document.createElement("span");
+      badge.className = "dl-badge"; badge.title = "Descargada";
+      badge.innerHTML = icon("downloaded");
+      const dur = main.querySelector(".dur");
+      if (dur) main.insertBefore(badge, dur); else main.appendChild(badge);
+    } else if (!downloaded && badge) badge.remove();
+  });
+}
+audio.addEventListener("play", updatePlaybackButtons);
+audio.addEventListener("pause", updatePlaybackButtons);
 /* ---------- Acciones ---------- */
 async function connect() {
   const input = $("#token-input");
@@ -3056,16 +3419,21 @@ async function connect() {
   const errEl = $("#connect-error");
   const fail = (m) => { if (errEl) { errEl.textContent = m; errEl.hidden = false; } toast(m); };
   if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(token)) { fail("Eso no parece un token de bot. Cópialo entero desde BotFather."); return; }
+  const previousToken = S.token, previousBot = S.bot;
   S.token = token;
   try {
     const me = await tg("getMe", {}, 20000);
     S.bot = { id: me.id, username: me.username, name: me.first_name };
+    // Offset por bot: cambiar de bot nunca reutiliza el offset anterior.
+    S.offsetByBot = (await kvGet("offsetByBot").catch(() => null)) || S.offsetByBot || {};
+    S.offset = L.telegramOffsetForBot(S.offsetByBot, S.bot);
     await kvSet("token", token); await kvSet("bot", S.bot);
+    await kvSet("offset", S.offset);
     toast("Bot conectado: @" + me.username + ". Sincronizando tu canal…");
     replaceRoute({ view: "home", arg: null, player: false, menu: null });
     await syncTelegram(true);
   } catch (e) {
-    S.token = null;
+    S.token = previousToken; S.bot = previousBot;
     fail(e.code === 401 ? "Telegram dice que ese token no es válido (401). Revísalo en BotFather con /mybots."
       : "No se pudo conectar: " + e.message);
   }
@@ -3084,40 +3452,112 @@ async function exportBackup() {
 }
 async function importBackup(file) {
   try {
-    const data = L.validateImport(JSON.parse(await file.text()));
-    for (const raw of data.tracks) { const t = { ...raw, id: tid(raw) };
-      if (!trackById(t.id)) S.tracks.push(t); await putOf("tracks", t); }
-    for (const raw of data.playlists || []) {
-      const p = { ...raw, id: tid(raw), trackIds: (raw.trackIds || []).map(tid) };
-      if (!S.playlists.some((x) => tid(x) === tid(p))) S.playlists.push(p);
-      await putOf("playlists", p);
+    const raw = JSON.parse(await file.text());
+    const preview = L.validateImport(raw);
+    const meta = preview.importMeta || {};
+    let includeProxy = false, includeToken = false;
+    if (meta.hasProxy && meta.proxyUrl !== L.validProxyUrl(S.settings.proxyUrl)) {
+      includeProxy = confirm(
+        "Esta copia trae un relay distinto (" + meta.proxyUrl + ").\n\n" +
+        "Si lo importas, tu token pasará por ese relay al descargar. " +
+        "Solo acepta si es tu propio Worker de Cloudflare.\n\n¿Importar también ese relay?");
     }
-    for (const a of data.artists || []) { S.artists.set(a.key, a); await putOf("artists", a); }
-    if (data.settings) { S.settings = { ...S.settings, ...data.settings }; await kvSet("settings", S.settings); applyAccent(); }
-    if (data.token && !S.token) { S.token = data.token; await kvSet("token", data.token); }
-    toast(`Copia importada: ${data.tracks.length} canciones. Las descargas no viajan en la copia; se bajan de nuevo de Telegram.`);
+    if (meta.hasToken) {
+      includeToken = confirm(
+        "Esta copia trae un token de bot.\n\n" +
+        "Quien tiene ese token controla el bot. Solo impórtalo si la copia es tuya y de confianza." +
+        (S.token ? " Sustituirá el bot conectado ahora." : "") +
+        "\n\n¿Importar también el token?");
+    }
+    const data = L.validateImport(raw, { includeProxy, includeToken });
+    let addedTracks = 0, skippedTracks = data.importMeta.skippedTracks || 0;
+    for (const t of data.tracks) {
+      if (trackById(t.id)) { skippedTracks++; continue; } // lo local manda
+      S.tracks.push(t); await putOf("tracks", t); addedTracks++;
+    }
+    let addedPlaylists = 0;
+    for (const playlist of data.playlists) {
+      if (S.playlists.some((x) => tid(x) === tid(playlist))) continue;
+      S.playlists.push(playlist); await putOf("playlists", playlist); addedPlaylists++;
+    }
+    for (const a of data.artists) {
+      const existing = S.artists.get(a.key);
+      if (existing && existing.manualPhoto) continue; // foto manual local manda
+      S.artists.set(a.key, a); await putOf("artists", a);
+    }
+    if (data.settings.accent) S.settings.accent = data.settings.accent;
+    if (includeProxy && data.settings.proxyUrl) {
+      S.settings.proxyUrl = data.settings.proxyUrl;
+      S.settings.relayStatus = "Relay importado: pulsa «Probar y guardar relay» para comprobarlo antes de descargar.";
+      S.settings.relayCheckedAt = 0;
+    }
+    await kvSet("settings", S.settings); applyAccent();
+    refreshTrackIndex();
+    let tokenNote = "";
+    if (includeToken && data.token) {
+      const previousToken = S.token, previousBot = S.bot, previousOffset = S.offset;
+      S.token = data.token;
+      try {
+        const me = await tg("getMe", {}, 20000);
+        S.bot = { id: me.id, username: me.username, name: me.first_name };
+        S.offsetByBot = (await kvGet("offsetByBot").catch(() => null)) || S.offsetByBot || {};
+        S.offset = L.telegramOffsetForBot(S.offsetByBot, S.bot);
+        await kvSet("token", data.token); await kvSet("bot", S.bot);
+        await kvSet("offset", S.offset);
+        tokenNote = " Bot importado: @" + me.username + ".";
+      } catch (e) {
+        S.token = previousToken; S.bot = previousBot; S.offset = previousOffset;
+        tokenNote = " El token importado no se pudo validar y no se guardó.";
+      }
+    }
+    toast(`Copia importada: ${addedTracks} canciones nuevas` +
+      (skippedTracks ? `, ${skippedTracks} ya estaban o no eran válidas` : "") +
+      `. Las descargas no viajan en la copia; se bajan de nuevo de Telegram.${tokenNote}`);
     replaceRoute({ view: "home", arg: null, player: false, menu: null }); enrichAll();
   } catch (e) { toast("No se pudo importar: " + e.message); }
 }
 
-function bind() {
-  const search = $("#search");
-  if (search) search.addEventListener("input", () => {
-    S.query = search.value;
-    routeNow().query = S.query; S.tabQueries[S.view] = S.query;
-    const pos = search.selectionStart; render();
-    const again = $("#search"); if (again) { again.focus(); again.setSelectionRange(pos, pos); }
-  });
-  const seek = $("#seek");
-  if (seek) seek.addEventListener("input", () => { audio.currentTime = Number(seek.value); });
-  const custom = $("#accent-custom");
-  if (custom) custom.addEventListener("input", async () => {
-    const chosen = custom.value;
-    const safe = L.ensureAccentContrast(chosen);
-    S.settings.accent = safe; applyAccent(); await kvSet("settings", S.settings);
-    if (safe !== chosen.toLowerCase()) toast("Color aclarado un poco para que se vea sobre negro.");
-  });
-  document.querySelectorAll("[data-act-file]").forEach((input) => {
+let searchTimer = null;
+function renderSearchResults() {
+  const box = $("#search-results");
+  if (!box) { render(); return; }
+  box.innerHTML = S.view === "artists" ? artistsResultsHtml() : libraryResultsHtml();
+  hydrateArtwork(box); hydrateArtistPhotos(box);
+}
+function onSearchInput(value) {
+  S.query = value;
+  if (routeNow()) routeNow().query = S.query;
+  S.tabQueries[S.view] = S.query;
+  clearTimeout(searchTimer);
+  // Debounce + solo resultados: el input no se recrea ni pierde foco.
+  searchTimer = setTimeout(renderSearchResults, 140);
+}
+function bind(root) {
+  const scope = root || document;
+  const find = (sel) => scope.querySelector ? scope.querySelector(sel) : null;
+  const search = find("#search");
+  if (search && !search.dataset.boundSearch) {
+    search.dataset.boundSearch = "1";
+    search.addEventListener("input", () => onSearchInput(search.value));
+  }
+  const seek = find("#seek");
+  if (seek && !seek.dataset.boundSeek) {
+    seek.dataset.boundSeek = "1";
+    seek.addEventListener("input", () => { audio.currentTime = Number(seek.value); });
+  }
+  const custom = find("#accent-custom");
+  if (custom && !custom.dataset.boundAccent) {
+    custom.dataset.boundAccent = "1";
+    custom.addEventListener("input", async () => {
+      const chosen = custom.value;
+      const safe = L.ensureAccentContrast(chosen);
+      S.settings.accent = safe; applyAccent(); await kvSet("settings", S.settings);
+      if (safe !== chosen.toLowerCase()) toast("Color aclarado un poco para que se vea sobre negro.");
+    });
+  }
+  scope.querySelectorAll("[data-act-file]").forEach((input) => {
+    if (input.dataset.boundFile) return;
+    input.dataset.boundFile = "1";
     input.addEventListener("change", async () => {
       const file = input.files && input.files[0]; if (!file) return;
       if (input.dataset.actFile === "import") importBackup(file);
@@ -3132,10 +3572,12 @@ function bind() {
       if (input.dataset.actFile === "artist-photo") {
         const key = input.dataset.id;
         await blobSet("artist:" + key, file);
+        { const old = S.artistUrls.get(key);
+          if (old && String(old).startsWith("blob:")) URL.revokeObjectURL(old); }
         S.artistUrls.delete(key);
         const saved = S.artists.get(key) || { key, name: key };
         saved.manualPhoto = true; S.artists.set(key, saved); await putOf("artists", saved);
-        toast("Foto guardada. La manual manda siempre."); render();
+        toast("Foto guardada. La manual manda siempre."); renderMainView(); if (playerOpen) renderPlayerSlot();
       }
     });
   });
@@ -3171,7 +3613,7 @@ document.addEventListener("click", async (ev) => {
       break; }
     case "downloads-clear": removeAllDownloads(); break;
     case "sync": syncTelegram(true); break;
-    case "enrich": toast("Revisando artistas…"); enrichAll({ forceRetry: true }); break;
+    case "enrich": toast("Revisando artistas…"); enrichAll(); break;
     case "artist-photos": searchArtistPhotosAll(); break;
     case "artwork-reprocess": reprocessAllArtwork(); break;
     case "artwork-external": searchExternalArtworkAll(); break;
@@ -3199,11 +3641,13 @@ document.addEventListener("click", async (ev) => {
           S.settings.relayCheckedAt = Date.now();
           await kvSet("settings", S.settings);
           toast("Relay probado y guardado. Pasando descargas opacas a legibles…");
-          render(); migrateOpaqueToReadable("relay-guardado");
+          renderMainView();
+          retryEmbeddedAfterRelay();
+          migrateOpaqueToReadable("relay-guardado");
         } else {
           // «Solo probar» no guarda ni marca como probado el relay guardado.
           S.relayTestOnlyStatus = "ok · Prueba correcta, pero no guardada: pulsa «Probar y guardar relay» para usar esta dirección.";
-          toast("Prueba OK, sin guardar. Pulsa «Probar y guardar relay» para activarla."); render();
+          toast("Prueba OK, sin guardar. Pulsa «Probar y guardar relay» para activarla."); renderMainView();
         }
       } catch (e) {
         if (act === "relay-test") S.relayTestOnlyStatus = "error · Prueba sin guardar: " + e.message;
@@ -3212,13 +3656,13 @@ document.addEventListener("click", async (ev) => {
           S.settings.relayStatus = "error · " + e.message;
           await kvSet("settings", S.settings).catch(() => {});
         }
-        toast(e.message); render();
+        toast(e.message); renderMainView();
       }
       break; }
     case "proxy-clear":
       S.settings.proxyUrl = ""; S.settings.relayStatus = ""; S.settings.relayCheckedAt = 0; S.relayTestOnlyStatus = "";
       await kvSet("settings", S.settings);
-      toast("Relay quitado: la descarga opaca de Safari no es fiable."); render(); break;
+      toast("Relay quitado: la descarga opaca de Safari no es fiable."); renderMainView(); break;
     case "copy-artwork-diagnostic": {
       const text = L.artworkDiagnosticText(S.lastArtworkDiagnostic);
       try { await navigator.clipboard.writeText(text); toast("Diagnóstico de portadas copiado."); }
@@ -3237,7 +3681,11 @@ document.addEventListener("click", async (ev) => {
     } break; }
     case "disconnect":
       if (confirm("¿Desconectar el bot? La biblioteca y las descargas se quedan en este dispositivo.")) {
-        S.token = null; S.bot = null; await kvDel("token"); await kvDel("bot");
+        const oldBot = S.bot;
+        S.offsetByBot = L.withoutTelegramOffset(S.offsetByBot, oldBot);
+        S.token = null; S.bot = null; S.offset = 0; S.syncLimitReached = false;
+        await kvDel("token"); await kvDel("bot");
+        await kvSet("offsetByBot", S.offsetByBot); await kvSet("offset", 0);
         toast("Bot desconectado. Tu música local sigue aquí."); render();
       } break;
     case "wipe":
@@ -3249,33 +3697,36 @@ document.addEventListener("click", async (ev) => {
       } break;
     case "play": {
       stop();
-      const q = el.dataset.queue ? el.dataset.queue.split(",").filter(Boolean) : null;
-      playTrack(id, q && q.length ? q : S.tracks.map((t) => t.id));
+      const q = resolveViewQueue(el.dataset.queueKey);
+      playTrack(id, q && q.length ? q : [id]);
       break; }
     case "play-list": {
-      const ids = (el.dataset.ids || "").split(",").filter(Boolean);
+      const ids = resolveViewQueue(el.dataset.queueKey) || [];
       if (ids.length) playTrack(ids[0], ids); else toast("Lista vacía.");
       break; }
     case "shuffle-list": case "shuffle-all": {
       const ids = act === "shuffle-all" ? S.tracks.map((t) => t.id)
-        : (el.dataset.ids || "").split(",").filter(Boolean);
-      if (ids.length) { S.shuffle = true; playTrack(ids[Math.floor(Math.random() * ids.length)], ids); }
+        : (resolveViewQueue(el.dataset.queueKey) || []);
+      if (ids.length) {
+        S.shuffle = true; updateShuffleRepeatDom();
+        playTrack(ids[Math.floor(Math.random() * ids.length)], ids);
+      }
       break; }
-    case "toggle": stop(); audio.paused ? audio.play().catch(() => {}) : audio.pause(); setTimeout(render, 60); break;
+    case "toggle": stop(); audio.paused ? audio.play().catch(() => {}) : audio.pause(); updatePlaybackButtons(); break;
     case "next": stop(); step(1); break;
     case "prev": step(-1); break;
-    case "shuffle": S.shuffle = !S.shuffle; saveSession(); render(); break;
-    case "repeat": S.repeat = S.repeat === "off" ? "all" : S.repeat === "all" ? "one" : "off"; saveSession(); render(); break;
+    case "shuffle": S.shuffle = !S.shuffle; saveSession(); updateShuffleRepeatDom(); break;
+    case "repeat": S.repeat = S.repeat === "off" ? "all" : S.repeat === "all" ? "one" : "off"; saveSession(); updateShuffleRepeatDom(); break;
     case "sleep": {
       const m = Number(id);
       S.sleepUntil = m ? Date.now() + m * 60000 : 0;
-      toast(m ? `La música se apaga en ${m} minutos.` : "Temporizador cancelado."); render(); break; }
+      toast(m ? `La música se apaga en ${m} minutos.` : "Temporizador cancelado."); if (playerOpen) renderPlayerSlot(); break; }
     case "open-player": if (!ev.target.closest("button")) navigate({ player: true, menu: null }, { focusBack: true, scroll: window.scrollY || 0 }); break;
     case "close-player": goBack({ player: false }); break;
     case "player-tab":
       playerTab = id;
       if (id === "lyrics") lyricFollow = true;
-      render();
+      renderPlayerSlot();
       if (id === "lyrics") highlightLyric(true);
       break;
     case "lyrics-follow": setLyricFollow(true); lyricActiveShown = -2; highlightLyric(true); break;
@@ -3284,7 +3735,9 @@ document.addEventListener("click", async (ev) => {
     case "fav": {
       stop(); const t = trackById(id); if (!t) break;
       t.favorite = !t.favorite; await putOf("tracks", t);
-      if (menuTrackId) replaceRoute({ menu: null }, { scroll: window.scrollY || 0 }); else render();
+      updateFavoriteDom(t);
+      if (menuTrackId) replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
+      else if (S.view === "playlists" && S.viewArg === "favorites") renderMainView();
       break; }
     case "menu": stop(); navigate({ menu: id }, { scroll: window.scrollY || 0 }); break;
     case "menu-close": if (ev.target === el || el.tagName === "BUTTON") closeMenu(); break;
@@ -3295,17 +3748,17 @@ document.addEventListener("click", async (ev) => {
     case "queue-add":
       if (!S.queue.length) playTrack(id, [id]);
       else { S.queue.push(id); toast("Añadida a la cola."); }
-      menuTrackId = null; saveSession(); render(); break;
-    case "queue-jump": S.qIndex = Number(id); { const t = current(); if (t) await loadAndPlay(t); } saveSession(); render(); break;
+      menuTrackId = null; saveSession(); renderMenuSlot(); if (playerOpen) renderPlayerSlot(); break;
+    case "queue-jump": S.qIndex = Number(id); { const t = current(); if (t) await loadAndPlay(t); } saveSession(); renderPlaybackChange(); break;
     case "queue-up": case "queue-down": {
       const moved = L.queueMove(S.queue, S.qIndex, Number(id), act === "queue-up" ? -1 : 1);
       S.queue = moved.queue; S.qIndex = moved.qIndex;
-      saveSession(); render(); break; }
+      saveSession(); if (playerOpen) renderPlayerSlot(); break; }
     case "queue-clear": {
       const cleared = L.clearQueue(S.queue, S.qIndex);
       S.queue = cleared.queue; S.qIndex = cleared.qIndex;
       toast(cleared.keptCurrent ? "Cola limpia: se queda solo la canción actual." : "Cola vacía.");
-      saveSession(); render(); break; }
+      saveSession(); if (playerOpen) renderPlayerSlot(); break; }
     case "queue-save-playlist": {
       if (!S.queue.length) { toast("La cola está vacía."); break; }
       const input = $("#queue-playlist-name");
@@ -3313,7 +3766,7 @@ document.addEventListener("click", async (ev) => {
         "Cola · " + new Date().toLocaleDateString("es-ES");
       const playlist = { id: "pl-" + Date.now(), name, trackIds: [...S.queue].map(tid) };
       S.playlists.push(playlist); await putOf("playlists", playlist);
-      toast("Cola guardada como «" + name + "»."); render(); break; }
+      toast("Cola guardada como «" + name + "»."); if (playerOpen) renderPlayerSlot(); break; }
     case "queue-remove": {
       const wasPlaying = !audio.paused;
       const removed = L.queueRemove(S.queue, S.qIndex, Number(id));
@@ -3326,14 +3779,14 @@ document.addEventListener("click", async (ev) => {
         } else {
           audio.pause(); audio.removeAttribute("src"); audio.load();
           toast("Actual quitada: la cola quedó vacía y la música se detuvo.");
-          if (playerOpen) { playerOpen = false; }
+          saveSession(); replaceRoute({ player: false, menu: null }); break;
         }
       }
-      saveSession(); render(); break; }
+      saveSession(); renderPlaybackChange(); break; }
     case "download": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
       if (t) { toast("Descargando «" + t.title + "»…"); downloadTrack(t).catch((e) => toast(e.message)); } break; }
     case "download-remove": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 }); if (t) removeDownload(t); break; }
-    case "download-many": downloadMany((el.dataset.ids || "").split(",").filter(Boolean), el.dataset.label || "las canciones"); break;
+    case "download-many": downloadMany(resolveViewQueue(el.dataset.queueKey) || [], el.dataset.label || "las canciones"); break;
     case "artwork-redo": { const t = trackById(id); replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
       if (t) { toast("Rehaciendo portada desde el archivo…"); enqueueArtwork(t, 0, true); } break; }
     case "track-delete": {
@@ -3344,6 +3797,7 @@ document.addEventListener("click", async (ev) => {
           { queue: S.queue, qIndex: S.qIndex, playlists: S.playlists,
             session: { queue: S.queue, qIndex: S.qIndex, position: audio.currentTime || 0 } }, id);
         S.tracks = S.tracks.filter((x) => tid(x) !== tid(id));
+        refreshTrackIndex();
         S.queue = cleaned.queue; S.qIndex = cleaned.qIndex; S.playlists = cleaned.playlists;
         await delOf("tracks", t.id);
         await Promise.all(cleaned.playlists.map((pl) => putOf("playlists", pl).catch(() => {})));
@@ -3363,7 +3817,7 @@ document.addEventListener("click", async (ev) => {
         }
         await kvSet("session", { ...cleaned.session, shuffle: S.shuffle, repeat: S.repeat });
         toast("Quitada de este dispositivo, de la cola y de tus listas.");
-        replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
+        replaceRoute({ menu: null, player: playerOpen }, { scroll: window.scrollY || 0 });
       }
       break; }
     case "open-album": navigate({ view: "albums", arg: id, player: false, menu: null }, { focusBack: true }); break;
@@ -3377,7 +3831,7 @@ document.addEventListener("click", async (ev) => {
       const name = ($("#new-playlist") || {}).value?.trim();
       if (!name) { toast("Ponle un nombre a la lista."); break; }
       const p = { id: "pl-" + Date.now(), name, trackIds: [] };
-      S.playlists.push(p); await putOf("playlists", p); toast("Lista creada: " + name); render(); break; }
+      S.playlists.push(p); await putOf("playlists", p); toast("Lista creada: " + name); renderMainView(); break; }
     case "playlist-add": {
       const p = S.playlists.find((x) => x.id === id);
       if (p && !p.trackIds.includes(el.dataset.track)) {
@@ -3396,35 +3850,38 @@ document.addEventListener("click", async (ev) => {
       if (!playlist) break;
       if (!name) { toast("Ponle un nombre a la lista."); break; }
       playlist.name = name; await putOf("playlists", playlist);
-      toast("Lista renombrada: «" + name + "»."); render(); break; }
+      toast("Lista renombrada: «" + name + "»."); renderMainView(); break; }
     case "playlist-duplicate": {
       const playlist = S.playlists.find((x) => tid(x) === tid(id));
       if (!playlist) break;
       const copy = L.duplicatePlaylistData(playlist, "pl-" + Date.now());
       S.playlists.push(copy); await putOf("playlists", copy);
-      toast("Lista duplicada: «" + copy.name + "»."); render(); break; }
+      toast("Lista duplicada: «" + copy.name + "»."); renderMainView(); break; }
     case "playlist-track-remove": {
       const index = S.playlists.findIndex((x) => tid(x) === tid(id));
       if (index < 0) break;
       S.playlists[index] = L.playlistRemoveTrack(S.playlists[index], el.dataset.track);
       await putOf("playlists", S.playlists[index]);
-      toast("Quitada solo de esta lista."); render(); break; }
+      toast("Quitada solo de esta lista."); renderMainView(); break; }
     case "playlist-track-up": case "playlist-track-down": {
       const index = S.playlists.findIndex((x) => tid(x) === tid(id));
       if (index < 0) break;
       S.playlists[index] = L.playlistMoveTrack(S.playlists[index],
         Number(el.dataset.index), act === "playlist-track-up" ? -1 : 1);
-      await putOf("playlists", S.playlists[index]); render(); break; }
+      await putOf("playlists", S.playlists[index]); renderMainView(); break; }
     case "artist-refresh": {
       const entry = artistKeys().get(id);
-      if (entry) { toast("Buscando foto y ficha…"); await enrichArtist(entry, true); render(); }
+      if (entry) { toast("Buscando foto y ficha…"); await enrichArtist(entry, true); renderMainView(); }
       break; }
     case "artist-photo-remove": {
-      await blobDel("artist:" + id); S.artistUrls.delete(id);
+      await blobDel("artist:" + id);
+      { const old = S.artistUrls.get(id);
+        if (old && String(old).startsWith("blob:")) URL.revokeObjectURL(old); }
+      S.artistUrls.delete(id);
       const saved = S.artists.get(id);
       if (saved) { saved.manualPhoto = false; saved.checkedAt = 0; await putOf("artists", saved); }
-      toast("Foto manual quitada; se buscará la automática."); render(); enrichAll(); break; }
-    case "accent": S.settings.accent = id; applyAccent(); await kvSet("settings", S.settings); render(); break;
+      toast("Foto manual quitada; se buscará la automática."); renderMainView(); enrichAll(); break; }
+    case "accent": S.settings.accent = id; applyAccent(); await kvSet("settings", S.settings); renderMainView(); break;
     case "export": exportBackup(); break;
   }
 });
@@ -3455,7 +3912,7 @@ document.addEventListener("keydown", (ev) => {
     if (next) {
       playerTab = next.dataset.id;
       if (playerTab === "lyrics") lyricFollow = true;
-      render();
+      renderPlayerSlot();
       const again = document.querySelector("#player-tab-" + playerTab);
       if (again) again.focus();
       if (playerTab === "lyrics") highlightLyric(true);
@@ -3475,7 +3932,7 @@ document.addEventListener("keydown", (ev) => {
   if (!current()) return;
   if (ev.key === " " || ev.key.toLowerCase() === "k") {
     if (target && target.tagName === "BUTTON") return;
-    ev.preventDefault(); audio.paused ? audio.play().catch(() => {}) : audio.pause(); setTimeout(render, 60);
+    ev.preventDefault(); audio.paused ? audio.play().catch(() => {}) : audio.pause(); updatePlaybackButtons();
   } else if (ev.key === "ArrowRight" && ev.shiftKey) step(1);
   else if (ev.key === "ArrowLeft" && ev.shiftKey) step(-1);
   else if (ev.key === "ArrowRight") audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 10);
@@ -3497,8 +3954,8 @@ document.addEventListener("touchend", (ev) => {
   swipeStart = null;
   if (dy > 90 && dx < 70) goBack({ player: false });
 }, { passive: true });
-window.addEventListener("online", () => { S.online = true; toast("Conexión recuperada."); render(); syncTelegram(false); });
-window.addEventListener("offline", () => { S.online = false; toast("Sin conexión: suena lo descargado."); render(); });
+window.addEventListener("online", () => { S.online = true; toast("Conexión recuperada."); renderMainView(); syncTelegram(false); });
+window.addEventListener("offline", () => { S.online = false; toast("Sin conexión: suena lo descargado."); renderMainView(); });
 document.addEventListener("visibilitychange", () => { if (document.hidden) saveSession(); });
 
 /* Rehace la portada de todo lo que no sea incrustada confirmada, forzando
@@ -3534,7 +3991,7 @@ async function reprocessAllArtwork() {
   }
   reprocessingArt = false;
   toast(say() + ".");
-  render();
+  renderMainView();
 }
 
 /* Busca portada externa (Cover Art Archive + iTunes) para todo lo que no
@@ -3569,57 +4026,69 @@ async function searchExternalArtworkAll() {
   }
   searchingExternalArt = false;
   toast(say() + ".");
-  render();
+  renderMainView();
 }
 
 /* ---------- Arranque ---------- */
 (async function boot() {
   try {
-    const [token, bot, offset, settings, lastSync, session, diagnostic, artDiagnostic, playbackDiagnostic] = await Promise.all([
-      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"), kvGet("lastArtworkDiagnostic"), kvGet("lastPlaybackDiagnostic"),
+    const [token, bot, offset, offsetByBot, settings, lastSync, session, diagnostic, artDiagnostic, playbackDiagnostic] = await Promise.all([
+      kvGet("token"), kvGet("bot"), kvGet("offset"), kvGet("offsetByBot"), kvGet("settings"), kvGet("lastSync"), kvGet("session"), kvGet("lastDownloadDiagnostic"), kvGet("lastArtworkDiagnostic"), kvGet("lastPlaybackDiagnostic"),
     ]);
-    S.token = token || null; S.bot = bot || null; S.offset = offset || 0;
+    S.token = token || null; S.bot = bot || null;
+    S.offsetByBot = offsetByBot && typeof offsetByBot === "object" ? offsetByBot : {};
+    if (S.bot && S.offsetByBot[L.telegramBotKey(S.bot)] == null && offset) {
+      // Migración: el offset único antiguo era del bot conectado.
+      S.offsetByBot = L.withTelegramOffset(S.offsetByBot, S.bot, offset);
+      kvSet("offsetByBot", S.offsetByBot).catch(() => {});
+    }
+    S.offset = S.bot ? L.telegramOffsetForBot(S.offsetByBot, S.bot) : 0;
     S.settings = { ...S.settings, ...(settings || {}) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null; S.lastPlaybackDiagnostic = playbackDiagnostic || null;
-    S.tracks = (await allOf("tracks")).map((t) => ({ ...t, id: tid(t) }));
-    S.playlists = (await allOf("playlists")).map((pl) => ({ ...pl, id: tid(pl),
+    const [tracks, playlists, artists] = await Promise.all([
+      allOf("tracks"), allOf("playlists"), allOf("artists")]);
+    S.tracks = tracks.map((t) => ({ ...t, id: tid(t) }));
+    S.playlists = playlists.map((pl) => ({ ...pl, id: tid(pl),
       trackIds: (pl.trackIds || []).map(tid) }));
-    S.artists = new Map((await allOf("artists")).map((a) => [a.key, a]));
-    await refreshDownloaded();
+    S.artists = new Map(artists.map((a) => [a.key, a]));
+    refreshTrackIndex();
     if (session && session.queue && session.queue.length) {
       S.queue = session.queue.map(tid).filter((id) => trackById(id));
       S.qIndex = Math.min(session.qIndex || 0, S.queue.length - 1);
       S.shuffle = !!session.shuffle; S.repeat = session.repeat || "off";
     }
-    // Migración v3: lo que se pintaba con miniatura de Telegram o iTunes sin
-    // haber comprobado el archivo se reprocesa solo para sacar la incrustada.
-    let migrated = false;
+    // Migración v3: miniatura/iTunes sin comprobar se reprocesa para la
+    // incrustada. No se borra artworkRetryAt: el backoff se respeta.
     for (const t of S.tracks) {
       if (t.artwork === "thumb" || (t.artwork === "itunes" && t.embeddedState !== "missing")) {
         if (t.artwork === "thumb") t.artwork = null;
-        t.embeddedRetryAt = 0; t.artworkRetryAt = 0; migrated = true;
+        t.embeddedRetryAt = 0;
         putOf("tracks", t).catch(() => {});
       }
-      // Arreglo 4: una espera de reintento de incrustada ya no bloquea la
-      // externa provisional al abrir; ambas se buscan por prioridad visible.
-      if (t.artwork !== "embedded" && t.artwork !== "manual" && t.artworkError) {
-        t.artworkRetryAt = 0;
-      }
     }
-    if (migrated) setTimeout(() => enrichAll(), 800);
     applyAccent();
     const initialRoute = routeFromHash();
     if (initialRoute) {
       if (initialRoute.player && !current()) initialRoute.player = false;
       navStack = [initialRoute]; navIndex = 0; syncRoute(initialRoute);
     }
+    // Pintar primero: reconciliar descargas, SW, sync y enriquecimiento
+    // van después, sin pantalla muerta con mala cobertura.
     render();
     writeHistory(true);
-    ensureServiceWorker().then(() => refreshDownloaded())
-      .then(() => verifyLegacyOpaqueDownloads())
-      .then(() => recoverLostOpaqueDownloads()).then(() => migrateOpaqueToReadable("arranque"))
-      .then(() => render()).catch(() => {});
-    if (S.token && navigator.onLine) syncTelegram(false);
-    else enrichAll();
+    S.booted = true;
+    const background = async () => {
+      await ensureServiceWorker().catch(() => null);
+      await refreshDownloaded().catch(() => {});
+      updateDownloadBadges();
+      await verifyLegacyOpaqueDownloads().catch(() => {});
+      await recoverLostOpaqueDownloads().catch(() => {});
+      await migrateOpaqueToReadable("arranque").catch(() => {});
+      updateDownloadBadges();
+      if (S.token && navigator.onLine) await syncTelegram(false).catch(() => {});
+      else enrichAll();
+    };
+    if (window.requestIdleCallback) requestIdleCallback(() => background(), { timeout: 1200 });
+    else setTimeout(background, 0);
   } catch (e) {
     $("#app").innerHTML = `<div class="wrap hero"><span class="sticker">tu cinta</span>
       <h1>Algo falló al arrancar</h1><p>${esc(e.message)}</p>

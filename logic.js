@@ -219,21 +219,169 @@
     ];
   }
 
-  /* Copia de seguridad: nunca incluye token salvo petición explícita. */
+  /* Copia de seguridad: nunca incluye token salvo petición explícita.
+     Al importar, proxy y token tampoco entran por defecto: la app debe
+     pedir confirmación separada para cada uno (ver validateImport). */
   function buildExport(state, includeToken) {
+    const settings = {};
+    const rawSettings = (state && state.settings) || {};
+    if (/^#[0-9a-f]{6}$/i.test(String(rawSettings.accent || "")))
+      settings.accent = String(rawSettings.accent).toLowerCase();
+    const proxy = validProxyUrl(rawSettings.proxyUrl);
+    if (proxy) settings.proxyUrl = proxy;
     const out = {
       app: "musicp3-pages", version: 1, exportedAt: new Date().toISOString(),
-      tracks: state.tracks || [], playlists: state.playlists || [],
-      artists: state.artists || [], settings: state.settings || {},
+      tracks: (state && state.tracks) || [], playlists: (state && state.playlists) || [],
+      artists: (state && state.artists) || [], settings,
     };
-    if (includeToken && state.token) out.token = state.token;
+    if (includeToken && state && state.token) out.token = state.token;
     return out;
   }
-  function validateImport(data) {
-    if (!data || data.app !== "musicp3-pages" || !Array.isArray(data.tracks)) {
+  const IMPORT_LIMITS = { tracks: 10000, playlists: 1000, artists: 5000, playlistTracks: 10000 };
+  function cleanString(value, max) {
+    return typeof value === "string" ? value.slice(0, max || 500) : "";
+  }
+  function cleanNumber(value, min, max) {
+    const n = Number(value);
+    if (!isFinite(n)) return 0;
+    return Math.min(max == null ? Number.MAX_SAFE_INTEGER : max,
+      Math.max(min || 0, n));
+  }
+  function cleanHttpsUrl(value, hosts) {
+    try {
+      const u = new URL(String(value || ""));
+      if (u.protocol !== "https:") return null;
+      if (hosts && !hosts.some((h) => u.hostname === h || u.hostname.endsWith("." + h)))
+        return null;
+      return u.href.slice(0, 2000);
+    } catch { return null; }
+  }
+  function sanitizeImportedTrack(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const id = normalizeId(raw.id).slice(0, 200);
+    const title = cleanString(raw.title, 500).trim();
+    const artist = cleanString(raw.artist, 500).trim();
+    if (!id || !title || !artist) return null;
+    const source = ["telegram", "demo", "local"].includes(raw.source) ? raw.source : "telegram";
+    const artworkUrl = cleanHttpsUrl(raw.artworkUrl,
+      ["dzcdn.net", "mzstatic.com", "coverartarchive.org", "archive.org"]);
+    const artworkFallbackUrl = cleanHttpsUrl(raw.artworkFallbackUrl,
+      ["dzcdn.net", "mzstatic.com", "coverartarchive.org", "archive.org"]);
+    let artwork = ["manual", "embedded", "external", "itunes"].includes(raw.artwork)
+      ? raw.artwork : null;
+    let embeddedState = ["found", "missing", "blocked-cors"].includes(raw.embeddedState)
+      ? raw.embeddedState : null;
+    // Los blobs (portada manual/incrustada) no viajan en la copia: esos
+    // flags no deben bloquear buscar la incrustada o una externa al importar.
+    if (artwork === "manual") { artwork = null; embeddedState = null; }
+    if (artwork === "embedded" || embeddedState === "found") {
+      artwork = artworkUrl ? "external" : null;
+      embeddedState = null;
+    }
+    if ((artwork === "external" || artwork === "itunes") && !artworkUrl && !artworkFallbackUrl)
+      artwork = null;
+    return {
+      id, source,
+      fileId: cleanString(raw.fileId, 500) || null,
+      fileUniqueId: cleanString(raw.fileUniqueId, 500) || null,
+      messageId: raw.messageId == null ? null : cleanNumber(raw.messageId, 0),
+      chatId: raw.chatId == null ? null : cleanString(String(raw.chatId), 100),
+      title, artist, album: cleanString(raw.album, 500),
+      genre: cleanString(raw.genre, 200),
+      duration: cleanNumber(raw.duration, 0, 86400),
+      size: cleanNumber(raw.size, 0, MAX_FILE_BYTES * 4),
+      mime: cleanString(raw.mime, 100) || "audio/mpeg",
+      trackNumber: raw.trackNumber == null ? null : cleanNumber(raw.trackNumber, 0, 10000) || null,
+      addedAt: cleanNumber(raw.addedAt, 0), favorite: raw.favorite === true,
+      playCount: cleanNumber(raw.playCount, 0, 100000000),
+      lastPlayedAt: cleanNumber(raw.lastPlayedAt, 0),
+      artwork, artworkUrl, artworkFallbackUrl,
+      artworkSource: cleanString(raw.artworkSource, 100),
+      artworkFallbackSource: cleanString(raw.artworkFallbackSource, 100),
+      embeddedState,
+      embeddedRetryAt: embeddedState === "blocked-cors" ? 0 : cleanNumber(raw.embeddedRetryAt, 0),
+      artworkRetryAt: cleanNumber(raw.artworkRetryAt, 0),
+      artworkCheckedAt: cleanNumber(raw.artworkCheckedAt, 0),
+      externalCheckedAt: cleanNumber(raw.externalCheckedAt, 0),
+      artworkError: cleanString(raw.artworkError, 500),
+      artworkBroken: false, artworkBrokenAt: 0,
+    };
+  }
+  function sanitizeImportedArtist(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const key = cleanString(raw.key, 500).trim();
+    const name = cleanString(raw.name, 500).trim();
+    if (!key || !name) return null;
+    const photoUrl = cleanHttpsUrl(raw.photoUrl,
+      ["dzcdn.net", "mzstatic.com", "music.apple.com"]);
+    return {
+      key, name, genre: cleanString(raw.genre, 200),
+      bio: cleanString(raw.bio, 5000), source: cleanString(raw.source, 100),
+      appleUrl: cleanHttpsUrl(raw.appleUrl, ["music.apple.com"]),
+      photoUrl, photoKind: photoUrl ? cleanString(raw.photoKind, 50) : "",
+      // La foto manual es un blob local y no viaja: no bloquear la automática.
+      manualPhoto: false, photoBlob: false,
+      checkedAt: raw.manualPhoto ? 0 : cleanNumber(raw.checkedAt, 0),
+      notFound: raw.manualPhoto ? false : raw.notFound === true,
+      deezerId: raw.deezerId == null ? null : cleanNumber(raw.deezerId, 0),
+    };
+  }
+  function validateImport(data, options) {
+    const opts = options || {};
+    if (!data || typeof data !== "object" || Array.isArray(data) ||
+        data.app !== "musicp3-pages" || !Array.isArray(data.tracks) ||
+        data.tracks.length > IMPORT_LIMITS.tracks ||
+        (data.playlists != null && (!Array.isArray(data.playlists) ||
+          data.playlists.length > IMPORT_LIMITS.playlists)) ||
+        (data.artists != null && (!Array.isArray(data.artists) ||
+          data.artists.length > IMPORT_LIMITS.artists)) ||
+        (data.settings != null && (typeof data.settings !== "object" ||
+          Array.isArray(data.settings)))) {
       throw new Error("El archivo no es una copia válida de MusicP3.");
     }
-    return data;
+    const tracks = [], seenTracks = new Set();
+    let skippedTracks = 0;
+    for (const raw of data.tracks) {
+      const t = sanitizeImportedTrack(raw);
+      if (!t || seenTracks.has(t.id)) { skippedTracks++; continue; }
+      seenTracks.add(t.id); tracks.push(t);
+    }
+    const playlists = [], seenPlaylists = new Set();
+    for (const raw of data.playlists || []) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
+          !Array.isArray(raw.trackIds) || raw.trackIds.length > IMPORT_LIMITS.playlistTracks)
+        continue;
+      const id = normalizeId(raw.id).slice(0, 200);
+      const name = cleanString(raw.name, 300).trim();
+      if (!id || !name || seenPlaylists.has(id)) continue;
+      seenPlaylists.add(id);
+      playlists.push({ id, name,
+        trackIds: [...new Set(raw.trackIds.map((x) => normalizeId(x).slice(0, 200)).filter(Boolean))] });
+    }
+    const artists = [], seenArtists = new Set();
+    for (const raw of data.artists || []) {
+      const a = sanitizeImportedArtist(raw);
+      if (!a || seenArtists.has(a.key)) continue;
+      seenArtists.add(a.key); artists.push(a);
+    }
+    const rawSettings = data.settings || {};
+    const settings = {};
+    if (/^#[0-9a-f]{6}$/i.test(String(rawSettings.accent || "")))
+      settings.accent = ensureAccentContrast(String(rawSettings.accent).toLowerCase());
+    const proxyUrl = validProxyUrl(rawSettings.proxyUrl);
+    const token = typeof data.token === "string" &&
+      /^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(data.token.trim()) ? data.token.trim() : null;
+    const out = {
+      app: "musicp3-pages", version: 1, tracks, playlists, artists, settings,
+      importMeta: {
+        hasProxy: !!proxyUrl, proxyUrl: proxyUrl || "",
+        hasToken: !!token, skippedTracks,
+      },
+    };
+    // Solo entran con confirmación explícita separada de la app.
+    if (opts.includeProxy === true && proxyUrl) out.settings.proxyUrl = proxyUrl;
+    if (opts.includeToken === true && token) out.token = token;
+    return out;
   }
 
   function formatTime(sec) {
@@ -506,18 +654,61 @@
 
   /* Prioridad de portada. La externa jamás bloquea ni sustituye la incrustada:
      si solo hay iTunes/miniatura y nunca se comprobó el archivo, toca comprobarlo. */
-  function artworkAction(track, now, force) {
+  function artworkAction(track, now, force, options) {
     if (!track) return "wait";
+    const opts = options || {};
+    const at = Number(now) || Date.now();
     if (track.artwork === "manual") return "done"; // la manual manda siempre
     if (force) return "check-embedded";
     if (track.artwork === "embedded" || track.embeddedState === "found") return "done";
     const hasExternal = track.artwork === "external" || track.artwork === "itunes" || !!track.artworkUrl;
+    // Con relay propio ya se pueden leer los bytes: una incrustada que quedó
+    // blocked-cors se reintenta aunque ya haya externa provisional.
+    if (track.embeddedState === "blocked-cors" && opts.hasRelay) return "check-embedded";
+    const externalWaiting = track.artworkRetryAt && at < track.artworkRetryAt;
     // Si la incrustada falló por red y toca esperar para reintentarla, la
-    // externa provisional NO queda bloqueada: se busca/pinta ya y, cuando la
-    // incrustada llegue, la sustituye.
-    if (track.embeddedRetryAt && now < track.embeddedRetryAt) return hasExternal ? "wait" : "external";
-    if (track.embeddedState === "missing" || track.embeddedState === "blocked-cors") return hasExternal ? "done" : "external";
+    // externa provisional NO queda bloqueada salvo que ella misma esté en
+    // backoff (artworkRetryAt): entonces se espera, sin martillar fuentes.
+    if (track.embeddedRetryAt && at < track.embeddedRetryAt)
+      return hasExternal || externalWaiting ? "wait" : "external";
+    if (track.embeddedState === "missing" || track.embeddedState === "blocked-cors")
+      return hasExternal || externalWaiting ? (hasExternal ? "done" : "wait") : "external";
     return "check-embedded";
+  }
+  function artworkNeedsWork(track, now, options) {
+    const action = artworkAction(track, now, false, options);
+    return action === "check-embedded" || action === "external";
+  }
+  function embeddedArtworkBlocked(track) {
+    return !!track && track.embeddedState === "blocked-cors" &&
+      track.artwork !== "embedded" && track.artwork !== "manual";
+  }
+
+  /* Offset de Telegram por bot: cambiar de bot nunca reutiliza el offset
+     del anterior. Desconectar borra el de ese bot (lo hace la app). */
+  const SYNC_UPDATE_LIMIT = 6000;
+  function telegramBotKey(bot) {
+    const id = bot && (bot.id != null ? bot.id : bot);
+    return id == null || id === "" ? "" : String(id);
+  }
+  function telegramOffsetForBot(offsets, bot) {
+    const key = telegramBotKey(bot);
+    const value = key && offsets && typeof offsets === "object" ? Number(offsets[key]) : 0;
+    return isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  }
+  function withTelegramOffset(offsets, bot, offset) {
+    const out = offsets && typeof offsets === "object" && !Array.isArray(offsets)
+      ? { ...offsets } : {};
+    const key = telegramBotKey(bot);
+    if (key) out[key] = Math.max(0, Math.floor(Number(offset) || 0));
+    return out;
+  }
+  function withoutTelegramOffset(offsets, bot) {
+    const out = offsets && typeof offsets === "object" && !Array.isArray(offsets)
+      ? { ...offsets } : {};
+    const key = telegramBotKey(bot);
+    if (key) delete out[key];
+    return out;
   }
 
   /* Navegación: pila pura de rutas {view, arg, player, menu, scroll}. */
@@ -1281,7 +1472,7 @@ export default {
   }
 
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes };
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
