@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.21.0";
-const SW_VERSION = "v22";
+const APP_VERSION = "1.22.0";
+const SW_VERSION = "v23";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -41,6 +41,9 @@ const ICON_PATHS = {
   up: '<path d="m6 14 6-6 6 6"/>',
   down: '<path d="m6 10 6 6 6-6"/>',
   discover: '<circle cx="12" cy="12" r="8.5"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>',
+  more: '<circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none"/>',
+  upload: '<path d="M12 16V5"/><path d="m6.5 10.5 5.5-5.5 5.5 5.5"/><path d="M5 20h14"/>',
+  lists: '<path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4.5" cy="6" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><circle cx="4.5" cy="18" r="1" fill="currentColor"/>',
   share: '<circle cx="6" cy="12" r="2.5"/><circle cx="17" cy="5.5" r="2.5"/><circle cx="17" cy="18.5" r="2.5"/><path d="m8.3 10.8 6.4-4M8.3 13.2l6.4 4"/>',
 };
 function icon(name, cls) {
@@ -97,7 +100,7 @@ const blobDel = (k) => tx("blobs", "readwrite", (s) => s.delete(k));
 /* ---------- Estado ---------- */
 const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
-  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayDiscovery: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500, librarySort: "title" }, view: "home", viewArg: null, query: "",
+  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayDiscovery: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500, librarySort: "title" }, view: "home", viewArg: null, viewSub: null, viewCat: null, query: "", libraryChip: "all",
   queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0, sleepAtTrackEnd: false, bulkDownload: null, lastForegroundSyncAttempt: 0,
   downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
@@ -3020,7 +3023,7 @@ async function downloadMany(ids, label) {
   bulk.summary = L.bulkDownloadSummary(bulk);
   toast(bulk.summary);
   updateBulkDownloadDom(true);
-  updateDownloadBadges(); if (S.view === "settings") renderMainView();
+  updateDownloadBadges(); if (S.view === "more") renderMainView();
   return bulk;
 }
 async function removeDownload(track, opts) {
@@ -3226,17 +3229,15 @@ let lyricState = "idle", lyricLoadKey = "", lyricEls = null, lyricGapEls = null;
 let lyricFollow = true, lyricProgrammaticUntil = 0; // seguir la línea actual; el scroll manual lo apaga
 let menuTrackId = null;
 let metadataEditId = null;
-let navStack = [{ view: "home", arg: null, player: false, menu: null, query: "", scroll: 0 }];
+let navStack = [{ view: "home", sub: null, arg: null, cat: null, player: false, menu: null, sheet: null, query: "", scroll: 0 }];
 let navIndex = 0;
 const routeNow = () => navStack[navIndex];
-function routeHash(route) {
-  if (route.player) return "#/reproductor";
-  const base = "#/" + (route.view || "home");
-  return route.arg ? base + "/" + encodeURIComponent(route.arg) : base;
-}
+function routeHash(route) { return L.routeHashFor(route); }
 function syncRoute(route) {
   S.view = route.view || "home";
+  S.viewSub = route.sub || null;
   S.viewArg = route.arg || null;
+  S.viewCat = route.cat || null;
   S.query = route.query || "";
   playerOpen = !!route.player;
   menuTrackId = route.menu || null;
@@ -3269,10 +3270,20 @@ function navigate(patch, opts) {
   syncRoute(routeNow());
   const afterRoute = routeNow();
   const sameMain = beforeRoute.view === afterRoute.view &&
+    (beforeRoute.sub || null) === (afterRoute.sub || null) &&
     (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+    (beforeRoute.cat || null) === (afterRoute.cat || null) &&
+    (beforeRoute.sheet || null) === (afterRoute.sheet || null) &&
     (beforeRoute.query || "") === (afterRoute.query || "") &&
     !!beforeRoute.player === !!afterRoute.player;
   const samePlayer = !!beforeRoute.player === !!afterRoute.player;
+  if (beforeRoute.view === afterRoute.view &&
+      (beforeRoute.sub || null) === (afterRoute.sub || null) &&
+      (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+      (beforeRoute.cat || null) === (afterRoute.cat || null) &&
+      beforeRoute.sheet !== afterRoute.sheet && $("#sheet-slot")) {
+    renderSheetSlot(); return;
+  }
   if (sameMain && beforeRoute.menu !== afterRoute.menu && $("#menu-slot")) {
     renderMenuSlot();
     if (afterRoute.menu) {
@@ -3282,7 +3293,10 @@ function navigate(patch, opts) {
     return;
   }
   if (beforeRoute.view === afterRoute.view &&
+      (beforeRoute.sub || null) === (afterRoute.sub || null) &&
       (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+      (beforeRoute.cat || null) === (afterRoute.cat || null) &&
+      (beforeRoute.sheet || null) === (afterRoute.sheet || null) &&
       (beforeRoute.query || "") === (afterRoute.query || "") &&
       !samePlayer && $("#player-slot")) {
     renderPlayerSlot(); renderMiniSlot(); renderMenuSlot();
@@ -3318,14 +3332,27 @@ window.addEventListener("popstate", (ev) => {
   syncRoute(routeNow());
   const afterRoute = routeNow();
   if (beforeRoute.view === afterRoute.view &&
+      (beforeRoute.sub || null) === (afterRoute.sub || null) &&
       (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+      (beforeRoute.cat || null) === (afterRoute.cat || null) &&
+      beforeRoute.sheet !== afterRoute.sheet && $("#sheet-slot")) {
+    renderSheetSlot(); return;
+  }
+  if (beforeRoute.view === afterRoute.view &&
+      (beforeRoute.sub || null) === (afterRoute.sub || null) &&
+      (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+      (beforeRoute.cat || null) === (afterRoute.cat || null) &&
+      (beforeRoute.sheet || null) === (afterRoute.sheet || null) &&
       (beforeRoute.query || "") === (afterRoute.query || "") &&
       !!beforeRoute.player === !!afterRoute.player &&
       beforeRoute.menu !== afterRoute.menu && $("#menu-slot")) {
     renderMenuSlot(); return;
   }
   if (beforeRoute.view === afterRoute.view &&
+      (beforeRoute.sub || null) === (afterRoute.sub || null) &&
       (beforeRoute.arg || null) === (afterRoute.arg || null) &&
+      (beforeRoute.cat || null) === (afterRoute.cat || null) &&
+      (beforeRoute.sheet || null) === (afterRoute.sheet || null) &&
       (beforeRoute.query || "") === (afterRoute.query || "") &&
       !!beforeRoute.player !== !!afterRoute.player && $("#player-slot")) {
     renderPlayerSlot(); renderMiniSlot(); renderMenuSlot();
@@ -3335,16 +3362,7 @@ window.addEventListener("popstate", (ev) => {
   }
   render({ scroll: routeNow().scroll || 0 });
 });
-function routeFromHash() {
-  const parts = (location.hash || "").replace(/^#\//, "").split("/");
-  const views = ["home", "library", "albums", "artists", "playlists", "discover", "settings"];
-  if (parts[0] === "reproductor") return { view: "home", arg: null, player: true, menu: null, query: "", scroll: 0 };
-  if (views.includes(parts[0])) {
-    return { view: parts[0], arg: parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : null,
-      player: false, menu: null, query: "", scroll: 0 };
-  }
-  return null;
-}
+function routeFromHash() { return L.parseRouteHash(location.hash || ""); }
 
 
 /* ---------- Salud, estadísticas y reparación (paquete A) ---------- */
@@ -3379,7 +3397,7 @@ async function refreshHealthLyrics(force) {
     S.healthLyrics = new Map(rows.map((r) => [tid(r.trackId), r]));
   } catch { S.healthLyrics = S.healthLyrics || new Map(); }
   finally { S.healthLyricsLoading = false; }
-  if (S.view === "settings" && !playerOpen) renderMainView();
+  if (S.view === "more" && !playerOpen) renderMainView();
   return S.healthLyrics;
 }
 function currentHealth() {
@@ -3581,7 +3599,7 @@ async function repairAllLibrary() {
   await refreshHealthLyrics(true).catch(() => {});
   await refreshDownloaded().catch(() => {});
   toast(S.repair.summary);
-  if (S.view === "settings") renderMainView();
+  if (S.view === "more") renderMainView();
 }
 async function saveTrackMetadataEdit(track, values) {
   const beforeArtist = track.artist, beforeAlbum = track.album;
@@ -4076,7 +4094,7 @@ function catalogCard(raw, opts) {
           aria-label="${isPreviewing ? "Parar" : "Escuchar"} preview oficial de ${esc(item.title)}">
           ${icon(isPreviewing ? "pause" : "play")}<span>${isPreviewing ? "Parar preview" : "Preview 30 s"}</span></button>` : ""}
         ${inLibrary ? `<button class="btn small" data-act="play" data-id="${esc(inLibrary.id)}">${icon("play")}<span>Escuchar en MusicP3</span></button>`
-          : wished && !o.wishlist ? `<button class="btn small secondary" data-act="nav" data-id="discover">Ver en Pendientes</button>`
+          : wished && !o.wishlist ? `<button class="btn small secondary" data-act="nav" data-id="discover" data-sub="pending">Ver en Pendientes</button>`
           : !o.wishlist ? `<button class="btn small" data-act="catalog-wish" data-id="${esc(item.key)}">${icon("plus")}<span>Añadir a Pendientes</span></button>` : ""}
         ${(item.links || []).map((link) => `<a class="btn small secondary" href="${esc(link.url)}"
           target="_blank" rel="noopener noreferrer">Abrir en ${esc(link.label)}</a>`).join("")}
@@ -4109,9 +4127,8 @@ function releasesHtml(limit) {
 function viewDiscover() {
   const d = S.discover;
   const pending = L.sanitizeWishlist(S.wishlist);
-  return `<div class="wrap"><div class="section"><h2>Descubrir</h2>
-      <span class="muted">${pending.length} pendiente(s)</span></div>
-    <div class="card"><h2>Buscar canciones y álbumes</h2>
+  const sub = ["search", "pending", "releases"].includes(S.viewSub) ? S.viewSub : "search";
+  const searchHtml = `    <div class="card"><h2>Buscar canciones y álbumes</h2>
       <p class="muted small">Catálogo de Deezer y Apple Music${S.settings.relayDiscovery ? " vía tu relay v3" : ""}.
       Puedes escuchar la preview oficial de unos 30 segundos y guardar lo que quieras en Pendientes.
       MusicP3 no descarga canciones completas de Spotify, Apple, YouTube o Deezer.</p>
@@ -4138,14 +4155,19 @@ function viewDiscover() {
         ${icon("plus")}<span>${d.linkBusy ? "Leyendo enlace…" : "Añadir enlace a Pendientes"}</span></button></div>
       <p class="muted small" aria-live="polite">${esc(d.linkStatus || "")}</p>
     </div>
-    <div class="card" id="wishlist"><h2>Pendientes / deseadas</h2>
+`;
+  const pendingHtml = `    <div class="card" id="wishlist"><h2>Pendientes / deseadas</h2>
       <p class="muted small">Cuando una coincida por título, artista y duración al sincronizar tu canal o subir tu archivo, saldrá de aquí sola y te avisaré.</p>
       ${pending.length ? `<div class="catalog-list">${pending.map((item) =>
         catalogCard(item, { wishlist: true })).join("")}</div>`
         : `<p class="muted">No tienes pendientes. Busca una canción o pega un enlace para empezar.</p>`}
     </div>
-    ${localUploadHtml()}
-    ${releasesHtml(12)}
+` + localUploadHtml();
+  const releasesSection = releasesHtml(12);
+  return `<div class="wrap"><div class="section"><h2>Descubrir</h2>
+      <span class="muted">${pending.length} pendiente(s)</span></div>
+    ${discoverTabsHtml()}
+    ${sub === "pending" ? pendingHtml : sub === "releases" ? releasesSection : searchHtml}
   </div>`;
 }
 async function fetchJsonNoToken(url, timeoutMs) {
@@ -4310,7 +4332,7 @@ async function toggleCatalogPreview(key) {
 }
 previewAudio.addEventListener("ended", () => {
   previewKey = "";
-  if (["discover", "home", "settings"].includes(S.view) && !playerOpen) renderMainView();
+  if (["discover", "home", "more"].includes(S.view) && !playerOpen) renderMainView();
 });
 async function deezerArtistReleases(entry) {
   const search = await jsonp(L.deezerArtistSearchUrl(entry.name), 15000);
@@ -4340,7 +4362,7 @@ async function checkArtistReleases(manual) {
   }
   releasesChecking = true;
   S.discover.releaseStatus = "Comprobando lanzamientos de " + entries.length + " artista(s)…";
-  if (["home", "discover", "settings"].includes(S.view) && !playerOpen) renderMainView();
+  if (["home", "discover", "more"].includes(S.view) && !playerOpen) renderMainView();
   const firstCheck = !S.lastReleaseCheck && !(S.seenReleaseKeys || []).length;
   const groups = [S.releaseCache || []];
   let failures = 0;
@@ -4384,7 +4406,7 @@ async function checkArtistReleases(manual) {
     if (manual) toast(S.discover.releaseStatus);
   } finally {
     releasesChecking = false;
-    if (["home", "discover", "settings"].includes(S.view) && !playerOpen) renderMainView();
+    if (["home", "discover", "more"].includes(S.view) && !playerOpen) renderMainView();
   }
 }
 function maybeCheckReleasesOnOpen() {
@@ -4468,6 +4490,30 @@ function renderSyncPill() {
   document.querySelectorAll("#sync-pill, #sync-pill-home").forEach((el) => { el.innerHTML = syncPill(); });
 }
 
+function subTabsHtml(kind, currentSub, items) {
+  return `<div class="subtabs" role="tablist" aria-label="${kind === "library" ? "Biblioteca" : "Descubrir"}">
+    ${items.map(([id, label, count]) => `<button role="tab" data-act="${kind}-tab" data-id="${id}"
+      class="${currentSub === id ? "active" : ""}" aria-selected="${currentSub === id}">
+      <span>${label}</span>${count ? `<span class="count-badge" aria-label="${count}">${count}</span>` : ""}</button>`).join("")}
+  </div>`;
+}
+function libraryTabsHtml() {
+  return subTabsHtml("library", S.viewSub || "songs",
+    [["songs", "Canciones"], ["albums", "Álbumes"], ["artists", "Artistas"]]);
+}
+function discoverTabsHtml() {
+  return subTabsHtml("discover", S.viewSub || "search",
+    [["search", "Buscar"], ["pending", "Pendientes", S.wishlist.length],
+     ["releases", "Novedades", L.unseenReleaseCount(S.releaseCache)]]);
+}
+function pendingSummaryHtml() {
+  if (!S.wishlist.length) return "";
+  return `<button class="pending-summary" data-act="nav" data-id="discover" data-sub="pending">
+    <span><strong>${S.wishlist.length} pendiente${S.wishlist.length === 1 ? "" : "s"} por conseguir</strong>
+    <small>${esc(S.wishlist.slice(0, 2).map((x) => "«" + x.title + "»").join(" · "))}</small></span>
+    <span class="pending-go">Ver</span></button>`;
+}
+
 function viewHome() {
   const recent = [...S.tracks].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0)).slice(0, 12);
   const top = [...S.tracks].filter((t) => t.playCount > 0).sort((a, b) => b.playCount - a.playCount).slice(0, 10);
@@ -4486,12 +4532,8 @@ function viewHome() {
     ${!S.online ? `<p class="pill">Sin conexión · suena lo descargado</p>` : ""}
     ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa Sincronizar otra vez para seguir.</p>` : ""}
     ${cur ? `<div class="card"><h2>Seguir escuchando</h2>${trackRow(cur, registerViewQueue(S.queue))}</div>` : ""}
-    ${releasesHtml(6)}
-    ${S.wishlist.length ? `<div class="card"><h2>Pendientes / deseadas</h2>
-      <p class="muted small">${S.wishlist.length} canción(es) o álbum(es) esperando entrar por tu canal o desde Archivos.</p>
-      <div class="catalog-list">${S.wishlist.slice(0, 4).map((item) =>
-        catalogCard(item, { wishlist: true })).join("")}</div>
-      <div class="row row-mt"><button class="btn secondary" data-act="nav" data-id="discover">Abrir Descubrir</button></div></div>` : ""}
+    ${pendingSummaryHtml()}
+    ${releasesHtml(4)}
     ${mix.length ? `<div class="card"><h2>Mix del día</h2>
       <p class="muted small">${mix.length} canciones de tu biblioteca, distintas cada día.</p>
       <div class="row"><button class="btn" data-act="play-list" data-queue-key="${mixQueueKey}">${icon("play")}<span>Reproducir mix</span></button>
@@ -4511,7 +4553,6 @@ function viewHome() {
       ${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">${artImg(a.tracks[0])}
         <span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)}</span></button>`).join("")}</div>` : ""}
     ${top.length ? `<div class="section"><h2>Más escuchadas</h2></div>${trackList(top)}` : ""}
-    ${localUploadHtml()}
     ${!S.tracks.length ? `<div class="card"><h2>Tu biblioteca está vacía</h2>
       <p class="muted">Conecta tu bot y reenvía tu música al canal, sube audios desde Archivos o prueba con la demo.</p>
       <div class="row"><button class="btn" data-act="sync">Sincronizar ahora</button>
@@ -4521,7 +4562,8 @@ function viewHome() {
 function libraryList() {
   const q = L.normalize(S.query);
   return L.sortLibraryTracks(
-    S.tracks.filter((t) => !q || searchTextFor(t).includes(q)),
+    L.filterLibraryChip(S.tracks, S.libraryChip, S.downloaded)
+      .filter((t) => !q || searchTextFor(t).includes(q)),
     S.settings.librarySort);
 }
 function libraryResultsHtml(list) {
@@ -4534,16 +4576,30 @@ function libraryResultsHtml(list) {
       <button class="btn small secondary" data-act="download-many" data-label="la biblioteca" data-queue-key="${allKey}">${icon("download")}<span>Descargar todo</span></button>
     </div>${trackList(rows)}`;
 }
-function viewLibrary() {
-  return `<div class="wrap"><div class="section"><h2>Biblioteca</h2><span class="muted">${S.tracks.length} canciones</span></div>
-    ${localUploadHtml()}
-    <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar canción, artista o álbum…" value="${esc(S.query)}" aria-label="Buscar" autocomplete="off"></div>
+function librarySongsHtml() {
+  const chips = [["all", "Todas"], ["favorites", "Favoritas"],
+    ["downloaded", "Descargadas"], ["local", "Solo en este dispositivo"]];
+  return `<div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar canción, artista o álbum…" value="${esc(S.query)}" aria-label="Buscar en canciones" autocomplete="off"></div>
+    <div class="chips" role="group" aria-label="Filtrar canciones">
+      ${chips.map(([id, label]) => `<button class="chip ${S.libraryChip === id ? "active" : ""}"
+        data-act="library-chip" data-id="${id}" aria-pressed="${S.libraryChip === id}">${label}</button>`).join("")}
+    </div>
     <div class="library-tools"><label for="library-sort">Ordenar biblioteca</label>
       <select id="library-sort" aria-label="Ordenar biblioteca">
         ${[["title", "Título"], ["artist", "Artista"], ["recent", "Añadidas hace poco"], ["plays", "Más escuchadas"]]
           .map(([id, name]) => `<option value="${id}" ${L.sanitizeLibrarySort(S.settings.librarySort) === id ? "selected" : ""}>${name}</option>`).join("")}
       </select></div>
-    <div id="search-results">${libraryResultsHtml()}</div></div>`;
+    <div id="search-results">${libraryResultsHtml()}</div>`;
+}
+function viewLibrary() {
+  const sub = ["songs", "albums", "artists"].includes(S.viewSub) ? S.viewSub : "songs";
+  const count = sub === "albums" ? albums().length + " álbumes"
+    : sub === "artists" ? artistKeys().size + " artistas"
+    : S.tracks.length + " canciones";
+  const body = sub === "albums" ? viewAlbumsBody()
+    : sub === "artists" ? viewArtistsBody() : librarySongsHtml();
+  return `<div class="wrap"><div class="section"><h2>Biblioteca</h2><span class="muted">${count}</span></div>
+    ${libraryTabsHtml()}${body}</div>`;
 }
 function albumsResultsHtml() {
   const albs = L.filterAlbumsForSearch(albums(), S.query);
@@ -4553,21 +4609,20 @@ function albumsResultsHtml() {
   return `<div class="grid">${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">
       ${artImg(a.tracks[0])}<span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)} · ${a.tracks.length}</span></button>`).join("")}</div>`;
 }
-function viewAlbums() {
+function viewAlbumsBody() {
   if (S.viewArg) {
     const a = albums().find((x) => x.key === S.viewArg);
-    if (a) return `<div class="wrap">${backButton("Álbumes")}
+    if (a) return `${backButton("Álbumes")}
       <div class="section"><h2>${esc(a.name)}</h2><span class="muted">${esc(a.artist)} · ${a.tracks.length} canciones</span></div>
       <div class="row row-mb">
         <button class="btn small" data-act="play-list" ${queueKeyAttr(a.tracks.map((t) => t.id))}>${icon("play")}<span>Reproducir en orden</span></button>
         <button class="btn small secondary" data-act="download-many" data-label="el álbum" ${queueKeyAttr(a.tracks.map((t) => t.id))}>${icon("download")}<span>Descargar álbum</span></button>
-      </div>${trackList(a.tracks, null, { showTrackNumber:true })}</div>`;
+      </div>${trackList(a.tracks, null, { showTrackNumber:true })}`;
   }
-  const albs = albums();
-  return `<div class="wrap"><div class="section"><h2>Álbumes</h2><span class="muted">${albs.length}</span></div>
-    <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar álbum, artista o canción…" value="${esc(S.query)}" aria-label="Buscar álbumes" autocomplete="off"></div>
-    <div id="search-results">${albumsResultsHtml()}</div></div>`;
+  return `<div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar álbum, artista o canción…" value="${esc(S.query)}" aria-label="Buscar álbumes" autocomplete="off"></div>
+    <div id="search-results">${albumsResultsHtml()}</div>`;
 }
+function viewAlbums() { return viewLibrary(); }
 function artistPhoto(entry, cls) {
   const saved = S.artists.get(entry.key);
   const initial = esc((entry.name || "A").trim().slice(0, 1).toUpperCase() || "A");
@@ -4594,13 +4649,13 @@ function artistsResultsHtml(map) {
       ${artistPhoto(a)}<span class="t">${esc(a.name)}</span>
       <span class="s">${a.main.length ? a.main.length + " canciones" : "solo en colaboración"}</span></button>`).join("")}</div>`;
 }
-function viewArtists() {
+function viewArtistsBody() {
   const map = artistKeys();
   if (S.viewArg && map.has(S.viewArg)) {
     const e = map.get(S.viewArg); const saved = S.artists.get(e.key) || {};
     const summary = L.artistSummary(e);
     const allIds = summary.allTrackIds;
-    return `<div class="wrap">${backButton("Artistas")}
+    return `${backButton("Artistas")}
       <div class="card"><div class="artisthead">${artistPhoto(e)}
         <div><h2 class="artist-name">${esc(e.name)}</h2>
         <p class="muted">${esc(saved.genre || "")}${saved.genre ? " · " : ""}${e.main.length} canciones · ${e.collab.length} colaboraciones · ${summary.plays} escuchas tuyas · ${summary.listeningMinutes} min escuchados aprox.</p>
@@ -4625,18 +4680,17 @@ function viewArtists() {
           ${artImg(a.tracks[0])}<span class="t">${esc(a.name)}</span>
           <span class="s">${a.tracks.length} canciones</span></button>`).join("")}</div>` : ""}
       ${e.main.length ? `<div class="section"><h2>Sus canciones</h2></div>${trackList(e.main)}` : ""}
-      ${e.collab.length ? `<div class="section"><h2>En colaboración</h2></div>${trackList(e.collab)}` : ""}
-    </div>`;
+      ${e.collab.length ? `<div class="section"><h2>En colaboración</h2></div>${trackList(e.collab)}` : ""}`;
   }
   const filterBtn = (id, label) => `<button class="btn small ${S.artistFilter === id ? "" : "secondary"}"
     data-act="artist-filter" data-id="${id}" aria-pressed="${S.artistFilter === id}">${label}</button>`;
-  return `<div class="wrap"><div class="section"><h2>Artistas</h2><span class="muted">${map.size} contando colaboraciones</span></div>
-    <div class="row row-mb" role="group" aria-label="Filtrar artistas">
+  return `<div class="row row-mb" role="group" aria-label="Filtrar artistas">
       ${filterBtn("all", "Todos")}${filterBtn("main", "Principales")}${filterBtn("collab", "Solo en colaboración")}
     </div>
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar artista…" value="${esc(S.query)}" aria-label="Buscar artista" autocomplete="off"></div>
-    <div id="search-results">${artistsResultsHtml(map)}</div></div>`;
+    <div id="search-results">${artistsResultsHtml(map)}</div>`;
 }
+function viewArtists() { return viewLibrary(); }
 function playlistsResultsHtml() {
   const favs = S.tracks.filter((t) => t.favorite);
   const smart = L.smartLists(S.tracks);
@@ -4677,14 +4731,14 @@ function viewPlaylists() {
     }
   }
   return `<div class="wrap"><div class="section"><h2>Listas</h2></div>
+    <div class="card new-list-card"><h2>Nueva lista</h2>
+      <div class="row"><input type="text" id="new-playlist" class="flex-input" placeholder="Nombre de la lista" aria-label="Nombre de la nueva lista">
+      <button class="btn" data-act="playlist-create">${icon("plus")}<span>Crear lista</span></button></div>
+      <p class="muted small">Añade canciones desde el menú de opciones de cada canción.</p></div>
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar lista, canción o artista…" value="${esc(S.query)}" aria-label="Buscar listas" autocomplete="off"></div>
-    <div id="search-results">${playlistsResultsHtml()}</div>
-    <div class="card"><h2>Nueva lista</h2>
-      <div class="row"><input type="text" id="new-playlist" class="flex-input" placeholder="Nombre de la lista">
-      <button class="btn" data-act="playlist-create">Crear</button></div>
-      <p class="muted small">Añade canciones desde el menú de opciones de cada canción.</p></div></div>`;
+    <div id="search-results">${playlistsResultsHtml()}</div></div>`;
 }
-function viewSettings() {
+function settingsCards() {
   const downloadedCount = S.tracks.filter((t) => t.source !== "local" &&
     S.downloaded.has(tid(t))).length;
   const localCount = S.tracks.filter((t) => t.source === "local").length;
@@ -4692,7 +4746,7 @@ function viewSettings() {
   const plays = S.tracks.reduce((n, t) => n + (t.playCount || 0), 0);
   if (!S.storageRequested) {
     S.storageRequested = true;
-    setTimeout(() => refreshStorageInfo().then(() => { if (S.view === "settings" && !playerOpen) renderMainView(); }), 0);
+    setTimeout(() => refreshStorageInfo().then(() => { if (S.view === "more" && !playerOpen) renderMainView(); }), 0);
   }
   const storageText = S.storageInfo && S.storageInfo.unavailable
     ? "Almacenamiento: este navegador no da una estimación."
@@ -4713,8 +4767,8 @@ function viewSettings() {
         esc(g.title) + " · " + esc(g.artist) + " (" + g.count + " copias)").join("<br>")
     : "Sin duplicadas por título, artista y duración.";
   const repair = S.repair;
-  return `<div class="wrap"><div class="section"><h2>Ajustes</h2></div>
-    <div class="stats">
+  const cards = {
+    summary: `    <div class="stats">
       <div class="stat"><div class="n">${S.tracks.length}</div><div class="l">canciones</div></div>
       <div class="stat"><div class="n">${artists}</div><div class="l">artistas</div></div>
       <div class="stat"><div class="n">${downloadedCount}</div><div class="l">descargadas</div></div>
@@ -4722,8 +4776,8 @@ function viewSettings() {
       <div class="stat"><div class="n">${plays}</div><div class="l">escuchas</div></div>
     </div>
     ${topArtist && topArtist.plays ? `<p class="muted">Tu artista más escuchado: <strong class="text-strong">${esc(topArtist.name)}</strong></p>` : ""}
-    ${localUploadHtml()}
-    <div class="card"><h2>MusicP3 en este dispositivo</h2>
+`,
+    device: `    <div class="card"><h2>MusicP3 en este dispositivo</h2>
       <p><strong>Versión ${APP_VERSION}</strong> · service worker ${SW_VERSION}</p>
       <p class="muted small">${storageText}</p>
       <div class="row">
@@ -4732,7 +4786,8 @@ function viewSettings() {
       </div>
       <p class="muted small">El enlace no lleva tu token ni tu biblioteca: cada persona conecta su propio bot y su propio relay.</p>
     </div>
-    <div class="card" id="library-health"><h2>Salud de la biblioteca</h2>
+`,
+    health: `    <div class="card" id="library-health"><h2>Salud de la biblioteca</h2>
       <p class="muted small">Revisión local de huecos y descargas. «Reparar todo» trabaja por tandas, con progreso y cancelación: etiquetas incrustadas vía tu relay o archivo local, álbum/tracklist/número/género/año desde Deezer con coincidencia segura, portadas, fotos de artistas, letras y descargas pendientes o rotas. Nunca pisa una portada/foto manual ni metadatos editados a mano. En iOS, iTunes no funciona dentro de la app porque redirige a su app; aquí mandan etiquetas y Deezer.</p>
       <div class="health-grid">
         ${healthRow("Sin álbum", health.missingAlbum)}
@@ -4759,7 +4814,8 @@ function viewSettings() {
         ? "Reparando " + repair.done + "/" + repair.total + (repair.label ? " · " + esc(repair.label) : "")
         : esc(repair.summary || "")}</p>
     </div>
-    <div class="card"><h2>Estadísticas</h2>
+`,
+    stats: `    <div class="card"><h2>Estadísticas</h2>
       <div class="stats">
         <div class="stat"><div class="n">${stats.libraryMinutes}</div><div class="l">minutos de biblioteca</div></div>
         <div class="stat"><div class="n">${stats.listeningMinutes}</div><div class="l">minutos escuchados aprox.</div></div>
@@ -4775,7 +4831,8 @@ function viewSettings() {
           `<div class="health-row"><span>${esc(a.name)}</span><strong>${a.plays} · ${a.listeningMinutes} min</strong></div>`).join("")}</div>` : ""}
       <p class="muted small">Los minutos escuchados son aproximados: escuchas completas por duración de cada canción.</p>
     </div>
-    <div class="card"><h2>Tu bot de Telegram</h2>
+`,
+    bot: `    <div class="card"><h2>Tu bot de Telegram</h2>
       ${S.token ? `<p>Conectado como <strong>@${esc(S.bot?.username || "tu bot")}</strong>. El token vive solo en este dispositivo.</p>
       <div class="row"><button class="btn" data-act="sync">Sincronizar ahora</button>
       <button class="btn secondary" data-act="disconnect">Desconectar bot</button></div>`
@@ -4786,7 +4843,8 @@ function viewSettings() {
       <p class="muted small">Un bot por dispositivo: si dos aparatos sincronizan con el mismo bot, se roban las canciones nuevas. Crea un bot para cada uno y hazlos administradores del mismo canal.</p>
       ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa «Sincronizar ahora» otra vez para seguir.</p>` : ""}
     </div>
-    <div class="card"><h2>Tu relay propio: descargas y artistas (gratis)</h2>
+`,
+    relay: `    <div class="card"><h2>Tu relay propio: descargas y artistas (gratis)</h2>
       <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión: no es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible verificada por bytes, portada incrustada real y, con el relay <strong>v2/v3</strong>, género, biografía y foto oficial de Apple Music; con <strong>v3</strong>, además, catálogo Apple, enlaces y novedades. Tu token solo va a Telegram y a tu worker en la ruta de archivos; el endpoint de artistas <strong>no recibe token</strong>, solo nombre y canciones para cruzar identidad. Nunca uses el relay de otra persona.</p>
       <p class="muted small">${L.validProxyUrl(S.settings.proxyUrl)
         ? (S.settings.relayMetadata
@@ -4812,14 +4870,16 @@ function viewSettings() {
       <p class="${(S.relayTestOnlyStatus || S.settings.relayStatus || "").startsWith("ok") ? "ok" : "muted"} small" id="relay-status" aria-live="polite">${esc(S.relayTestOnlyStatus || S.settings.relayStatus ||
         (L.validProxyUrl(S.settings.proxyUrl) ? "Relay guardado. «Solo probar» comprueba la dirección escrita sin cambiar el relay guardado." :
         "Sin relay: descarga opaca de Safari, intento no fiable; artistas con foto Deezer."))}</p></div>
-    <div class="card"><h2>Descubrir y conseguir canciones</h2>
+`,
+    discover: `    <div class="card"><h2>Descubrir y conseguir canciones</h2>
       <p class="muted small">Busca en Deezer y Apple Music, escucha previews oficiales de 30 segundos, pega enlaces de Spotify, YouTube o Apple Music y guarda Pendientes. Al sincronizar o subir tu archivo coincidente, la pendiente se enlaza sola. No se descarga música completa de plataformas ni se usan bots de terceros.</p>
       <p class="muted small">${S.wishlist.length} pendiente(s) · ${S.releaseCache.length} novedad(es) guardada(s) · última comprobación ${S.lastReleaseCheck ? new Date(S.lastReleaseCheck).toLocaleString("es-ES") : "todavía no"}.</p>
       <div class="row"><button class="btn" data-act="nav" data-id="discover">Abrir Descubrir</button>
       <button class="btn secondary" data-act="releases-check" ${releasesChecking ? "disabled" : ""}>${releasesChecking ? "Comprobando…" : "Comprobar novedades"}</button></div>
       ${releasesHtml(4)}
     </div>
-    <div class="card"><h2>Apariencia</h2><p class="muted small">Fondo negro siempre; el color de los detalles lo eliges tú. Toca un color:</p>
+`,
+    appearance: `    <div class="card"><h2>Apariencia</h2><p class="muted small">Fondo negro siempre; el color de los detalles lo eliges tú. Toca un color:</p>
       <div class="swatches">${ACCENTS.map(([name, hex, cls]) =>
         `<button class="swatch ${cls} ${S.settings.accent === hex ? "active" : ""}"
           data-act="accent" data-id="${hex}" aria-label="Color ${name}" aria-pressed="${S.settings.accent === hex}">
@@ -4832,7 +4892,8 @@ function viewSettings() {
       <div class="accent-preview"><button class="btn small" type="button">Botón de ejemplo</button>
         <span class="accent-preview-text">Texto de detalle</span>
         <span class="muted small">y texto secundario sobre negro</span></div></div>
-    <div class="card"><h2>Descargas sin conexión</h2>
+`,
+    downloads: `    <div class="card"><h2>Descargas sin conexión</h2>
       <p class="muted small">${downloadedCount} descarga(s) de Telegram guardadas en este dispositivo, más ${localCount} canción(es) solo locales protegidas. ${storageText}</p>
       ${(() => {
         const auto = L.sanitizeAutoCacheSettings(S.settings);
@@ -4852,7 +4913,8 @@ function viewSettings() {
       <button class="btn secondary" data-act="downloads-clear" ${downloadedCount ? "" : "disabled"}>Borrar solo las descargas</button>
       <p class="muted small">Solo borra descargas de Telegram. No borra biblioteca, listas, letras, portadas ni canciones solo en este dispositivo. Las de Telegram podrás descargarlas otra vez.</p>
     </div>
-    <div class="card"><h2>Portadas, artistas y letras</h2>
+`,
+    artwork: `    <div class="card"><h2>Portadas, artistas y letras</h2>
       <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes. Nunca la miniatura de Telegram. Artistas: foto oficial, género y biografía de Apple Music vía tu relay v2/v3, cruzando tus canciones para no poner homónimos; Deezer queda de respaldo y la foto manual manda siempre. Si Apple bloquea o cambia su página, la ficha degrada a Deezer sin borrar lo guardado. MusicHoarders solo manual desde el menú de la canción. Letras de LRCLIB.</p>
       ${(() => { const a = L.artworkStats(S.tracks); return `<div class="stats">
         <div class="stat"><div class="n">${a.embedded}</div><div class="l">incrustadas</div></div>
@@ -4877,7 +4939,8 @@ function viewSettings() {
       <details class="diag-details"><summary>Diagnóstico de portadas</summary>
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></details></div>
-    <div class="card"><h2>Copia de seguridad</h2>
+`,
+    backup: `    <div class="card"><h2>Copia de seguridad</h2>
       <p class="muted small">Exporta biblioteca, favoritas, listas, letras, sesión/cola y ajustes. Los archivos no viajan en el JSON: la copia guarda qué descargas de Telegram volver a bajar y qué canciones locales quedan pendientes de reponer desde Archivos, sin marcar nada como descargado. <strong>El token no va incluido</strong> salvo que lo pidas expresamente. Al importar se fusiona con lo local —lo manual y tu sesión actual mandan— y un relay o token solo entra si lo confirmas aparte.</p>
       <label class="small"><input type="checkbox" id="export-token"> Incluir también el token (trátalo como una contraseña)</label>
       <div class="row row-mt">
@@ -4885,16 +4948,98 @@ function viewSettings() {
         <label class="btn secondary btn-label">Importar copia
           <input type="file" accept="application/json" data-act-file="import" hidden></label>
       </div></div>
-    <div class="card"><details class="diag-details"><summary><strong>Diagnóstico de descarga</strong></summary>
+`,
+    diagnostics: `    <div class="card"><details class="diag-details"><summary><strong>Diagnóstico de descarga</strong></summary>
       <p class="muted small">Si una descarga falla, copia esto y pásalo tal cual. No lleva token ni enlaces.</p>
       <pre class="diag" id="download-diagnostic">${esc(L.diagnosticText(S.lastPlaybackDiagnostic || S.lastDownloadDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-diagnostic">Copiar diagnóstico</button></div></details></div>
-    <div class="card"><h2>Borrar datos locales</h2>
+`,
+    wipe: `    <div class="card"><h2>Borrar datos locales</h2>
       <p class="muted small">Borra token, biblioteca, descargas, letras y ajustes de <em>este</em> dispositivo. Tu canal de Telegram no se toca.</p>
       <button class="btn danger" data-act="wipe">Borrar todo de este dispositivo</button></div>
-    <p class="muted small">MusicP3 ${APP_VERSION} · SW ${SW_VERSION} · código abierto (MIT) · sin servidor, sin cuentas, sin rastreo.
-    Pega tu token solo en la página oficial de MusicP3.</p>
-  </div>`;
+`,
+  };
+  return { cards, storageText, health, stats };
+}
+
+const SETTINGS_CATEGORIES = [
+  ["conexion", "Conexión", "Bot de Telegram, sincronización y relay propio"],
+  ["biblioteca", "Biblioteca", "Salud, reparación, portadas, artistas y letras"],
+  ["descargas", "Descargas y almacenamiento", "Caché automática, límite y espacio"],
+  ["apariencia", "Apariencia", "Color de detalles sobre fondo negro"],
+  ["datos", "Datos", "Copia de seguridad, compartir y versión"],
+  ["avanzado", "Avanzado", "Diagnósticos, demo y borrar datos"],
+];
+function settingsCategoryCards(cat, cards) {
+  return {
+    conexion: cards.bot + cards.relay,
+    biblioteca: cards.health + cards.artwork,
+    descargas: cards.downloads,
+    apariencia: cards.appearance,
+    datos: cards.backup + cards.device,
+    avanzado: cards.diagnostics + cards.wipe,
+  }[cat] || "";
+}
+function moreIndexHtml() {
+  const item = (arg, iconName, title, sub) =>
+    `<button class="more-item" data-act="more-open" data-id="${arg}">${icon(iconName)}
+      <span><strong>${title}</strong><small>${sub}</small></span><span class="more-go" aria-hidden="true">›</span></button>`;
+  return `<div class="wrap"><div class="section"><h2>Más</h2>
+      <span class="sticker sticker-small">tu cinta · desde Telegram</span></div>
+    <div class="more-group"><h3>Tu música</h3>
+      ${item("stats", "library", "Estadísticas", "Minutos, tops y tu biblioteca en números")}
+      ${item("health", "settings", "Salud de la biblioteca", "Huecos, duplicadas y «Reparar todo»")}
+      ${item("downloads", "download", "Descargas y almacenamiento", "Sin conexión, caché automática y espacio")}
+    </div>
+    <div class="more-group"><h3>MusicP3</h3>
+      ${item("settings", "settings", "Ajustes", "Conexión, biblioteca, apariencia y datos")}
+      ${item("share", "share", "Compartir MusicP3", "Enlace limpio, sin token ni biblioteca")}
+      ${item("help", "discover", "Ayuda para empezar", "Instalar icono, bot, canal y relay")}
+      ${item("about", "music", "Acerca de", "Versión " + APP_VERSION + " · sin servidor ni rastreo")}
+    </div></div>`;
+}
+function viewSettings(cat) {
+  const { cards } = settingsCards();
+  if (!cat || !SETTINGS_CATEGORIES.some(([id]) => id === cat)) {
+    return `<div class="wrap">${backButton("Más")}
+      <div class="section"><h2>Ajustes</h2></div>
+      <div class="more-group">${SETTINGS_CATEGORIES.map(([id, title, sub]) =>
+        `<button class="more-item" data-act="settings-cat" data-id="${id}">${icon("settings")}
+          <span><strong>${title}</strong><small>${sub}</small></span>
+          <span class="more-go" aria-hidden="true">›</span></button>`).join("")}
+      </div></div>`;
+  }
+  const [, title] = SETTINGS_CATEGORIES.find(([id]) => id === cat);
+  return `<div class="wrap">${backButton("Ajustes")}
+    <div class="section"><h2>${title}</h2></div>
+    ${settingsCategoryCards(cat, cards)}</div>`;
+}
+function viewMore() {
+  const page = S.viewArg;
+  if (!page) return moreIndexHtml();
+  if (page === "settings") return viewSettings(S.viewCat);
+  const { cards } = settingsCards();
+  const wrap = (title, body) => `<div class="wrap">${backButton("Más")}
+    <div class="section"><h2>${title}</h2></div>${body}</div>`;
+  if (page === "stats") return wrap("Estadísticas", cards.summary + cards.stats);
+  if (page === "health") return wrap("Salud de la biblioteca", cards.health);
+  if (page === "downloads") return wrap("Descargas y almacenamiento", cards.downloads);
+  if (page === "share") return wrap("Compartir MusicP3", cards.device);
+  if (page === "about") return wrap("Acerca de", cards.device +
+    `<div class="card"><h2>MusicP3 ${APP_VERSION}</h2>
+      <p class="muted">Código abierto (MIT), sin servidor, sin cuentas y sin rastreo.
+      Tu token y tus datos viven solo en este dispositivo; pega el token solo en la página oficial de MusicP3.</p></div>`);
+  if (page === "help") return wrap("Ayuda para empezar",
+    `<div class="card"><h2>En este orden</h2><ol class="guide">
+      <li><strong>Instala primero el icono</strong> desde Safari o Chrome y abre MusicP3 desde ahí.</li>
+      <li><strong>Crea tu bot</strong> con @BotFather y un <strong>canal privado</strong>; añade el bot como administrador.</li>
+      <li><strong>Sube o reenvía tu música</strong> al canal después de hacerlo administrador (20 MB o menos por archivo).</li>
+      <li><strong>Pega el token</strong> en Ajustes → Conexión, ya dentro del icono instalado.</li>
+      <li><strong>Relay propio v3</strong> (opcional, recomendado): descargas fiables, artistas Apple y Descubrir completo.</li>
+      <li>Un bot por dispositivo, todos administradores del mismo canal, para no robarse canciones nuevas.</li></ol>
+      <div class="row"><button class="btn" data-act="settings-cat" data-id="conexion">Ir a Conexión</button>
+      <button class="btn secondary" data-act="share-app">Compartir MusicP3</button></div></div>`);
+  return moreIndexHtml();
 }
 function environmentNotice() {
   if (CLIENT_ENV.inAppBrowser) return `<div class="warn" role="alert"><strong>Estás en el navegador interno de otra app.</strong>
@@ -4959,6 +5104,68 @@ function viewOnboarding() {
       <p class="muted small">Puedes hacerlo ahora o después de conectar: la guía completa queda en Ajustes → «Tu relay propio: descargas y artistas».</p>
     </div>
   </div>`;
+}
+
+function globalSearchResultsHtml() {
+  const q = L.normalize(S.query);
+  if (!q) return `<p class="muted">Busca en tus canciones, álbumes, artistas y listas.
+    Si no está en tu biblioteca, también puedes buscar en el catálogo.</p>`;
+  const tracks = S.tracks.filter((t) => searchTextFor(t).includes(q)).slice(0, 30);
+  const albumHits = L.filterAlbumsForSearch(albums(), S.query).slice(0, 12);
+  const artistHits = [...artistKeys().values()]
+    .filter((e) => L.normalize(e.name).includes(q)).slice(0, 12);
+  const playlistHits = L.filterPlaylistsForSearch(
+    [...L.smartLists(S.tracks), ...S.playlists], S.query, (id) => trackById(id)).slice(0, 12);
+  const section = (title, body) => body ? `<div class="section"><h2>${title}</h2></div>${body}` : "";
+  const empty = !tracks.length && !albumHits.length && !artistHits.length && !playlistHits.length;
+  return `${section("Canciones", tracks.length ? trackList(tracks, null, { contextLabel: "Resultados" }) : "")}
+    ${section("Álbumes", albumHits.length ? `<div class="grid">${albumHits.map((a) =>
+      `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">${artImg(a.tracks[0], "tile-art")}
+        <span class="t">${esc(a.album)}</span><span class="s">${esc(a.artist)}</span></button>`).join("")}</div>` : "")}
+    ${section("Artistas", artistHits.length ? `<div class="grid">${artistHits.map((e) =>
+      `<button class="tile" data-act="open-artist" data-id="${esc(e.key)}">${artistPhoto(e, "tile-art round")}
+        <span class="t">${esc(e.name)}</span><span class="s">${e.main.length + e.collab.length} canciones</span></button>`).join("")}</div>` : "")}
+    ${section("Listas", playlistHits.length ? playlistHits.map((pl) =>
+      `<button class="more-item" data-act="open-playlist" data-id="${esc(pl.id)}">${icon("lists")}
+        <span><strong>${esc(pl.name)}</strong><small>${pl.trackIds.length} canciones</small></span>
+        <span class="more-go" aria-hidden="true">›</span></button>`).join("") : "")}
+    ${empty ? `<p class="muted">Nada en tu biblioteca con «${esc(S.query)}».</p>` : ""}
+    <div class="card catalog-cta"><h2>¿No está en tu biblioteca?</h2>
+      <p class="muted small">Busca «${esc(S.query)}» en Deezer y Apple Music, escucha la preview oficial
+      y guárdala en Pendientes.</p>
+      <button class="btn" data-act="global-catalog">${icon("discover")}<span>Buscar en catálogo</span></button></div>`;
+}
+function viewSearch() {
+  return `<div class="wrap">${backButton("Buscar")}
+    <div class="section"><h2>Buscar</h2></div>
+    <div class="searchbox">${icon("search")}<input type="search" id="search"
+      placeholder="Canción, álbum, artista o lista…" value="${esc(S.query)}"
+      aria-label="Buscar en toda tu biblioteca" autocomplete="off" data-autofocus></div>
+    <div id="search-results">${globalSearchResultsHtml()}</div></div>`;
+}
+function addSheetHtml() {
+  if (routeNow().sheet !== "add") return "";
+  const item = (act, iconName, title, sub) =>
+    `<button class="more-item" data-act="${act}">${icon(iconName)}
+      <span><strong>${title}</strong><small>${sub}</small></span></button>`;
+  return `<div class="sheet-backdrop" data-act="add-close" aria-hidden="true"></div>
+    <section class="add-sheet" role="dialog" aria-modal="true" aria-label="Añadir a MusicP3">
+      <div class="sheet-head"><h2>Añadir</h2>
+        <button class="iconbtn" data-act="add-close" aria-label="Cerrar">${icon("close")}</button></div>
+      ${item("add-upload", "upload", "Subir desde Archivos", "MP3, M4A, AAC, OGG, OPUS, FLAC o WAV de este dispositivo")}
+      ${item("add-link", "share", "Pegar enlace", "Spotify, YouTube o Apple Music → Pendientes")}
+      ${item("add-catalog", "discover", "Buscar en catálogo", "Preview oficial y guardar en Pendientes")}
+      ${item("add-sync", "sync", "Sincronizar canal", "Traer lo nuevo de tu canal de Telegram")}
+      ${item("add-playlist", "lists", "Nueva lista", "Crear una lista vacía y añadir canciones")}
+    </section>`;
+}
+function renderSheetSlot() {
+  const slot = $("#sheet-slot");
+  if (!slot) { render(); return; }
+  slot.innerHTML = addSheetHtml();
+  bind(slot);
+  const first = slot.querySelector(".add-sheet .more-item");
+  if (first) first.focus({ preventScroll: true });
 }
 
 function miniPlayer() {
@@ -5248,28 +5455,53 @@ function render(opts) {
     document.body.classList.remove("player-open", "menu-open", "has-mini", "app-ready");
     app.innerHTML = viewOnboarding(); bind(); return;
   }
-  const views = { home: viewHome, library: viewLibrary, albums: viewAlbums,
-    artists: viewArtists, playlists: viewPlaylists, discover: viewDiscover, settings: viewSettings };
-  const nav = [["home", "home", "Inicio"], ["library", "library", "Biblioteca"], ["albums", "albums", "Álbumes"],
-    ["artists", "artists", "Artistas"], ["playlists", "playlists", "Listas"],
-    ["discover", "discover", "Descubrir"], ["settings", "settings", "Ajustes"]];
+  const views = { home: viewHome, library: viewLibrary, playlists: viewPlaylists,
+    discover: viewDiscover, more: viewMore, search: viewSearch };
+  const pendingBadge = S.wishlist.length + L.unseenReleaseCount(S.releaseCache);
+  const navItems = [["home", "home", "Inicio"], ["library", "library", "Biblioteca"],
+    ["discover", "discover", "Descubrir"], ["playlists", "lists", "Listas"], ["more", "more", "Más"]];
+  const subLinks = {
+    library: [["songs", "Canciones"], ["albums", "Álbumes"], ["artists", "Artistas"]],
+    discover: [["search", "Buscar"], ["pending", "Pendientes"], ["releases", "Novedades"]],
+    more: [["stats", "Estadísticas"], ["health", "Salud"], ["downloads", "Descargas"],
+      ["settings", "Ajustes"], ["share", "Compartir"], ["help", "Ayuda"]],
+  };
+  const navHtml = navItems.map(([id, ic, name]) => {
+    const active = (S.view === id || (id === "library" && S.view === "search")) && !playerOpen;
+    const badge = id === "discover" && pendingBadge
+      ? `<span class="nav-badge" aria-label="${pendingBadge} avisos">${pendingBadge}</span>` : "";
+    const subs = (subLinks[id] || []).map(([sub, label]) => {
+      const subActive = id === "more" ? S.viewArg === sub : S.viewSub === sub;
+      const count = id === "discover" && sub === "pending" ? S.wishlist.length
+        : id === "discover" && sub === "releases" ? L.unseenReleaseCount(S.releaseCache) : 0;
+      return `<button class="nav-sub ${S.view === id && subActive ? "active" : ""}"
+        data-act="${id === "more" ? "more-open" : "nav"}" data-id="${id === "more" ? sub : id}"
+        ${id === "more" ? "" : `data-sub="${sub}"`}>${label}${count ? ` <span class="count-badge">${count}</span>` : ""}</button>`;
+    }).join("");
+    return `<div class="nav-group"><button data-act="nav" data-id="${id}" class="${active ? "active" : ""}"
+        ${S.view === id ? 'aria-current="page"' : ""}>${icon(ic)}<span>${name}</span>${badge}</button>${subs}</div>`;
+  }).join("");
   document.body.classList.add("app-ready");
   document.body.classList.toggle("player-open", playerOpen);
   document.body.classList.toggle("menu-open", !!menuTrackId);
   document.body.classList.toggle("has-mini", !!current() && !playerOpen);
   document.body.classList.toggle("has-bulk", !!S.bulkDownload);
   app.innerHTML = `
-    <header class="topbar"><div class="logo">Music<span>P3</span></div><div class="spacer"></div>
+    <header class="topbar"><div class="logo">Music<span>P3</span></div>
+      <span class="sticker" aria-hidden="true">tu cinta · desde Telegram</span>
       <span id="sync-pill" class="sync-slot">${syncPill()}</span>
-      ${S.token ? `<button class="btn small secondary sync-btn" data-act="sync" ${S.syncing ? "disabled" : ""}
-        aria-label="Sincronizar con Telegram">${icon("sync")}<span>Sincronizar</span></button>` : ""}
+      <span class="top-actions">
+        <button class="iconbtn" data-act="global-search" aria-label="Buscar en tu biblioteca">${icon("search")}</button>
+        <button class="btn small add-btn" data-act="add-open" aria-label="Añadir a MusicP3">${icon("plus")}<span>Añadir</span></button>
+        ${S.token ? `<button class="iconbtn" id="sync-btn" data-act="sync" ${S.syncing ? "disabled" : ""}
+          aria-label="Sincronizar con Telegram">${icon("sync")}</button>` : ""}
+      </span>
     </header>
     <main id="main-view">${(views[S.view] || viewHome)()}</main>
     <div id="bulk-slot">${bulkDownloadHtml()}</div>
     <div id="mini-slot">${miniPlayer()}</div>
-    <nav class="nav" aria-label="Secciones">${nav.map(([id, ic, name]) =>
-      `<button data-act="nav" data-id="${id}" class="${S.view === id && !playerOpen ? "active" : ""}"
-        ${S.view === id ? 'aria-current="page"' : ""}>${icon(ic)}<span>${name}</span></button>`).join("")}</nav>
+    <nav class="nav" aria-label="Principal">${navHtml}</nav>
+    <div id="sheet-slot">${addSheetHtml()}</div>
     <div id="player-slot">${playerView()}</div><div id="menu-slot">${menuView()}</div>`;
   bind(); lyricEls = null; lyricGapEls = null;
   window.scrollTo(0, keepScroll);
@@ -5294,8 +5526,8 @@ function renderMainView() {
       S.view === "discover" && !S.discover.searching && !S.discover.linkBusy) return;
   const main = $("#main-view");
   if (!main) { render(); return; }
-  const views = { home: viewHome, library: viewLibrary, albums: viewAlbums,
-    artists: viewArtists, playlists: viewPlaylists, discover: viewDiscover, settings: viewSettings };
+  const views = { home: viewHome, library: viewLibrary, playlists: viewPlaylists,
+    discover: viewDiscover, more: viewMore, search: viewSearch };
   main.innerHTML = (views[S.view] || viewHome)();
   bind(main);
   hydrateArtwork(main); hydrateArtistPhotos(main);
@@ -5563,8 +5795,9 @@ let searchTimer = null;
 function renderSearchResults() {
   const box = $("#search-results");
   if (!box) { render(); return; }
-  box.innerHTML = S.view === "artists" ? artistsResultsHtml()
-    : S.view === "albums" ? albumsResultsHtml()
+  box.innerHTML = S.view === "search" ? globalSearchResultsHtml()
+    : S.view === "library" && S.viewSub === "artists" ? artistsResultsHtml()
+    : S.view === "library" && S.viewSub === "albums" ? albumsResultsHtml()
     : S.view === "playlists" ? playlistsResultsHtml()
     : libraryResultsHtml();
   hydrateArtwork(box); hydrateArtistPhotos(box);
@@ -5572,7 +5805,7 @@ function renderSearchResults() {
 function onSearchInput(value) {
   S.query = value;
   if (routeNow()) routeNow().query = S.query;
-  S.tabQueries[S.view] = S.query;
+  S.tabQueries[S.view + ":" + (S.viewSub || "")] = S.query;
   clearTimeout(searchTimer);
   // Debounce + solo resultados: el input no se recrea ni pierde foco.
   searchTimer = setTimeout(renderSearchResults, 140);
@@ -5724,11 +5957,66 @@ document.addEventListener("click", async (ev) => {
   const stop = () => { ev.stopPropagation(); };
   switch (act) {
     case "nav": {
-      if (id === S.view && !S.viewArg && !playerOpen && !menuTrackId) { window.scrollTo({ top: 0, behavior: "smooth" }); break; }
-      S.tabQueries[S.view] = S.query;
-      navigate({ view: id, arg: null, player: false, menu: null, query: S.tabQueries[id] || "" });
+      const sub = el.dataset.sub || (id === "library" ? "songs" : id === "discover" ? "search" : null);
+      if (id === S.view && sub === (S.viewSub || null) && !S.viewArg && !S.viewCat &&
+          !playerOpen && !menuTrackId) { window.scrollTo({ top: 0, behavior: "smooth" }); break; }
+      S.tabQueries[S.view + ":" + (S.viewSub || "")] = S.query;
+      navigate({ view: id, sub, arg: null, cat: null, player: false, menu: null, sheet: null,
+        query: S.tabQueries[id + ":" + (sub || "")] || "" });
       break; }
-    case "back": goBack({ view: S.view, arg: null }); break;
+    case "library-tab":
+      S.tabQueries["library:" + (S.viewSub || "")] = S.query;
+      navigate({ view: "library", sub: id, arg: null, cat: null, player: false, menu: null,
+        query: S.tabQueries["library:" + id] || "" });
+      break;
+    case "discover-tab":
+      navigate({ view: "discover", sub: id, arg: null, cat: null, player: false, menu: null });
+      break;
+    case "library-chip":
+      S.libraryChip = L.sanitizeLibraryChip(id); renderMainView(); break;
+    case "more-open":
+      navigate({ view: "more", sub: null, arg: id, cat: null, player: false, menu: null });
+      break;
+    case "settings-cat":
+      navigate({ view: "more", sub: null, arg: "settings", cat: id, player: false, menu: null });
+      break;
+    case "global-search":
+      navigate({ view: "search", sub: null, arg: null, cat: null, player: false, menu: null,
+        query: "" }, { focusBack: true });
+      break;
+    case "global-catalog": {
+      S.discover.query = S.query; S.discover.kind = "track";
+      navigate({ view: "discover", sub: "search", arg: null, cat: null, player: false, menu: null });
+      searchCatalog(); break; }
+    case "add-open": navigate({ sheet: "add", menu: null }); break;
+    case "add-close": goBack({ sheet: null }); break;
+    case "add-upload":
+      replaceRoute({ view: "discover", sub: "pending", arg: null, cat: null, sheet: null,
+        player: false, menu: null }, { scroll: 0 });
+      setTimeout(() => { const f = $("#local-files"); if (f) f.click(); }, 60);
+      break;
+    case "add-link":
+      replaceRoute({ view: "discover", sub: "search", arg: null, cat: null, sheet: null,
+        player: false, menu: null }, { scroll: 0 });
+      setTimeout(() => { const f = $("#catalog-link"); if (f) f.focus(); }, 60);
+      break;
+    case "add-catalog":
+      replaceRoute({ view: "discover", sub: "search", arg: null, cat: null, sheet: null,
+        player: false, menu: null }, { scroll: 0 });
+      setTimeout(() => { const f = $("#catalog-query"); if (f) f.focus(); }, 60);
+      break;
+    case "add-sync":
+      replaceRoute({ sheet: null }, { scroll: window.scrollY || 0 }); syncTelegram(true); break;
+    case "add-playlist":
+      replaceRoute({ view: "playlists", sub: null, arg: null, cat: null, sheet: null,
+        player: false, menu: null }, { scroll: 0 });
+      setTimeout(() => { const f = $("#new-playlist"); if (f) f.focus(); }, 60);
+      break;
+    case "back":
+      goBack(S.view === "more" && S.viewCat
+        ? { view: "more", arg: "settings", cat: null, sheet: null }
+        : { view: S.view, sub: S.viewSub, arg: null, cat: null, sheet: null });
+      break;
     case "connect": connect(); break;
     case "demo": loadDemo(); break;
     case "share-app": shareApp(); break;
@@ -6073,11 +6361,11 @@ document.addEventListener("click", async (ev) => {
         replaceRoute({ menu: null, player: playerOpen }, { scroll: window.scrollY || 0 });
       }
       break; }
-    case "open-album": navigate({ view: "albums", arg: id, player: false, menu: null }, { focusBack: true }); break;
+    case "open-album": navigate({ view: "library", sub: "albums", arg: id, cat: null, player: false, menu: null, sheet: null }, { focusBack: true }); break;
     case "open-artist":
       // Desde el menú se sustituye su entrada: atrás vuelve al reproductor/lista.
-      if (menuTrackId) replaceRoute({ view: "artists", arg: id, player: false, menu: null }, { scroll: 0, focusBack: true });
-      else navigate({ view: "artists", arg: id, player: false, menu: null }, { focusBack: true });
+      if (menuTrackId) replaceRoute({ view: "library", sub: "artists", arg: id, cat: null, player: false, menu: null, sheet: null }, { scroll: 0, focusBack: true });
+      else navigate({ view: "library", sub: "artists", arg: id, cat: null, player: false, menu: null, sheet: null }, { focusBack: true });
       break;
     case "open-playlist": navigate({ view: "playlists", arg: id, player: false, menu: null }, { focusBack: true }); break;
     case "playlist-create": {
@@ -6173,9 +6461,11 @@ document.addEventListener("keydown", (ev) => {
     return;
   }
   if (ev.key === "Escape") {
-    if (menuTrackId) closeMenu();
+    if (routeNow().sheet) goBack({ sheet: null });
+    else if (menuTrackId) closeMenu();
     else if (playerOpen) goBack({ player: false });
-    else if (S.viewArg) goBack({ view: S.view, arg: null });
+    else if (S.viewCat) goBack({ view: "more", arg: "settings", cat: null });
+    else if (S.viewArg) goBack({ view: S.view, sub: S.viewSub, arg: null });
     return;
   }
   if (typing) return;

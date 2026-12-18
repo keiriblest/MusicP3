@@ -534,3 +534,82 @@ body.player-open .bulk-bar{bottom:calc(14px + env(safe-area-inset-bottom))}
   .catalog-actions .btn{flex:1 1 auto;justify-content:center}
 }
 @media (min-width:1024px){.nav button{font-size:.82rem}.nav button .ic{width:23px;height:23px}}
+
+/* Arreglo 22: rediseño A, cinco pestañas */
+:root{--mini-h:60px}
+.top-actions{margin-left:auto;display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.topbar .sticker{font-size:.72rem;padding:4px 9px;white-space:nowrap}
+.add-btn{min-height:44px;padding:8px 14px}
+.nav-group{flex:1 1 0;min-width:0;display:flex}
+.nav-group>button{flex:1;position:relative}
+.nav-sub{display:none}
+.nav-badge{position:absolute;top:4px;right:calc(50% - 24px);background:var(--accent);
+  color:var(--on-accent);font-size:.68rem;font-weight:900;min-width:19px;height:19px;
+  border-radius:999px;display:inline-flex;align-items:center;justify-content:center;padding:0 5px}
+.nav button{font-size:.74rem}
+.subtabs{display:flex;gap:4px;background:var(--surface);border:1px solid var(--line);
+  border-radius:999px;padding:4px;margin:0 0 16px;position:sticky;
+  top:calc(var(--top-h) + env(safe-area-inset-top) + 6px);z-index:15}
+.subtabs button{flex:1;min-height:44px;border:0;border-radius:999px;background:none;
+  color:var(--muted);font-weight:800;display:inline-flex;align-items:center;
+  justify-content:center;gap:7px;padding:8px 6px;min-width:0}
+.subtabs button.active{background:var(--accent);color:var(--on-accent)}
+.count-badge{background:var(--surface3);color:var(--text);font-size:.72rem;font-weight:900;
+  min-width:21px;height:21px;border-radius:999px;display:inline-flex;align-items:center;
+  justify-content:center;padding:0 6px}
+.subtabs button.active .count-badge{background:var(--on-accent);color:var(--accent)}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:12px 2px 4px;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:0 0 auto;min-height:44px;border:1px solid var(--line);border-radius:999px;
+  background:var(--surface);color:var(--muted);font-weight:750;padding:9px 15px}
+.chip.active{background:var(--text);color:#000;border-color:transparent}
+.pending-summary{width:100%;display:flex;align-items:center;justify-content:space-between;
+  gap:12px;text-align:left;background:var(--surface);border:1px solid var(--line);
+  border-left:5px solid var(--accent);border-radius:14px;padding:13px 15px;margin:14px 0 4px;min-height:56px}
+.pending-summary small{display:block;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}
+.pending-go{color:var(--accent);font-weight:900;flex:0 0 auto}
+.more-group{margin:18px 0}
+.more-group h3{color:var(--muted);font-size:.82rem;text-transform:uppercase;
+  letter-spacing:.08em;margin:0 4px 8px}
+.more-item{width:100%;display:flex;align-items:center;gap:13px;text-align:left;
+  background:var(--surface);border:1px solid var(--line);border-radius:14px;
+  padding:13px 15px;margin:0 0 8px;min-height:60px;color:var(--text)}
+.more-item .ic{color:var(--accent)}
+.more-item span{flex:1;min-width:0}
+.more-item small{display:block;color:var(--muted);margin-top:2px;line-height:1.35}
+.more-item .more-go{flex:0 0 auto;color:var(--muted);font-size:1.35rem}
+.sticker-small{font-size:.72rem;padding:4px 9px}
+.new-list-card{border-left:5px solid var(--accent)}
+.sheet-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.68);z-index:60}
+.add-sheet{position:fixed;left:12px;right:12px;z-index:61;
+  bottom:calc(12px + env(safe-area-inset-bottom));background:#101010;
+  border:1px solid var(--line);border-radius:24px;padding:16px;max-width:560px;margin:0 auto;
+  box-shadow:0 24px 70px rgba(0,0,0,.65)}
+.sheet-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+.add-sheet .more-item{background:var(--surface2)}
+.mini{min-height:var(--mini-h);padding:7px 10px}
+.mini .art{width:44px;height:44px}
+.bulk-bar{padding:9px 12px;border-radius:14px}
+.bulk-copy progress{height:5px}
+.catalog-cta{border-left:5px solid var(--accent)}
+@media (max-width:640px){
+  .topbar .sticker,.sync-slot{display:none}
+  .add-btn span{display:inline}
+  .subtabs button{font-size:.9rem}
+}
+@media (max-width:380px){.add-btn{padding:8px 11px}.logo{font-size:1.1rem}}
+@media (min-width:1024px){
+  body.app-ready{padding-left:252px}
+  .nav{width:252px;overflow-y:auto}
+  .nav-group{flex:0 0 auto;flex-direction:column}
+  .nav-group>button{flex:0 0 auto}
+  .nav-sub{display:flex;align-items:center;gap:7px;min-height:44px;margin:0 0 2px 50px;
+    padding:8px 12px;border:0;border-radius:11px;background:none;color:var(--muted);
+    font-size:.92rem;font-weight:700;text-align:left}
+  .nav-sub.active{color:var(--accent);background:rgba(255,255,255,.06)}
+  .nav-badge{position:static;margin-left:auto}
+  .mini{left:276px}
+  .add-sheet{left:auto;right:28px;bottom:28px;width:460px;margin:0}
+  .more-group{max-width:720px}
+}
+@media (prefers-reduced-motion:reduce){.add-sheet{transition:none}}

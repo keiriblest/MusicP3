@@ -1107,8 +1107,9 @@
   /* Navegación: pila pura de rutas {view, arg, player, menu, scroll}. */
   function routeKey(route) {
     if (!route) return "";
-    return [route.view || "home", route.arg || "", route.player ? "player" : "",
-      route.menu || ""].join("|");
+    return [route.view || "home", route.sub || "", route.arg || "",
+      route.cat || "", route.player ? "player" : "", route.menu || "",
+      route.sheet || ""].join("|");
   }
   function pushRoute(stack, route) {
     const next = [...(stack || [])];
@@ -3738,6 +3739,86 @@ export default {
     return base + "/__musicp3_releases?" + params.toString();
   }
 
+  /* Rediseño A: rutas jerárquicas con alias de las rutas antiguas. */
+  const LIBRARY_TABS = ["songs", "albums", "artists"];
+  const DISCOVER_TABS = ["search", "pending", "releases"];
+  const MORE_PAGES = ["stats", "health", "downloads", "share", "help", "about", "settings"];
+  const SETTINGS_CATS = ["conexion", "biblioteca", "descargas", "apariencia", "datos", "avanzado"];
+  const LIBRARY_CHIPS = ["all", "favorites", "downloaded", "local"];
+  function baseRoute(patch) {
+    return { view: "home", sub: null, arg: null, cat: null, player: false,
+      menu: null, sheet: null, query: "", scroll: 0, ...(patch || {}) };
+  }
+  function parseRouteHash(hash) {
+    const raw = String(hash || "").replace(/^#\/?/, "");
+    const parts = raw ? raw.split("/").map((x) => {
+      try { return decodeURIComponent(x); } catch { return x; }
+    }) : [];
+    const [a, b, c] = parts;
+    if (!a) return baseRoute();
+    if (a === "reproductor") return baseRoute({ player: true });
+    if (a === "home") return baseRoute();
+    if (a === "library") {
+      if (!b) return baseRoute({ view: "library", sub: "songs" });
+      if (LIBRARY_TABS.includes(b))
+        return baseRoute({ view: "library", sub: b, arg: c || null });
+      return baseRoute({ view: "library", sub: "songs" });
+    }
+    if (a === "albums") return baseRoute({ view: "library", sub: "albums", arg: b || null });
+    if (a === "artists") return baseRoute({ view: "library", sub: "artists", arg: b || null });
+    if (a === "playlists") return baseRoute({ view: "playlists", arg: b || null });
+    if (a === "discover")
+      return baseRoute({ view: "discover", sub: DISCOVER_TABS.includes(b) ? b : "search" });
+    if (a === "search") return baseRoute({ view: "search" });
+    if (a === "settings")
+      return baseRoute({ view: "more", arg: "settings",
+        cat: SETTINGS_CATS.includes(b) ? b : null });
+    if (a === "more") {
+      if (!b) return baseRoute({ view: "more" });
+      if (b === "settings")
+        return baseRoute({ view: "more", arg: "settings",
+          cat: SETTINGS_CATS.includes(c) ? c : null });
+      if (MORE_PAGES.includes(b)) return baseRoute({ view: "more", arg: b });
+      return baseRoute({ view: "more" });
+    }
+    return null;
+  }
+  function routeHashFor(route) {
+    const r = baseRoute(route || {});
+    if (r.player) return "#/reproductor";
+    if (r.view === "library") {
+      const sub = LIBRARY_TABS.includes(r.sub) ? r.sub : "songs";
+      return "#/library/" + sub + (r.arg ? "/" + encodeURIComponent(r.arg) : "");
+    }
+    if (r.view === "discover")
+      return "#/discover/" + (DISCOVER_TABS.includes(r.sub) ? r.sub : "search");
+    if (r.view === "more") {
+      if (r.arg === "settings")
+        return "#/more/settings" + (SETTINGS_CATS.includes(r.cat) ? "/" + r.cat : "");
+      return "#/more" + (MORE_PAGES.includes(r.arg) ? "/" + r.arg : "");
+    }
+    if (r.view === "playlists")
+      return "#/playlists" + (r.arg ? "/" + encodeURIComponent(r.arg) : "");
+    if (r.view === "search") return "#/search";
+    return "#/home";
+  }
+  function sanitizeLibraryChip(chip) {
+    return LIBRARY_CHIPS.includes(chip) ? chip : "all";
+  }
+  function filterLibraryChip(tracks, chip, downloadedIds) {
+    const mode = sanitizeLibraryChip(chip);
+    const downloaded = new Set([...(downloadedIds || [])].map((x) => normalizeId(x)));
+    return [...(tracks || [])].filter((t) =>
+      mode === "all" ? true
+        : mode === "favorites" ? !!t.favorite
+        : mode === "downloaded" ? downloaded.has(normalizeId(t && t.id))
+        : t.source === "local");
+  }
+  function unseenReleaseCount(items) {
+    return [...(items || [])].filter((x) => x && x.isNew).length;
+  }
+
+
   const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
     advanceShuffle, previousShuffle, streamRetryDecision, opaquePlaybackErrorAction,
     imageFailureAction, AUTO_CACHE_LIMITS_MB, sanitizeAutoCacheSettings,
@@ -3765,7 +3846,9 @@ export default {
     addWishlistItem, removeWishlistItem, reconcileWishlist, parsePlatformLink,
     inferLinkTitleArtist, catalogItemFromLink, sanitizeLinkMetadata,
     releaseTimestamp, mergeReleases, relayCatalogUrl, relayLinkUrl,
-    relayReleasesUrl };
+    relayReleasesUrl, LIBRARY_TABS, DISCOVER_TABS, MORE_PAGES,
+    SETTINGS_CATS, LIBRARY_CHIPS, parseRouteHash, routeHashFor,
+    sanitizeLibraryChip, filterLibraryChip, unseenReleaseCount };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
