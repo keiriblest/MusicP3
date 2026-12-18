@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="description" content="MusicP3: tu música de Telegram, con portadas, letras sincronizadas y descargas para escuchar sin conexión. Autoalojado y de código abierto." />
+    <!-- App instalable: en Safari, Compartir -> «Añadir a pantalla de
+         inicio» deja un icono pequeño que abre MusicP3 a pantalla
+         completa, sin barra del navegador. -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="MusicP3" />
+    <meta name="application-name" content="MusicP3" />
+    <title>MusicP3</title>
+    <!-- %ASSETS% lo sustituye client/build.ts por el JS y el CSS compilados -->
+    %ASSETS%
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

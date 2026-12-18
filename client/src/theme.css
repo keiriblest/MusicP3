@@ -1,0 +1,229 @@
+@import "tailwindcss";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+}
+
+/* Fondo negro puro y un solo color de detalles (--accent), elegible
+   desde Ajustes y guardado en el iPhone: botones, progreso, enlaces y
+   estados activos salen de él, y --accent-soft/--on-accent se derivan.
+   Siempre oscuro, siga el iPhone el modo que siga. */
+:root {
+  color-scheme: dark;
+  --bg: #000000;
+  --surface: #141414;
+  --surface-2: #222222;
+  --text: #f7f7f7;
+  --dim: #a8a8a8;
+  --border: #2e2e2e;
+  --accent: #ff6a3d;
+  --accent-soft: color-mix(in srgb, var(--accent) 20%, transparent);
+  --amber: #ffc24b;
+  --on-accent: #160a04;
+  --radius: 18px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  background-color: var(--bg);
+  /* Negro con un resplandor tenue del color de detalles y grano fino:
+     las portadas mandan, el fondo no compite. */
+  background-image:
+    radial-gradient(ellipse 90% 50% at 85% -10%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 60%),
+    radial-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1.4px);
+  background-size: auto, auto, 22px 22px;
+  background-attachment: fixed;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Titulares con la redondeada del sistema: voz propia, no SF neutra. */
+.display {
+  font-family: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  letter-spacing: -0.01em;
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+}
+
+/* Selector de color personalizado: la muestra nativa, redonda y sin marco. */
+input[type="color"].color-swatch {
+  -webkit-appearance: none;
+  appearance: none;
+  border: none;
+  padding: 0;
+  background: none;
+}
+input[type="color"].color-swatch::-webkit-color-swatch-wrapper { padding: 0; }
+input[type="color"].color-swatch::-webkit-color-swatch {
+  border: none;
+  border-radius: 999px;
+}
+input[type="color"].color-swatch::-moz-color-swatch {
+  border: none;
+  border-radius: 999px;
+}
+
+/* Pegatina de cinta: chip del color de detalles girado un pelín. */
+.sticker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.35);
+  transform: rotate(-2deg);
+}
+
+/* Carruseles de portadas: desplazamiento horizontal sin barra visible. */
+.no-scrollbar {
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.no-scrollbar::-webkit-scrollbar { display: none; }
+
+/* Esqueletos de carga */
+@keyframes skeleton-shimmer {
+  from { background-position: 120% 0; }
+  to { background-position: -80% 0; }
+}
+.skeleton {
+  background: linear-gradient(100deg, var(--surface) 40%, var(--surface-2) 50%, var(--surface) 60%);
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes view-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.view-in { animation: view-in 0.25s ease-out; }
+
+/* Barra de progreso del reproductor: color de detalles sobre blanco translúcido */
+input[type="range"].seek {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 28px;
+  background: transparent;
+  cursor: pointer;
+  width: 100%;
+}
+input[type="range"].seek::-webkit-slider-runnable-track {
+  height: 7px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--fill, 0%),
+    rgba(255, 255, 255, 0.28) var(--fill, 0%),
+    rgba(255, 255, 255, 0.28) 100%
+  );
+}
+input[type="range"].seek::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 3px solid var(--accent);
+  margin-top: -6px;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+input[type="range"].seek::-moz-range-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.28);
+}
+input[type="range"].seek::-moz-range-progress {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+input[type="range"].seek::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border: 3px solid var(--accent);
+  border-radius: 50%;
+  background: #ffffff;
+}
+
+@keyframes sheet-up {
+  from { transform: translateY(24px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+.sheet-up { animation: sheet-up 0.22s ease-out; }
+
+@keyframes player-in {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+.player-in { animation: player-in 0.32s cubic-bezier(0.32, 0.72, 0.24, 1); }
+
+@keyframes eq-bar {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+.eq-bar {
+  transform-origin: bottom;
+  animation: eq-bar 0.9s ease-in-out infinite;
+}
+
+@keyframes spin-slow {
+  to { transform: rotate(360deg); }
+}
+.spin-slow { animation: spin-slow 1s linear infinite; }
+
+/* El vinilo que asoma tras la portada en el reproductor */
+@keyframes vinyl-spin {
+  to { transform: rotate(360deg); }
+}
+.vinyl {
+  background:
+    radial-gradient(circle at center, var(--accent) 0 17%, #0a0a0a 17.5% 19%, transparent 19.5%),
+    repeating-radial-gradient(circle at center, #0a0a0a 0 3px, #1d1d1d 3px 5px);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+  animation: vinyl-spin 7s linear infinite;
+  animation-play-state: paused;
+}
+.vinyl.playing { animation-play-state: running; }
+
+.lyrics-scroll {
+  scrollbar-width: none;
+  mask-image: linear-gradient(to bottom, transparent, black 12%, black 82%, transparent);
+}
+.lyrics-scroll::-webkit-scrollbar { display: none; }
+.lyric-line { text-shadow: 0 2px 14px rgba(10, 4, 18, 0.65); }
+
+@media (prefers-reduced-motion: reduce) {
+  .sheet-up, .player-in, .eq-bar, .spin-slow, .skeleton, .view-in, .vinyl { animation: none; }
+}
+
+/* Zonas seguras del iPhone (antes las daba el paquete de Muse) */
+.pb-safe { padding-bottom: env(safe-area-inset-bottom, 0px); }
+.pt-safe { padding-top: env(safe-area-inset-top, 0px); }
