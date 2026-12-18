@@ -22,9 +22,9 @@
   }
   function primaryArtist(artist) { return parseArtists(artist)[0] || "Artista desconocido"; }
 
-  /* LRC normal y enriquecido (Better Lyrics / enhanced LRC):
-     [00:12.00]<00:12.00>Hola <00:12.40>mundo. Conserva palabras con su
-     tiempo para resaltar palabra a palabra; sin marcas, línea entera. */
+  /* LRC normal y enriquecido (enhanced LRC): [00:12.00]<00:12.00>Hola
+     <00:12.40>mundo. Las marcas de palabra se limpian del texto; el
+     resaltado es por frase entera, sin relleno progresivo. */
   function parseLrc(text) {
     const lines = [];
     const stampTime = (m) => Number(m[1]) * 60 + Number(m[2]);
@@ -50,21 +50,6 @@
       }
     }
     return lines.sort((a, b) => a.t - b.t);
-  }
-  function lyricLineProgress(lines, index, time, duration) {
-    const line = lines && lines[index];
-    if (!line || !(line.t >= 0)) return 0;
-    const next = (lines || []).slice(index + 1).find((l) => l.t > line.t);
-    const end = next ? next.t : (duration && isFinite(duration) && duration > line.t ? duration : line.t + 4);
-    if (end <= line.t) return time >= line.t ? 1 : 0;
-    return Math.min(1, Math.max(0, (Number(time || 0) - line.t) / (end - line.t)));
-  }
-  function lyricWordStates(line, time) {
-    return ((line && line.words) || []).map((w) => {
-      if (time < w.t) return "pending";
-      if (w.end != null && time >= w.end) return "sung";
-      return "current";
-    });
   }
   /* Huecos largos (intro/instrumental): puntos animados entre líneas. */
   function lyricGaps(lines, duration, minGap) {
@@ -1172,7 +1157,7 @@ export default {
     return { method, totalChunks: plan.length, receivedBytes, diagnostic: { ...diag, method, receivedBytes } };
   }
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricLineProgress, lyricWordStates, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode };
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

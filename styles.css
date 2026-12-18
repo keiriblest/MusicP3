@@ -366,7 +366,8 @@ progress{width:100%;height:10px;accent-color:var(--accent)}
   padding:12px 6px;font-size:1.02rem;text-decoration:none;cursor:pointer;margin:0;font-weight:400}
 .menu .sheet a.item .ic,.menu .sheet label.item .ic{width:24px;height:24px;color:var(--muted)}
 
-/* Letras sobre negro puro (sin portada difuminada), relleno solo en la activa */
+/* Letras sobre negro puro (sin portada difuminada): la frase activa
+   entera en blanco, salta de trozo en trozo; sin relleno progresivo */
 .lyrics-stage{position:relative;overflow:hidden;border-radius:24px;
   margin:10px auto;max-width:640px;background:#000}
 .lyrics-follow{position:sticky;bottom:14px;float:right;margin:0 14px 14px;z-index:3;
@@ -381,15 +382,7 @@ progress{width:100%;height:10px;accent-color:var(--accent)}
 .lyrics .line[data-dist="2"],.lyrics .line[data-dist="-2"]{opacity:.5}
 .lyrics .line[data-dist="3"],.lyrics .line[data-dist="-3"],.lyrics .line[data-dist="4"],.lyrics .line[data-dist="-4"]{opacity:.36}
 .lyrics .line.past{color:rgba(255,255,255,.42)}
-.lyrics .line.active{opacity:1;background:transparent;color:#fff}
-.lyric-text{--fill:0%;background:linear-gradient(90deg,#fff var(--fill),rgba(255,255,255,.48) var(--fill));
-  -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent;
-  text-shadow:0 2px 22px rgba(0,0,0,.28)}
-.lyrics .line:not(.active) .lyric-text{background:none;-webkit-text-fill-color:currentColor;color:inherit}
-.lyric-word{transition:opacity .18s ease,color .18s ease,text-shadow .18s ease;opacity:.52}
-.lyrics .line.active .lyric-word.sung{opacity:1}
-.lyrics .line.active .lyric-word.current{opacity:1;text-shadow:0 0 18px rgba(255,255,255,.55)}
-.lyrics .line.active .lyric-text:has(.lyric-word){background:none;-webkit-text-fill-color:#fff;color:#fff}
+.lyrics .line.active{opacity:1;background:transparent;color:#fff;font-weight:850}
 .lyric-gap{pointer-events:none;display:flex;gap:9px;align-items:center;min-height:44px;padding:8px 12px;opacity:.28}
 .lyric-gap span{width:11px;height:11px;border-radius:50%;background:#fff}
 .lyric-gap.active{opacity:1}
@@ -404,7 +397,7 @@ progress{width:100%;height:10px;accent-color:var(--accent)}
 .player-artist-chip .chip-art .art-ph{font-size:.95rem}
 @media (min-width:1024px){.player-artist-chip{margin-left:0}.lyrics-stage{max-width:none}}
 @media (prefers-reduced-motion:reduce){
-  .lyrics .line,.lyric-word{transition:none}
+  .lyrics .line{transition:none}
   .lyrics .line{filter:none!important;transform:none!important}
   .lyric-gap.active span{animation:none}
 }

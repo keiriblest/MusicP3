@@ -2233,7 +2233,7 @@ async function loadDemo() {
    anterior dentro de la app, y el botón "Volver" hace lo mismo. El scroll
    de cada pantalla se guarda y se restaura al regresar. */
 let playerOpen = false, playerTab = "cover", lyricLines = [], lyricTrackId = null;
-let lyricState = "idle", lyricLoadKey = "", lyricEls = null, lyricGapEls = null, lyricLastPaint = 0; // idle|loading|ready|missing|error
+let lyricState = "idle", lyricLoadKey = "", lyricEls = null, lyricGapEls = null; // idle|loading|ready|missing|error
 let lyricFollow = true, lyricProgrammaticUntil = 0; // seguir la línea actual; el scroll manual lo apaga
 let menuTrackId = null;
 let navStack = [{ view: "home", arg: null, player: false, menu: null, query: "", scroll: 0 }];
@@ -2644,11 +2644,8 @@ function playerView() {
     const dots = (g) => `<div class="lyric-gap" data-gap-start="${g.start}" data-gap-end="${g.end}" aria-hidden="true"><span></span><span></span><span></span></div>`;
     const lineHtml = (l, i) => {
       if (l.t < 0) return `<div class="line line-plain">${esc(l.text || "·")}</div>`;
-      const words = (l.words && l.words.length)
-        ? l.words.map((w, wi) => `<span class="lyric-word" data-word="${wi}">${esc(w.text)}</span>`).join(" ")
-        : esc(l.text || "·");
       return `<button type="button" class="line line-btn" data-act="lyric-seek" data-id="${i}" data-lyric="${i}"
-          aria-label="Ir a este momento: ${esc(l.text || "instrumental")}"><span class="lyric-text">${words}</span></button>`;
+          aria-label="Ir a este momento: ${esc(l.text || "instrumental")}"><span class="lyric-text">${esc(l.text || "·")}</span></button>`;
     };
     body = lyricTrackId === t.id && lyricLines.length
       ? `<div class="lyrics-stage">
@@ -2742,7 +2739,7 @@ async function loadLyricsForPlayer(force) {
   lyricEls = null; lyricGapEls = null; lyricActiveShown = -2;
   if (playerOpen && playerTab === "lyrics") render(); // una sola vez: estado terminal no relanza
 }
-let lyricActiveShown = -2;
+let lyricActiveShown = -2, lyricGapShown = null;
 function setLyricFollow(follow) {
   lyricFollow = !!follow;
   const btn = document.querySelector(".lyrics-follow");
@@ -2783,53 +2780,36 @@ function seekToLyric(index) {
 }
 function highlightLyric(force) {
   if (!playerOpen || playerTab !== "lyrics" || lyricState !== "ready" || !lyricLines.length) return;
-  const now = Date.now();
-  if (!force && now - lyricLastPaint < 200) return; // timeupdate no debe saturar iOS
-  lyricLastPaint = now;
   const time = audio.currentTime || 0;
   const active = L.activeLyricIndex(lyricLines, time);
-  if (!lyricEls) {
+  const fresh = !lyricEls; // DOM recién renderizado: hay que pintar clases
+  if (fresh) {
     lyricEls = [...document.querySelectorAll("[data-lyric]")];
     lyricGapEls = [...document.querySelectorAll(".lyric-gap")];
   }
-  const changed = force || active !== lyricActiveShown;
-  if (changed) {
-    for (const el of lyricEls) {
-      const i = Number(el.dataset.lyric), dist = active < 0 ? 9 : i - active;
-      el.classList.toggle("active", dist === 0);
-      el.classList.toggle("past", dist < 0);
-      el.dataset.dist = String(Math.max(-4, Math.min(4, dist)));
-      if (dist === 0) el.setAttribute("aria-current", "true"); else el.removeAttribute("aria-current");
-      if (dist !== 0) {
-        // Una sola línea con relleno: sin limpiar, la anterior (o la última
-        // al volver al principio) conservaba --fill y palabras "sung".
-        const tx = el.querySelector(".lyric-text");
-        if (tx) {
-          tx.style.setProperty("--fill", "0%");
-          tx.querySelectorAll(".lyric-word").forEach((w) => w.classList.remove("sung", "current"));
-        }
-      }
-    }
-    for (const el of lyricGapEls || []) {
-      el.classList.toggle("active", time >= Number(el.dataset.gapStart) && time < Number(el.dataset.gapEnd));
-    }
+  const gapKey = (lyricGapEls || [])
+    .map((el) => (time >= Number(el.dataset.gapStart) && time < Number(el.dataset.gapEnd) ? "1" : "0")).join("");
+  // Sin relleno progresivo: solo se toca el DOM cuando cambia la frase
+  // activa (salto de trozo en trozo, estilo Spotify) o un hueco instrumental.
+  // Los timeupdate dentro de la misma frase no hacen ningún trabajo.
+  if (!force && !fresh && active === lyricActiveShown && gapKey === lyricGapShown) return;
+  for (const el of lyricEls) {
+    const i = Number(el.dataset.lyric), dist = active < 0 ? 9 : i - active;
+    el.classList.toggle("active", dist === 0);
+    el.classList.toggle("past", dist < 0);
+    el.dataset.dist = String(Math.max(-4, Math.min(4, dist)));
+    if (dist === 0) el.setAttribute("aria-current", "true"); else el.removeAttribute("aria-current");
+  }
+  for (const el of lyricGapEls || []) {
+    el.classList.toggle("active", time >= Number(el.dataset.gapStart) && time < Number(el.dataset.gapEnd));
   }
   const activeEl = active >= 0 ? lyricEls.find((el) => Number(el.dataset.lyric) === active) : null;
-  const textEl = activeEl && activeEl.querySelector(".lyric-text");
-  if (textEl) {
-    const fill = L.lyricLineProgress(lyricLines, active, time, audio.duration || (current() || {}).duration);
-    textEl.style.setProperty("--fill", String(Math.round(fill * 1000) / 10) + "%");
-    const states = L.lyricWordStates(lyricLines[active], time);
-    textEl.querySelectorAll(".lyric-word").forEach((w, wi) => {
-      w.classList.toggle("sung", states[wi] === "sung");
-      w.classList.toggle("current", states[wi] === "current");
-    });
-  }
-  if (changed && lyricFollow && active >= 0 && activeEl && activeEl.scrollIntoView) {
+  if (lyricFollow && activeEl && activeEl.scrollIntoView) {
     lyricProgrammaticUntil = Date.now() + 500;
     activeEl.scrollIntoView({ block: "center", behavior: "auto" }); // smooth peleaba con el toque en iOS
   }
   lyricActiveShown = active;
+  lyricGapShown = gapKey;
 }
 audio.addEventListener("timeupdate", () => highlightLyric());
 
