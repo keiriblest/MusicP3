@@ -399,6 +399,7 @@
     if (/^#[0-9a-f]{6}$/i.test(String(rawSettings.accent || "")))
       settings.accent = String(rawSettings.accent).toLowerCase();
     Object.assign(settings, sanitizeAutoCacheSettings(rawSettings));
+    settings.librarySort = sanitizeLibrarySort(rawSettings.librarySort);
     const proxy = validProxyUrl(rawSettings.proxyUrl);
     if (proxy) settings.proxyUrl = proxy;
     const tracks = (state && state.tracks) || [];
@@ -584,6 +585,8 @@
       settings.accent = ensureAccentContrast(String(rawSettings.accent).toLowerCase());
     if (rawSettings.autoCache != null || rawSettings.autoCacheLimitMb != null)
       Object.assign(settings, sanitizeAutoCacheSettings(rawSettings));
+    if (rawSettings.librarySort != null)
+      settings.librarySort = sanitizeLibrarySort(rawSettings.librarySort);
     const proxyUrl = validProxyUrl(rawSettings.proxyUrl);
     const token = typeof data.token === "string" &&
       /^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(data.token.trim()) ? data.token.trim() : null;
@@ -3048,6 +3051,134 @@ export default {
   }
 
 
+
+  /* ---------- Arreglo 20: acabado Muse (lógica pura) ---------- */
+  const LIBRARY_SORTS = ["title", "artist", "recent", "plays"];
+  function sanitizeLibrarySort(value) {
+    return LIBRARY_SORTS.includes(value) ? value : "title";
+  }
+  function sortLibraryTracks(tracks, mode) {
+    const sort = sanitizeLibrarySort(mode);
+    const titleCmp = (a, b) => normalize(a && a.title).localeCompare(normalize(b && b.title)) ||
+      normalize(a && a.artist).localeCompare(normalize(b && b.artist)) ||
+      normalizeId(a && a.id).localeCompare(normalizeId(b && b.id));
+    return [...(tracks || [])].sort((a, b) => {
+      if (sort === "artist")
+        return normalize(primaryArtist(a && a.artist)).localeCompare(
+          normalize(primaryArtist(b && b.artist))) || titleCmp(a, b);
+      if (sort === "recent")
+        return (Number(b && b.addedAt) || 0) - (Number(a && a.addedAt) || 0) || titleCmp(a, b);
+      if (sort === "plays")
+        return (Number(b && b.playCount) || 0) - (Number(a && a.playCount) || 0) ||
+          (Number(b && b.lastPlayedAt) || 0) - (Number(a && a.lastPlayedAt) || 0) ||
+          titleCmp(a, b);
+      return titleCmp(a, b);
+    });
+  }
+  function searchMatches(query, fields) {
+    const q = normalize(query);
+    if (!q) return true;
+    const haystack = (fields || []).map((x) => normalize(x)).join(" ");
+    return q.split(/\s+/).filter(Boolean).every((word) => haystack.includes(word));
+  }
+  function filterAlbumsForSearch(albums, query) {
+    return (albums || []).filter((a) => a && searchMatches(query,
+      [a.name, a.artist, ...(a.tracks || []).flatMap((t) => [t.title, t.artist])]));
+  }
+  function filterPlaylistsForSearch(playlists, query, tracksById) {
+    const byId = tracksById || {};
+    const get = (id) => typeof byId.get === "function" ? byId.get(normalizeId(id)) : byId[normalizeId(id)];
+    return (playlists || []).filter((p) => {
+      if (!p) return false;
+      const songs = (p.trackIds || []).map(get).filter(Boolean);
+      return searchMatches(query, [p.name, ...songs.flatMap((t) => [t.title, t.artist, t.album])]);
+    });
+  }
+  function mosaicTracks(tracks, limit) {
+    const max = Math.max(1, Math.min(4, Number(limit) || 4));
+    const out = [], seenIds = new Set(), seenArt = new Set();
+    // Primero portadas distintas (álbum/artista); si no hay cuatro, completa
+    // con canciones distintas. Nunca repite la misma pista en el mosaico.
+    for (const pass of [0, 1]) {
+      for (const t of tracks || []) {
+        if (!t || t.id == null) continue;
+        const id = normalizeId(t.id);
+        if (!id || seenIds.has(id)) continue;
+        const artKey = normalize(t.album || "") + "|" + normalize(primaryArtist(t.artist || ""));
+        if (pass === 0 && seenArt.has(artKey)) continue;
+        seenIds.add(id); seenArt.add(artKey); out.push(t);
+        if (out.length >= max) return out;
+      }
+    }
+    return out;
+  }
+  function planBulkDownload(candidates, downloadedIds) {
+    const downloaded = new Set((downloadedIds || []).map(normalizeId));
+    const seen = new Set(), pending = [], already = [], localMissing = [], localReady = [];
+    for (const t of candidates || []) {
+      if (!t || t.id == null) continue;
+      const id = normalizeId(t.id);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      if (t.source === "local") {
+        (downloaded.has(id) ? localReady : localMissing).push(t);
+      } else if (downloaded.has(id)) already.push(t);
+      else pending.push(t);
+    }
+    return { pending, already, localMissing, localReady,
+      total: pending.length, candidateCount: seen.size };
+  }
+  function bulkDownloadProgress(state) {
+    const s = state || {};
+    const total = Math.max(0, Number(s.total) || 0);
+    const done = Math.min(total, Math.max(0, Number(s.done) || 0));
+    const failed = Math.min(Math.max(0, total - done), Math.max(0, Number(s.failed) || 0));
+    const currentPct = Math.max(0, Math.min(100, Number(s.currentPct) || 0));
+    const processed = done + failed;
+    const percent = total
+      ? Math.min(100, Math.round(((processed + (s.running ? currentPct / 100 : 0)) / total) * 100))
+      : 100;
+    const remainingIds = [...new Set((s.remainingIds || []).map(normalizeId).filter(Boolean))];
+    return { total, done, failed, processed, percent,
+      remaining: Math.max(0, total - processed), remainingIds,
+      canResume: !s.running && remainingIds.length > 0 };
+  }
+  function bulkDownloadSummary(state) {
+    const s = state || {}, p = bulkDownloadProgress(s);
+    const label = s.label || "las canciones";
+    if (s.cancelled)
+      return "Descarga de " + label + " cancelada: " + p.done + " de " + p.total +
+        " listas. Puedes reanudar las " + p.remainingIds.length + " restantes; los trozos guardados se conservan.";
+    if (p.failed)
+      return "Descargadas " + p.done + " de " + p.total + " de " + label + ". " +
+        p.failed + " fallaron" + (s.firstError ? ": " + s.firstError : "") +
+        ". Puedes reanudar las restantes.";
+    return "Descarga terminada: " + p.done + " canciones de " + label +
+      " guardadas para sin conexión. Portada y letra se completan aparte si están disponibles; si falta alguna, Salud de la biblioteca lo mostrará.";
+  }
+  function sanitizeSleepMinutes(value) {
+    const n = Math.round(Number(value));
+    return Number.isFinite(n) && n >= 1 && n <= 720 ? n : null;
+  }
+  function sleepTimerDecision(state, now) {
+    const s = state || {}, at = Number(now) || Date.now();
+    if (s.mode === "end-of-track")
+      return { active: true, mode: "end-of-track", due: !!s.trackEnded,
+        remainingMs: null, label: "al terminar esta canción" };
+    const until = Number(s.until) || 0;
+    if (!until) return { active: false, mode: "off", due: false, remainingMs: 0, label: "" };
+    const remainingMs = Math.max(0, until - at);
+    return { active: true, mode: "minutes", due: remainingMs <= 0,
+      remainingMs, label: Math.max(1, Math.ceil(remainingMs / 60000)) + " min" };
+  }
+  const FOREGROUND_SYNC_MS = 5 * 60 * 1000;
+  function shouldSyncOnForeground(state, now) {
+    const s = state || {}, at = Number(now) || Date.now();
+    if (!s.hasToken || !s.online || s.syncing) return false;
+    const last = Number(s.lastSync) || 0;
+    return !last || at - last >= FOREGROUND_SYNC_MS;
+  }
+
   const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
     advanceShuffle, previousShuffle, streamRetryDecision, opaquePlaybackErrorAction,
     imageFailureAction, AUTO_CACHE_LIMITS_MB, sanitizeAutoCacheSettings,
@@ -3064,7 +3195,12 @@ export default {
     LOCAL_AUDIO_TYPES, localAudioExtension, validateLocalAudioFile,
     localFileFingerprint, filenameMetadata, findLocalDuplicates,
     localTrackDraft, buildLocalTrack, knownTelegramChatId, telegramSendPlan,
-    parseTelegramSentMessage, linkLocalTrackToTelegram };
+    parseTelegramSentMessage, linkLocalTrackToTelegram,
+    LIBRARY_SORTS, sanitizeLibrarySort, sortLibraryTracks, searchMatches,
+    filterAlbumsForSearch, filterPlaylistsForSearch, mosaicTracks,
+    planBulkDownload, bulkDownloadProgress, bulkDownloadSummary,
+    sanitizeSleepMinutes, sleepTimerDecision, FOREGROUND_SYNC_MS,
+    shouldSyncOnForeground };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

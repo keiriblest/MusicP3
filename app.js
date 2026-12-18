@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.19.0";
-const SW_VERSION = "v20";
+const APP_VERSION = "1.20.0";
+const SW_VERSION = "v21";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -96,8 +96,8 @@ const blobDel = (k) => tx("blobs", "readwrite", (s) => s.delete(k));
 /* ---------- Estado ---------- */
 const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
-  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500 }, view: "home", viewArg: null, query: "",
-  queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0,
+  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500, librarySort: "title" }, view: "home", viewArg: null, query: "",
+  queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0, sleepAtTrackEnd: false, bulkDownload: null, lastForegroundSyncAttempt: 0,
   downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
   lastDownloadDiagnostic: null, lastPlaybackDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null, artistPhotoStats: null,
@@ -267,7 +267,7 @@ async function persistSyncOffset() {
     kvSet("offset", S.offset),
   ]);
 }
-async function syncTelegram(manual) {
+async function syncTelegram(manual, opts) {
   if (S.syncing) return;
   if (!S.token) { toast("Conecta primero tu bot en Ajustes."); return; }
   if (!navigator.onLine) { toast("Sin conexión: la sincronización espera a que vuelva la red."); return; }
@@ -317,7 +317,7 @@ async function syncTelegram(manual) {
       (report.limitReached
         ? ` Se alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades por sincronización: pulsa Sincronizar otra vez para seguir recogiendo.`
         : "");
-    toast(msg);
+    if (!(opts && opts.quietNoNew && !report.added && !report.limitReached)) toast(msg);
     renderMainView(); enrichAll();
   } catch (e) {
     refreshTrackIndex();
@@ -389,7 +389,8 @@ function jsonp(url, timeoutMs) {
     window[name] = (data) => { cleanup(); resolve(data); };
     script.onerror = () => { cleanup(); reject(new TypeError("Load failed")); };
     script.src = url + (url.includes("?") ? "&" : "?") + "callback=" + encodeURIComponent(name);
-    document.head.appendChild(script);
+    try { document.head.appendChild(script); }
+    catch (e) { cleanup(); reject(e); }
   });
 }
 async function itunesSearch(term, entity, limit, country) {
@@ -1494,7 +1495,15 @@ async function deleteOpaqueAudio(id) {
    verificada. Si una verificada desapareció (eviction de Safari), NO se
    borra su registro: queda como perdida para re-descargar online y nunca
    se muestra como descargada mientras no esté. */
-async function refreshDownloaded() {
+let refreshDownloadedChain = Promise.resolve();
+function refreshDownloaded() {
+  // Serializada: dos reconciliaciones solapadas no deben pisarse con una
+  // foto vieja de blobs/opacas (p. ej. al terminar una descarga en bloque).
+  const run = refreshDownloadedChain.then(() => refreshDownloadedInner());
+  refreshDownloadedChain = run.catch(() => {});
+  return run;
+}
+async function refreshDownloadedInner() {
   await ensureServiceWorker().catch(() => null);
   await migrateOpaqueCacheKeys().catch(() => null);
   await loadOpaqueVerified();
@@ -2176,6 +2185,12 @@ let activeDownloadJob = null, downloadJobSeq = 0;
 function setDownloadState(track, pct, label) {
   if (pct == null) S.downloading.delete(tid(track));
   else S.downloading.set(tid(track), { pct, label: label || "" });
+  if (S.bulkDownload && S.bulkDownload.running &&
+      S.bulkDownload.currentId === tid(track)) {
+    S.bulkDownload.currentPct = pct == null ? 100 : pct;
+    S.bulkDownload.currentLabel = label || "";
+    updateBulkDownloadDom();
+  }
   document.querySelectorAll("[data-dl-status]").forEach((el) => {
     if (el.dataset.dlStatus !== tid(track)) return;
     el.textContent = pct == null ? "" : (label || ("Descargando " + pct + "%"));
@@ -2633,7 +2648,9 @@ async function downloadTrackInner(track, silent, opts) {
   const fail = async (e) => {
     if (e && e.cancelled) {
       setDownloadState(track, null);
-      const err = new Error("Descarga automática pausada para dar paso a la manual.");
+      const err = new Error(opts && opts.bulk
+        ? "Descarga en bloque cancelada. Los trozos guardados se conservan para reanudar."
+        : "Descarga automática pausada para dar paso a la manual.");
       err.code = "cancelled"; err.cancelled = true; err.kind = "cancelled";
       return err;
     }
@@ -2734,8 +2751,10 @@ async function downloadTrackInner(track, silent, opts) {
       stage.opaqueDuration = Math.round(checked.duration * 10) / 10;
     } finally { URL.revokeObjectURL(src); }
     stage.partsCleared += await clearDownloadParts(track).catch(() => 0);
-    S.downloaded.add(tid(track));
-    if (proxy) { await deleteOpaqueAudio(track.id).catch(() => {}); S.downloadedOpaque.delete(tid(track)); }
+    if (proxy) await deleteOpaqueAudio(track.id).catch(() => {});
+    // deleteOpaqueAudio limpia también la marca general: se añade después,
+    // porque la copia legible ya está guardada y verificada.
+    S.downloaded.add(tid(track)); S.downloadedOpaque.delete(tid(track));
     return finishOk(proxy ? "descargada legible vía tu relay propio, verificada por bytes y guardada offline"
       : "descargada legible por trozos y verificada", "ok", "blob");
   } catch (e) {
@@ -2887,30 +2906,113 @@ async function cacheInBackground(track) {
       { forceReadable: true, autoCache: true, priority: "auto" });
   } catch { /* la caché es oportunista; manual puede haberla pausado */ }
 }
-async function downloadMany(ids, label) {
-  await refreshDownloaded().catch(() => {});
-  const candidates = ids.map(tid).map(trackById).filter(Boolean);
-  const list = candidates.filter((t) => t.source === "telegram" && !S.downloaded.has(tid(t)));
-  if (!list.length) {
-    const localMissing = candidates.filter((t) => t.source === "local" && !S.downloaded.has(tid(t))).length;
-    toast(localMissing
-      ? localMissing + " canción(es) locales hay que reponerlas desde Archivos; no se pueden descargar de Telegram."
-      : "Ya está todo descargado o guardado en este dispositivo.");
-    return;
-  }
-  let done = 0, failed = 0; let firstError = "";
-  toast(`Descargando ${label}: 0/${list.length}…`);
-  for (const t of list) {
-    try {
-      await downloadTrack(t, true, { manual: true, priority: "manual" }); done++;
+function bulkDownloadHtml() {
+  const b = S.bulkDownload;
+  if (!b) return "";
+  const p = L.bulkDownloadProgress(b);
+  const title = b.running
+    ? "Descargando " + b.label + " · " + p.processed + "/" + p.total
+    : b.cancelled ? "Descarga de " + b.label + " cancelada"
+    : "Descarga de " + b.label + " terminada";
+  const detail = b.running
+    ? (b.currentTitle ? "Ahora: " + b.currentTitle : "Preparando…") +
+      (b.currentLabel ? " · " + b.currentLabel : "")
+    : (b.summary || L.bulkDownloadSummary(b));
+  return `<section class="bulk-bar" aria-label="Progreso de descarga en bloque">
+    <div class="bulk-copy"><strong>${esc(title)}</strong>
+      <span aria-live="polite">${esc(detail)}</span>
+      <progress max="100" value="${p.percent}" aria-label="Descarga en bloque ${p.percent} por ciento"></progress>
+    </div>
+    <div class="bulk-actions">
+      ${b.running ? `<button class="btn small secondary" data-act="bulk-download-cancel">Cancelar</button>` : ""}
+      ${p.canResume ? `<button class="btn small" data-act="bulk-download-resume">Reanudar (${p.remainingIds.length})</button>` : ""}
+      ${!b.running ? `<button class="iconbtn" data-act="bulk-download-dismiss" aria-label="Cerrar aviso de descarga">${icon("close")}</button>` : ""}
+    </div></section>`;
+}
+let bulkDomSignature = "";
+function updateBulkDownloadDom(force) {
+  const slot = $("#bulk-slot");
+  if (!slot) return;
+  const b = S.bulkDownload;
+  const p = b ? L.bulkDownloadProgress(b) : null;
+  const signature = b ? [b.running, b.cancelled, b.done, b.failed, b.currentId,
+    p.percent, b.summary || ""].join("|") : "";
+  if (!force && signature === bulkDomSignature) return;
+  bulkDomSignature = signature;
+  slot.innerHTML = bulkDownloadHtml();
+  document.body.classList.toggle("has-bulk", !!b);
+}
+function cancelBulkDownload() {
+  const b = S.bulkDownload;
+  if (!b || !b.running) return;
+  b.cancelled = true;
+  const ids = new Set([b.currentId, ...(b.remainingIds || [])].map(tid));
+  for (const job of [...downloadInFlight.values()]) {
+    if (!ids.has(tid(job.track)) || job.priority !== "manual") continue;
+    job.cancelled = true;
+    for (const controller of [...job.controllers]) {
+      try {
+        if (controller && typeof controller.abort === "function") controller.abort();
+      } catch {}
     }
-    catch (e) { failed++; if (!firstError) firstError = e.message; }
-    toast(`Descargando ${label}: ${done + failed}/${list.length}…`);
   }
-  toast(failed
-    ? `Descargadas ${done} de ${list.length}. ${failed} fallaron: ${firstError}`
-    : `Descarga terminada: ${done} canciones con portada y letra.`);
+  updateBulkDownloadDom(true);
+}
+async function downloadMany(ids, label) {
+  if (S.bulkDownload && S.bulkDownload.running) {
+    toast("Ya hay una descarga en bloque en curso. Puedes cancelarla en la barra inferior.");
+    updateBulkDownloadDom(true);
+    return S.bulkDownload;
+  }
+  await refreshDownloaded().catch(() => {});
+  const candidates = [...new Set((ids || []).map(tid))].map(trackById).filter(Boolean);
+  const plan = L.planBulkDownload(candidates, [...S.downloaded]);
+  const list = plan.pending;
+  if (!list.length) {
+    toast(plan.localMissing.length
+      ? plan.localMissing.length + " canción(es) locales hay que reponerlas desde Archivos; no se pueden descargar de Telegram."
+      : "Ya está todo descargado o guardado en este dispositivo.");
+    return null;
+  }
+  const bulk = {
+    label: label || "las canciones", total: list.length, done: 0, failed: 0,
+    currentId: "", currentTitle: "", currentPct: 0, currentLabel: "",
+    running: true, cancelled: false, firstError: "", summary: "",
+    remainingIds: list.map(tid),
+  };
+  S.bulkDownload = bulk;
+  updateBulkDownloadDom(true);
+  for (const t of list) {
+    if (bulk.cancelled) break;
+    bulk.currentId = tid(t); bulk.currentTitle = t.title; bulk.currentPct = 0;
+    bulk.currentLabel = "Preparando…";
+    updateBulkDownloadDom(true);
+    try {
+      const result = await downloadTrack(t, true,
+        { manual: true, priority: "manual", bulk: true });
+      if (bulk.cancelled) break;
+      if (result && result.ok) {
+        bulk.done++;
+        bulk.remainingIds = bulk.remainingIds.filter((id) => id !== tid(t));
+      } else {
+        bulk.failed++;
+        if (!bulk.firstError) bulk.firstError = "una canción no quedó guardada";
+      }
+    } catch (e) {
+      if (bulk.cancelled || (e && e.cancelled)) { bulk.cancelled = true; break; }
+      bulk.failed++;
+      if (!bulk.firstError) bulk.firstError = e.message;
+    }
+    bulk.currentPct = 0; bulk.currentLabel = "";
+    updateBulkDownloadDom(true);
+  }
+  bulk.running = false; bulk.currentId = ""; bulk.currentTitle = "";
+  bulk.currentPct = 0; bulk.currentLabel = "";
+  bulk.summary = L.bulkDownloadSummary(bulk);
+  toast(bulk.summary);
+  updateBulkDownloadDom(true);
   updateDownloadBadges(); if (S.view === "settings") renderMainView();
+  return bulk;
 }
 async function removeDownload(track, opts) {
   const o = opts || {};
@@ -2986,6 +3088,12 @@ async function step(dir) {
   saveSession(); renderPlaybackChange();
 }
 audio.addEventListener("ended", async () => {
+  if (S.sleepAtTrackEnd) {
+    S.sleepAtTrackEnd = false; intendedPlaying = false; S.sessionPosition = 0;
+    audio.pause(); toast("Temporizador: fin de la canción. Buenas noches.");
+    saveSession(); updatePlaybackButtons(); if (playerOpen) renderPlayerSlot();
+    return;
+  }
   const i = advanceNextIndex(false);
   if (i == null) {
     intendedPlaying = false; S.sessionPosition = 0;
@@ -3006,7 +3114,7 @@ audio.addEventListener("error", () => {
 });
 let sessionSaveTicks = 0;
 setInterval(() => {
-  if (S.sleepUntil && Date.now() >= S.sleepUntil) {
+  if (L.sleepTimerDecision({ until: S.sleepUntil }).due) {
     S.sleepUntil = 0; intendedPlaying = false; audio.pause();
     toast("Temporizador: música apagada. Buenas noches.");
     updatePlaybackButtons(); if (playerOpen) renderPlayerSlot();
@@ -3920,6 +4028,20 @@ function tile(t, queueKey) {
   return `<button class="tile" data-act="play" data-id="${esc(t.id)}" data-queue-key="${esc(queueKey || "")}" aria-label="Reproducir ${esc(t.title)}">${artImg(t)}
     <span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}${t.source === "local" ? " · Solo en este dispositivo" : ""}</span></button>`;
 }
+function playlistMosaic(tracks, label) {
+  const chosen = L.mosaicTracks(tracks || [], 4);
+  if (!chosen.length)
+    return `<span class="art playlist-art" aria-hidden="true"><span class="art-ph">${icon("playlists")}</span></span>`;
+  if (chosen.length === 1) return artImg(chosen[0], "playlist-art");
+  return `<span class="art playlist-art mosaic mosaic-${chosen.length}" aria-hidden="true" data-mosaic="${esc(label || "")}">` +
+    chosen.map((t) => artImg(t, "mosaic-cell")).join("") + `</span>`;
+}
+function playlistTile(id, name, tracks, subtitle) {
+  const list = tracks || [];
+  return `<button class="tile" data-act="open-playlist" data-id="${esc(id)}">
+    ${playlistMosaic(list, name)}<span class="t">${esc(name)}</span>
+    <span class="s">${esc(subtitle || (list.length + " canciones"))}</span></button>`;
+}
 function backButton(label) {
   return `<button class="btn small secondary back-btn" data-act="back" data-autofocus>${icon("back")}<span>${esc(label)}</span></button>`;
 }
@@ -3951,8 +4073,13 @@ function viewHome() {
   const top = [...S.tracks].filter((t) => t.playCount > 0).sort((a, b) => b.playCount - a.playCount).slice(0, 10);
   const mix = L.smartLists(S.tracks)[0].trackIds.map(trackById).filter(Boolean);
   const albs = albums().slice(0, 10);
+  const favorites = S.tracks.filter((t) => t.favorite)
+    .sort((a, b) => (b.lastPlayedAt || b.addedAt || 0) - (a.lastPlayedAt || a.addedAt || 0));
+  const smart = L.smartLists(S.tracks);
   const cur = current();
   const recentQueueKey = registerViewQueue(recent.map((x) => x.id));
+  const mixQueueKey = registerViewQueue(mix.map((x) => x.id));
+  const favoritesQueueKey = registerViewQueue(favorites.map((x) => x.id));
   return `<div class="wrap">
     <span class="sticker">tu cinta · desde Telegram</span>
     <div class="section"><h2>Inicio</h2><span id="sync-pill-home">${syncPill()}</span></div>
@@ -3961,8 +4088,17 @@ function viewHome() {
     ${cur ? `<div class="card"><h2>Seguir escuchando</h2>${trackRow(cur, registerViewQueue(S.queue))}</div>` : ""}
     ${mix.length ? `<div class="card"><h2>Mix del día</h2>
       <p class="muted small">${mix.length} canciones de tu biblioteca, distintas cada día.</p>
-      <div class="row"><button class="btn" data-act="play-list" ${queueKeyAttr(mix.map((t) => t.id))}>${icon("play")}<span>Reproducir mix</span></button>
-      <button class="btn secondary" data-act="shuffle-all">${icon("shuffle")}<span>Aleatorio total</span></button></div></div>` : ""}
+      <div class="row"><button class="btn" data-act="play-list" data-queue-key="${mixQueueKey}">${icon("play")}<span>Reproducir mix</span></button>
+      <button class="btn secondary" data-act="download-many" data-label="el Mix del día" data-queue-key="${mixQueueKey}">${icon("download")}<span>Descargar mix</span></button>
+      <button class="btn secondary" data-act="shuffle-all">${icon("shuffle")}<span>Aleatorio total</span></button></div>
+      <div class="carousel mix-carousel">${mix.slice(0, 12).map((t) =>
+        tile(t, mixQueueKey)).join("")}</div></div>` : ""}
+    ${favorites.length ? `<div class="section"><h2>Favoritas</h2></div>
+      <div class="carousel">${favorites.slice(0, 12).map((t) =>
+        tile(t, favoritesQueueKey)).join("")}</div>` : ""}
+    ${S.tracks.length ? `<div class="section"><h2>Listas inteligentes</h2></div>
+      <div class="carousel smart-carousel">${smart.map((pl) =>
+        playlistTile(pl.id, pl.name, pl.trackIds.map(trackById).filter(Boolean))).join("")}</div>` : ""}
     ${recent.length ? `<div class="section"><h2>Añadidas hace poco</h2></div>
       <div class="carousel">${recent.map((t) => tile(t, recentQueueKey)).join("")}</div>` : ""}
     ${albs.length ? `<div class="section"><h2>Álbumes</h2></div><div class="carousel">
@@ -3978,8 +4114,9 @@ function viewHome() {
 }
 function libraryList() {
   const q = L.normalize(S.query);
-  return S.tracks.filter((t) => !q || searchTextFor(t).includes(q))
-    .sort((a, b) => a.title.localeCompare(b.title));
+  return L.sortLibraryTracks(
+    S.tracks.filter((t) => !q || searchTextFor(t).includes(q)),
+    S.settings.librarySort);
 }
 function libraryResultsHtml(list) {
   const rows = list || libraryList();
@@ -3995,7 +4132,20 @@ function viewLibrary() {
   return `<div class="wrap"><div class="section"><h2>Biblioteca</h2><span class="muted">${S.tracks.length} canciones</span></div>
     ${localUploadHtml()}
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar canción, artista o álbum…" value="${esc(S.query)}" aria-label="Buscar" autocomplete="off"></div>
+    <div class="library-tools"><label for="library-sort">Ordenar biblioteca</label>
+      <select id="library-sort" aria-label="Ordenar biblioteca">
+        ${[["title", "Título"], ["artist", "Artista"], ["recent", "Añadidas hace poco"], ["plays", "Más escuchadas"]]
+          .map(([id, name]) => `<option value="${id}" ${L.sanitizeLibrarySort(S.settings.librarySort) === id ? "selected" : ""}>${name}</option>`).join("")}
+      </select></div>
     <div id="search-results">${libraryResultsHtml()}</div></div>`;
+}
+function albumsResultsHtml() {
+  const albs = L.filterAlbumsForSearch(albums(), S.query);
+  if (!albs.length) return `<p class="muted">${S.query
+    ? "Ningún álbum coincide con esa búsqueda."
+    : "Aún no hay álbumes. Se completan desde las etiquetas incrustadas (con tu relay) y Deezer en Ajustes → Salud de la biblioteca → «Reparar todo». Honesto en iOS: iTunes no funciona dentro de la app porque redirige a su propia app; por eso aquí mandan etiquetas y Deezer."}</p>`;
+  return `<div class="grid">${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">
+      ${artImg(a.tracks[0])}<span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)} · ${a.tracks.length}</span></button>`).join("")}</div>`;
 }
 function viewAlbums() {
   if (S.viewArg) {
@@ -4009,9 +4159,8 @@ function viewAlbums() {
   }
   const albs = albums();
   return `<div class="wrap"><div class="section"><h2>Álbumes</h2><span class="muted">${albs.length}</span></div>
-    ${albs.length ? `<div class="grid">${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">
-      ${artImg(a.tracks[0])}<span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)} · ${a.tracks.length}</span></button>`).join("")}</div>`
-    : `<p class="muted">Aún no hay álbumes. Se completan desde las etiquetas incrustadas (con tu relay) y Deezer en Ajustes → Salud de la biblioteca → «Reparar todo». Honesto en iOS: iTunes no funciona dentro de la app porque redirige a su propia app; por eso aquí mandan etiquetas y Deezer.</p>`}</div>`;
+    <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar álbum, artista o canción…" value="${esc(S.query)}" aria-label="Buscar álbumes" autocomplete="off"></div>
+    <div id="search-results">${albumsResultsHtml()}</div></div>`;
 }
 function artistPhoto(entry, cls) {
   const saved = S.artists.get(entry.key);
@@ -4082,6 +4231,20 @@ function viewArtists() {
     <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar artista…" value="${esc(S.query)}" aria-label="Buscar artista" autocomplete="off"></div>
     <div id="search-results">${artistsResultsHtml(map)}</div></div>`;
 }
+function playlistsResultsHtml() {
+  const favs = S.tracks.filter((t) => t.favorite);
+  const smart = L.smartLists(S.tracks);
+  const byId = new Map(S.tracks.map((t) => [tid(t), t]));
+  const all = [
+    { id: "favorites", name: "Favoritas", trackIds: favs.map(tid) },
+    ...smart,
+    ...S.playlists,
+  ];
+  const visible = L.filterPlaylistsForSearch(all, S.query, byId);
+  if (!visible.length) return `<p class="muted">Ninguna lista coincide con esa búsqueda.</p>`;
+  return `<div class="grid">${visible.map((pl) =>
+    playlistTile(pl.id, pl.name, pl.trackIds.map(trackById).filter(Boolean))).join("")}</div>`;
+}
 function viewPlaylists() {
   if (S.viewArg) {
     const smart = L.smartLists(S.tracks).find((p) => p.id === S.viewArg);
@@ -4107,14 +4270,9 @@ function viewPlaylists() {
         ${trackList(list, own ? own.id : null)}</div>`;
     }
   }
-  const favs = S.tracks.filter((t) => t.favorite);
-  const smart = L.smartLists(S.tracks);
-  const card = (id, name, n) => `<button class="tile" data-act="open-playlist" data-id="${esc(id)}">
-    <span class="art playlist-art" aria-hidden="true"><span class="art-ph">${icon("playlists")}</span></span><span class="t">${esc(name)}</span><span class="s">${n} canciones</span></button>`;
   return `<div class="wrap"><div class="section"><h2>Listas</h2></div>
-    <div class="grid">${card("favorites", "Favoritas", favs.length)}
-    ${smart.map((p) => card(p.id, p.name, p.trackIds.length)).join("")}
-    ${S.playlists.map((p) => card(p.id, p.name, p.trackIds.length)).join("")}</div>
+    <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar lista, canción o artista…" value="${esc(S.query)}" aria-label="Buscar listas" autocomplete="off"></div>
+    <div id="search-results">${playlistsResultsHtml()}</div>
     <div class="card"><h2>Nueva lista</h2>
       <div class="row"><input type="text" id="new-playlist" class="flex-input" placeholder="Nombre de la lista">
       <button class="btn" data-act="playlist-create">Crear</button></div>
@@ -4490,7 +4648,14 @@ function playerView() {
         <div class="sleep-row">
           <span class="muted small">${icon("clock")} Temporizador:</span>
           ${[15, 30, 60].map((m) => `<button class="btn small secondary" data-act="sleep" data-id="${m}">${m} min</button>`).join("")}
-          ${S.sleepUntil ? `<button class="btn small" data-act="sleep" data-id="0">Cancelar (${Math.max(1, Math.round((S.sleepUntil - Date.now()) / 60000))} min)</button>` : ""}
+          <button class="btn small ${S.sleepAtTrackEnd ? "" : "secondary"}" data-act="sleep-end"
+            aria-pressed="${S.sleepAtTrackEnd}">Al terminar esta canción</button>
+          <label class="sleep-custom"><span class="sr-only">Minutos personalizados</span>
+            <input type="number" id="sleep-custom" min="1" max="720" step="1" inputmode="numeric" placeholder="Min">
+          </label>
+          <button class="btn small secondary" data-act="sleep-custom">Activar</button>
+          ${(S.sleepUntil || S.sleepAtTrackEnd) ? `<button class="btn small" data-act="sleep" data-id="0">Cancelar (${esc(L.sleepTimerDecision({
+            mode: S.sleepAtTrackEnd ? "end-of-track" : "minutes", until: S.sleepUntil }).label)})</button>` : ""}
         </div>
         <div role="tabpanel" id="player-panel" aria-labelledby="player-tab-${playerTab}">${body}</div>
       </div>
@@ -4678,6 +4843,7 @@ function render(opts) {
   document.body.classList.toggle("player-open", playerOpen);
   document.body.classList.toggle("menu-open", !!menuTrackId);
   document.body.classList.toggle("has-mini", !!current() && !playerOpen);
+  document.body.classList.toggle("has-bulk", !!S.bulkDownload);
   app.innerHTML = `
     <header class="topbar"><div class="logo">Music<span>P3</span></div><div class="spacer"></div>
       <span id="sync-pill" class="sync-slot">${syncPill()}</span>
@@ -4685,6 +4851,7 @@ function render(opts) {
         aria-label="Sincronizar con Telegram">${icon("sync")}<span>Sincronizar</span></button>` : ""}
     </header>
     <main id="main-view">${(views[S.view] || viewHome)()}</main>
+    <div id="bulk-slot">${bulkDownloadHtml()}</div>
     <div id="mini-slot">${miniPlayer()}</div>
     <nav class="nav" aria-label="Secciones">${nav.map(([id, ic, name]) =>
       `<button data-act="nav" data-id="${id}" class="${S.view === id && !playerOpen ? "active" : ""}"
@@ -4893,7 +5060,9 @@ async function importBackup(file) {
     S.tracks = merged.tracks; S.playlists = merged.playlists;
     S.artists = new Map(merged.artists.map((a) => [a.key, a]));
     S.settings = { ...S.settings, ...merged.settings,
-      ...L.sanitizeAutoCacheSettings(merged.settings) };
+      ...L.sanitizeAutoCacheSettings(merged.settings),
+      librarySort: L.sanitizeLibrarySort(
+        merged.settings.librarySort || S.settings.librarySort) };
     if (includeProxy && data.settings.proxyUrl) {
       S.settings.proxyUrl = data.settings.proxyUrl;
       S.settings.relayStatus = "Relay importado: pulsa «Probar y guardar relay» para comprobarlo antes de descargar.";
@@ -4966,7 +5135,10 @@ let searchTimer = null;
 function renderSearchResults() {
   const box = $("#search-results");
   if (!box) { render(); return; }
-  box.innerHTML = S.view === "artists" ? artistsResultsHtml() : libraryResultsHtml();
+  box.innerHTML = S.view === "artists" ? artistsResultsHtml()
+    : S.view === "albums" ? albumsResultsHtml()
+    : S.view === "playlists" ? playlistsResultsHtml()
+    : libraryResultsHtml();
   hydrateArtwork(box); hydrateArtistPhotos(box);
 }
 function onSearchInput(value) {
@@ -4984,6 +5156,17 @@ function bind(root) {
   if (search && !search.dataset.boundSearch) {
     search.dataset.boundSearch = "1";
     search.addEventListener("input", () => onSearchInput(search.value));
+  }
+  const librarySort = find("#library-sort");
+  if (librarySort && !librarySort.dataset.boundLibrarySort) {
+    librarySort.dataset.boundLibrarySort = "1";
+    librarySort.addEventListener("change", async () => {
+      S.settings.librarySort = L.sanitizeLibrarySort(librarySort.value);
+      await kvSet("settings", S.settings);
+      renderSearchResults();
+      toast("Biblioteca ordenada por " +
+        librarySort.options[librarySort.selectedIndex].textContent.toLowerCase() + ".");
+    });
   }
   const seek = find("#seek");
   if (seek && !seek.dataset.boundSeek) {
@@ -5283,9 +5466,32 @@ document.addEventListener("click", async (ev) => {
     case "shuffle": S.shuffle = !S.shuffle; resetShuffleState([]); saveSession(); updateShuffleRepeatDom(); break;
     case "repeat": S.repeat = S.repeat === "off" ? "all" : S.repeat === "all" ? "one" : "off"; saveSession(); updateShuffleRepeatDom(); break;
     case "sleep": {
-      const m = Number(id);
+      const m = L.sanitizeSleepMinutes(id);
       S.sleepUntil = m ? Date.now() + m * 60000 : 0;
+      if (!m || m) S.sleepAtTrackEnd = false;
       toast(m ? `La música se apaga en ${m} minutos.` : "Temporizador cancelado."); if (playerOpen) renderPlayerSlot(); break; }
+    case "sleep-end":
+      S.sleepAtTrackEnd = true; S.sleepUntil = 0;
+      toast("La música se apagará al terminar esta canción.");
+      if (playerOpen) renderPlayerSlot(); break;
+    case "sleep-custom": {
+      const input = $("#sleep-custom");
+      const m = L.sanitizeSleepMinutes(input && input.value);
+      if (!m) { toast("Escribe entre 1 y 720 minutos."); break; }
+      S.sleepUntil = Date.now() + m * 60000; S.sleepAtTrackEnd = false;
+      toast(`La música se apaga en ${m} minutos.`);
+      if (playerOpen) renderPlayerSlot(); break; }
+    case "bulk-download-cancel":
+      cancelBulkDownload(); toast("Cancelando la descarga en bloque…"); break;
+    case "bulk-download-resume": {
+      const b = S.bulkDownload;
+      if (b && !b.running && b.remainingIds.length)
+        downloadMany([...b.remainingIds], b.label);
+      break; }
+    case "bulk-download-dismiss":
+      if (S.bulkDownload && !S.bulkDownload.running) {
+        S.bulkDownload = null; bulkDomSignature = ""; updateBulkDownloadDom(true);
+      } break;
     case "open-player": if (!ev.target.closest("button")) navigate({ player: true, menu: null }, { focusBack: true, scroll: window.scrollY || 0 }); break;
     case "close-player": goBack({ player: false }); break;
     case "player-tab":
@@ -5537,7 +5743,22 @@ document.addEventListener("touchend", (ev) => {
 }, { passive: true });
 window.addEventListener("online", () => { S.online = true; toast("Conexión recuperada."); renderMainView(); syncTelegram(false); });
 window.addEventListener("offline", () => { S.online = false; toast("Sin conexión: suena lo descargado."); renderMainView(); });
-document.addEventListener("visibilitychange", () => { if (document.hidden) saveSession(); });
+function maybeSyncOnForeground() {
+  const last = Math.max(Number(S.lastSync) || 0,
+    Number(S.lastForegroundSyncAttempt) || 0);
+  if (!L.shouldSyncOnForeground({
+    hasToken: !!S.token, online: navigator.onLine, syncing: S.syncing,
+    lastSync: last,
+  })) return false;
+  S.lastForegroundSyncAttempt = Date.now();
+  syncTelegram(false, { quietNoNew: true }).catch(() => {});
+  return true;
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) saveSession();
+  else maybeSyncOnForeground();
+});
+window.addEventListener("focus", maybeSyncOnForeground);
 window.addEventListener("pagehide", () => { saveSession(); });
 
 /* Rehace la portada de todo lo que no sea incrustada confirmada, forzando
@@ -5630,7 +5851,8 @@ async function searchExternalArtworkAll() {
     }
     S.offset = S.bot ? L.telegramOffsetForBot(S.offsetByBot, S.bot) : 0;
     S.settings = { ...S.settings, ...(settings || {}),
-      ...L.sanitizeAutoCacheSettings(settings || {}) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null; S.lastPlaybackDiagnostic = playbackDiagnostic || null;
+      ...L.sanitizeAutoCacheSettings(settings || {}),
+      librarySort: L.sanitizeLibrarySort(settings && settings.librarySort) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null; S.lastPlaybackDiagnostic = playbackDiagnostic || null;
     const [tracks, playlists, artists] = await Promise.all([
       allOf("tracks"), allOf("playlists"), allOf("artists")]);
     S.tracks = tracks.map((t) => ({ ...t, id: tid(t) }));
