@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.22.0";
-const SW_VERSION = "v23";
+const APP_VERSION = "1.23.0";
+const SW_VERSION = "v24";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -5479,7 +5479,7 @@ function render(opts) {
         ${id === "more" ? "" : `data-sub="${sub}"`}>${label}${count ? ` <span class="count-badge">${count}</span>` : ""}</button>`;
     }).join("");
     return `<div class="nav-group"><button data-act="nav" data-id="${id}" class="${active ? "active" : ""}"
-        ${S.view === id ? 'aria-current="page"' : ""}>${icon(ic)}<span>${name}</span>${badge}</button>${subs}</div>`;
+        ${S.view === id ? 'aria-current="page"' : ""}>${icon(ic)}<span class="nav-label">${name}</span>${badge}</button>${subs}</div>`;
   }).join("");
   document.body.classList.add("app-ready");
   document.body.classList.toggle("player-open", playerOpen);
@@ -5500,7 +5500,7 @@ function render(opts) {
     <main id="main-view">${(views[S.view] || viewHome)()}</main>
     <div id="bulk-slot">${bulkDownloadHtml()}</div>
     <div id="mini-slot">${miniPlayer()}</div>
-    <nav class="nav" aria-label="Principal">${navHtml}</nav>
+    <nav class="nav" aria-label="Principal"><div class="nav-brand" aria-hidden="true"><strong>Music<span>P3</span></strong><small>tu cinta · desde Telegram</small></div>${navHtml}</nav>
     <div id="sheet-slot">${addSheetHtml()}</div>
     <div id="player-slot">${playerView()}</div><div id="menu-slot">${menuView()}</div>`;
   bind(); lyricEls = null; lyricGapEls = null;

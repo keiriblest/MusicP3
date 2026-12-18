@@ -613,3 +613,99 @@ body.player-open .bulk-bar{bottom:calc(14px + env(safe-area-inset-bottom))}
   .more-group{max-width:720px}
 }
 @media (prefers-reduced-motion:reduce){.add-sheet{transition:none}}
+
+/* Arreglo 23: navegación sin solapes.
+   Causa del fallo: `.nav button{display:flex}` ganaba a `.nav-sub{display:none}`
+   por especificidad, así que los subenlaces de PC se colaban en la barra móvil
+   y montaban las letras. Aquí la barra es una rejilla fija de 5 columnas y los
+   subenlaces solo existen visualmente en la barra lateral de escritorio. */
+:root{--nav-h:76px;--mini-h:60px}
+.nav{
+  left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));
+  bottom:calc(10px + env(safe-area-inset-bottom));
+  display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;
+  align-items:stretch;padding:6px;overflow:hidden;
+}
+.nav-brand{display:none}
+.nav-group{display:block;min-width:0}
+.nav .nav-sub{display:none}
+.nav-group>button{
+  position:relative;width:100%;min-width:0;min-height:62px;height:100%;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:3px;padding:6px 1px;border-radius:16px;line-height:1.08;
+}
+.nav-group>button .ic{width:22px;height:22px;flex:0 0 auto}
+.nav-label{
+  display:block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:clip;
+  font-size:clamp(10px,3.05vw,12.5px);font-weight:780;letter-spacing:-.025em;line-height:1.12;
+}
+.nav-badge{top:3px;right:max(3px,calc(50% - 26px));z-index:1}
+.mini{
+  left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));
+  bottom:calc(var(--nav-h) + 20px + env(safe-area-inset-bottom));min-height:var(--mini-h);
+}
+.bulk-bar{
+  left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));
+  bottom:calc(var(--nav-h) + 20px + env(safe-area-inset-bottom));
+}
+body.has-mini .bulk-bar{bottom:calc(var(--nav-h) + var(--mini-h) + 30px + env(safe-area-inset-bottom))}
+body.has-bulk{padding-bottom:calc(var(--nav-h) + 96px + env(safe-area-inset-bottom))}
+body.has-mini.has-bulk{padding-bottom:calc(var(--nav-h) + var(--mini-h) + 106px + env(safe-area-inset-bottom))}
+.subtabs button{font-size:clamp(.82rem,3.7vw,.95rem);padding:8px 3px;gap:5px}
+.subtabs .count-badge{min-width:19px;height:19px;padding:0 5px;font-size:.68rem}
+@media (max-width:380px){
+  .topbar{gap:5px;padding-left:max(12px,env(safe-area-inset-left));padding-right:max(12px,env(safe-area-inset-right))}
+  .topbar .logo{font-size:1.08rem}
+  .top-actions{gap:2px}
+  .add-btn{padding:8px 10px}
+  .mini{gap:5px;padding:7px 8px}
+  .mini .iconbtn{width:42px;min-width:42px}
+}
+@media (max-width:340px){
+  .add-btn span{display:none}
+  .add-btn{width:44px;padding:8px 0}
+  .nav-label{font-size:10px}
+}
+@media (min-width:720px) and (max-width:1023px){
+  .nav,.mini,.bulk-bar{max-width:680px}
+  .nav-label{font-size:12.5px}
+}
+@media (min-width:1024px){
+  :root{--content-max:1160px}
+  body.app-ready{padding-left:264px;padding-bottom:34px}
+  body.has-mini,body.has-bulk,body.has-mini.has-bulk{padding-bottom:calc(var(--mini-h) + 48px)}
+  .topbar{padding-left:30px;padding-right:30px}
+  .topbar .logo{display:none}
+  .wrap{padding:28px 30px 18px}
+  .nav{
+    left:0;right:auto;top:0;bottom:0;width:264px;max-width:none;margin:0;
+    display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;
+    gap:3px;padding:24px 16px 20px;overflow-x:hidden;overflow-y:auto;
+    border-radius:0;border:0;border-right:1px solid var(--line);
+  }
+  .nav-brand{display:flex;flex-direction:column;gap:5px;padding:2px 12px 22px;min-width:0}
+  .nav-brand strong{font-size:1.55rem;line-height:1;letter-spacing:-.03em}
+  .nav-brand strong span{color:var(--accent)}
+  .nav-brand small{color:var(--muted);font-size:.82rem;white-space:nowrap}
+  .nav-group{display:flex;flex-direction:column;align-items:stretch;flex:0 0 auto;width:100%}
+  .nav-group>button{
+    width:100%;height:auto;min-height:50px;flex-direction:row;justify-content:flex-start;
+    gap:13px;padding:10px 12px;border-radius:13px;text-align:left;
+  }
+  .nav-group>button .ic{width:23px;height:23px}
+  .nav-label{font-size:.98rem;letter-spacing:-.01em;overflow:visible}
+  .nav .nav-sub{
+    display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:7px;
+    width:calc(100% - 48px);min-height:44px;margin:1px 0 1px 48px;padding:8px 10px;
+    border-radius:11px;font-size:.9rem;line-height:1.15;text-align:left;white-space:nowrap;
+  }
+  .nav-badge{position:static;margin-left:auto;flex:0 0 auto}
+  .mini{left:292px;right:28px;bottom:20px;max-width:920px;margin:0}
+  .bulk-bar{left:auto;right:28px;bottom:92px;width:min(560px,calc(100vw - 320px));max-width:none;margin:0}
+  body.has-mini .bulk-bar{bottom:92px}
+  .toast{bottom:96px}
+}
+@media (min-width:1440px){
+  .wrap{padding-left:38px;padding-right:38px}
+  .mini{right:38px}
+}
