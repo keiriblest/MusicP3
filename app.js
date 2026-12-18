@@ -894,13 +894,14 @@ async function searchArtistPhotosAll() {
 async function getLyrics(track, force) {
   const saved = await tx("lyrics", "readonly", (s) => s.get(track.id));
   if (saved && !force && (saved.synced || saved.plain || (saved.missing && Date.now() - saved.at < NEG_TTL))) return saved;
-  if (!navigator.onLine) return saved || null;
+  if (!navigator.onLine) return saved || { synced: "", plain: "", missing: false, error: true, offline: true, at: Date.now() };
   try {
     const q = new URLSearchParams({ track_name: track.title, artist_name: L.primaryArtist(track.artist) });
     if (track.album) q.set("album_name", track.album);
     if (track.duration) q.set("duration", String(Math.round(track.duration)));
-    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 15000);
-    const r = await fetch("https://lrclib.net/api/get?" + q, { signal: ctrl.signal }); clearTimeout(timer);
+    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 8000);
+    let r; try { r = await fetch("https://lrclib.net/api/get?" + q, { signal: ctrl.signal }); }
+    finally { clearTimeout(timer); }
     if (r.status === 404) {
       const miss = { synced: "", plain: "", missing: true, at: Date.now() };
       await tx("lyrics", "readwrite", (s) => s.put(miss, track.id)); return miss;
@@ -910,7 +911,7 @@ async function getLyrics(track, force) {
     const out = { synced: data.syncedLyrics || "", plain: data.plainLyrics || "", missing: false, at: Date.now() };
     await tx("lyrics", "readwrite", (s) => s.put(out, track.id));
     return out;
-  } catch { return saved || null; } // un fallo no se guarda como "sin letra"
+  } catch { return saved || { synced: "", plain: "", missing: false, error: true, at: Date.now() }; } // fallo != sin letra; no se cachea
 }
 
 /* ---------- Reproducción, caché y descargas ---------- */
@@ -1596,7 +1597,7 @@ async function savePlaybackDiagnostic(track, sourceKind, err) {
 async function testRelay(rawUrl) {
   const proxy = L.validProxyUrl(rawUrl);
   if (!proxy) throw new Error("Esa URL no vale: debe ser https://…workers.dev de tu propio worker.");
-  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 15000);
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
     const health = await fetch(proxy + "/__musicp3_health", { signal: ctrl.signal,
       credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
@@ -2175,6 +2176,7 @@ async function loadDemo() {
    anterior dentro de la app, y el botón "Volver" hace lo mismo. El scroll
    de cada pantalla se guarda y se restaura al regresar. */
 let playerOpen = false, playerTab = "cover", lyricLines = [], lyricTrackId = null;
+let lyricState = "idle", lyricLoadKey = "", lyricEls = null, lyricGapEls = null, lyricLastPaint = 0; // idle|loading|ready|missing|error
 let menuTrackId = null;
 let navStack = [{ view: "home", arg: null, player: false, menu: null, query: "", scroll: 0 }];
 let navIndex = 0;
@@ -2580,7 +2582,7 @@ function playerView() {
   let body = "";
   if (playerTab === "lyrics") {
     const art = S.artUrls.get(tid(t)) || t.artworkUrl || "";
-    const gaps = L.lyricGaps(lyricLines, dur);
+    const gaps = L.lyricGaps(lyricTrackId === t.id ? lyricLines : [], dur);
     const gapAfter = new Map(gaps.map((g) => [g.afterIndex, g]));
     const dots = (g) => `<div class="lyric-gap" data-gap-start="${g.start}" data-gap-end="${g.end}" aria-hidden="true"><span></span><span></span><span></span></div>`;
     const lineHtml = (l, i) => {
@@ -2591,15 +2593,20 @@ function playerView() {
       return `<button type="button" class="line line-btn" data-act="lyric-seek" data-id="${i}" data-lyric="${i}"
           aria-label="Ir a ${L.formatTime(l.t)}: ${esc(l.text || "instrumental")}"><span class="line-time">${L.formatTime(l.t)}</span><span class="lyric-text">${words}</span></button>`;
     };
-    body = lyricLines.length
+    body = lyricTrackId === t.id && lyricLines.length
       ? `<div class="lyrics-stage">${art ? `<img class="lyrics-bg" src="${esc(art)}" alt="" aria-hidden="true">` : ""}
           <div class="lyrics-shade" aria-hidden="true"></div>
           <div class="lyrics">${gapAfter.has(-1) ? dots(gapAfter.get(-1)) : ""}${lyricLines.map((l, i) =>
             lineHtml(l, i) + (gapAfter.has(i) ? dots(gapAfter.get(i)) : "")).join("")}</div></div>
         <p class="muted small lyrics-hint">Toca una línea para saltar a ese momento.</p>`
       : `<div class="lyrics-stage"><div class="lyrics-shade" aria-hidden="true"></div>
-          <div class="lyrics"><p class="muted" id="lyrics-status">Buscando la letra…</p>
-         <button class="btn small secondary" data-act="lyrics-retry">Reintentar</button></div></div>`;
+          <div class="lyrics"><p class="muted" id="lyrics-status">${lyricState === "missing"
+            ? "Sin letra para esta canción."
+            : lyricState === "error" ? (navigator.onLine
+              ? "No se pudo cargar la letra. La música sigue; reinténtalo cuando quieras."
+              : "Sin conexión y sin letra guardada para esta canción.")
+            : "Buscando la letra…"}</p>
+         ${lyricState === "loading" ? "" : '<button class="btn small secondary" data-act="lyrics-retry">Reintentar</button>'}</div></div>`;
   } else if (playerTab === "queue") {
     body = `<div class="queue-list">${S.queue.map((id, i) => {
       const q = trackById(id); if (!q) return "";
@@ -2659,17 +2666,24 @@ function playerView() {
 }
 async function loadLyricsForPlayer(force) {
   const t = current(); if (!t) return;
-  if (lyricTrackId === t.id && lyricLines.length && !force) return;
-  lyricTrackId = t.id;
-  const data = await getLyrics(t, force);
-  if (lyricTrackId !== t.id) return;
+  const same = lyricTrackId === t.id;
+  // Guarda anti-bucle: render() llama aquí; sin estado terminal, una canción
+  // sin letra re-renderizaba sin parar y los toques (Volver/pestañas) se perdían.
+  if (same && !force && lyricState !== "idle") return;
+  if (!same) { lyricLines = []; lyricEls = null; lyricGapEls = null; lyricActiveShown = -2; }
+  lyricTrackId = t.id; lyricState = "loading";
+  const key = t.id + ":" + Date.now() + ":" + Math.random(); lyricLoadKey = key;
+  let data = null;
+  try {
+    data = await Promise.race([getLyrics(t, force),
+      new Promise((res) => setTimeout(() => res({ error: true, timeout: true }), 10000))]);
+  } catch { data = { error: true }; }
+  if (lyricLoadKey !== key || !current() || current().id !== t.id) return; // llegó tarde / cambió canción
   lyricLines = data && data.synced ? L.parseLrc(data.synced)
-    : data && data.plain ? data.plain.split("\n").map((text) => ({ t: -1, text })) : [];
-  if (playerOpen && playerTab === "lyrics") render();
-  const st = $("#lyrics-status");
-  if (st && !lyricLines.length) st.textContent = navigator.onLine
-    ? "Sin letra para esta canción (se reintentará en dos semanas)."
-    : "Sin conexión y sin letra guardada para esta canción.";
+    : data && data.plain ? data.plain.split("\n").filter((x) => x.trim()).map((text) => ({ t: -1, text })) : [];
+  lyricState = lyricLines.length ? "ready" : data && data.missing ? "missing" : "error";
+  lyricEls = null; lyricGapEls = null; lyricActiveShown = -2;
+  if (playerOpen && playerTab === "lyrics") render(); // una sola vez: estado terminal no relanza
 }
 let lyricManualUntil = 0, lyricActiveShown = -2;
 function seekToLyric(index) {
@@ -2690,35 +2704,42 @@ function seekToLyric(index) {
   saveSession();
 }
 function highlightLyric(force) {
-  if (!playerOpen || playerTab !== "lyrics" || !lyricLines.length) return;
+  if (!playerOpen || playerTab !== "lyrics" || lyricState !== "ready" || !lyricLines.length) return;
+  const now = Date.now();
+  if (!force && now - lyricLastPaint < 200) return; // timeupdate no debe saturar iOS
+  lyricLastPaint = now;
   const time = audio.currentTime || 0;
   const active = L.activeLyricIndex(lyricLines, time);
-  document.querySelectorAll("[data-lyric]").forEach((el) => {
-    const i = Number(el.dataset.lyric), dist = active < 0 ? 9 : i - active;
-    const on = dist === 0;
-    el.classList.toggle("active", on);
-    el.classList.toggle("past", dist < 0);
-    el.dataset.dist = String(Math.max(-4, Math.min(4, dist)));
-    if (on) el.setAttribute("aria-current", "true"); else el.removeAttribute("aria-current");
-    const textEl = el.querySelector(".lyric-text");
-    if (textEl) {
-      const fill = on ? L.lyricLineProgress(lyricLines, i, time, audio.duration || (current() || {}).duration) : dist < 0 ? 1 : 0;
-      textEl.style.setProperty("--fill", String(Math.round(fill * 1000) / 10) + "%");
-      const states = L.lyricWordStates(lyricLines[i], time);
-      textEl.querySelectorAll(".lyric-word").forEach((w, wi) => {
-        w.classList.toggle("sung", states[wi] === "sung" || dist < 0);
-        w.classList.toggle("current", on && states[wi] === "current");
-      });
+  if (!lyricEls) {
+    lyricEls = [...document.querySelectorAll("[data-lyric]")];
+    lyricGapEls = [...document.querySelectorAll(".lyric-gap")];
+  }
+  const changed = force || active !== lyricActiveShown;
+  if (changed) {
+    for (const el of lyricEls) {
+      const i = Number(el.dataset.lyric), dist = active < 0 ? 9 : i - active;
+      el.classList.toggle("active", dist === 0);
+      el.classList.toggle("past", dist < 0);
+      el.dataset.dist = String(Math.max(-4, Math.min(4, dist)));
+      if (dist === 0) el.setAttribute("aria-current", "true"); else el.removeAttribute("aria-current");
     }
-  });
-  document.querySelectorAll(".lyric-gap").forEach((el) => {
-    const start = Number(el.dataset.gapStart), end = Number(el.dataset.gapEnd);
-    el.classList.toggle("active", time >= start && time < end);
-  });
-  if ((force || active !== lyricActiveShown) && active >= 0 && Date.now() > lyricManualUntil) {
-    const el = document.querySelector('[data-lyric="' + active + '"]');
-    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (el && el.scrollIntoView) el.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+    for (const el of lyricGapEls || []) {
+      el.classList.toggle("active", time >= Number(el.dataset.gapStart) && time < Number(el.dataset.gapEnd));
+    }
+  }
+  const activeEl = active >= 0 ? lyricEls.find((el) => Number(el.dataset.lyric) === active) : null;
+  const textEl = activeEl && activeEl.querySelector(".lyric-text");
+  if (textEl) {
+    const fill = L.lyricLineProgress(lyricLines, active, time, audio.duration || (current() || {}).duration);
+    textEl.style.setProperty("--fill", String(Math.round(fill * 1000) / 10) + "%");
+    const states = L.lyricWordStates(lyricLines[active], time);
+    textEl.querySelectorAll(".lyric-word").forEach((w, wi) => {
+      w.classList.toggle("sung", states[wi] === "sung");
+      w.classList.toggle("current", states[wi] === "current");
+    });
+  }
+  if (changed && active >= 0 && Date.now() > lyricManualUntil && activeEl && activeEl.scrollIntoView) {
+    activeEl.scrollIntoView({ block: "center", behavior: "auto" }); // smooth peleaba con el toque en iOS
   }
   lyricActiveShown = active;
 }
@@ -2783,7 +2804,7 @@ function render(opts) {
       `<button data-act="nav" data-id="${id}" class="${S.view === id && !playerOpen ? "active" : ""}"
         ${S.view === id ? 'aria-current="page"' : ""}>${icon(ic)}<span>${name}</span></button>`).join("")}</nav>
     ${playerView()}${menuView()}`;
-  bind();
+  bind(); lyricEls = null; lyricGapEls = null;
   window.scrollTo(0, keepScroll);
   const newPlayer = app.querySelector(".player");
   if (newPlayer && playerScroll) newPlayer.scrollTop = playerScroll;
