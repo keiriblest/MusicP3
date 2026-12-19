@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.25.0";
-const SW_VERSION = "v26";
+const APP_VERSION = "1.26.0";
+const SW_VERSION = "v27";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -33,6 +33,7 @@ const ICON_PATHS = {
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
   sync: '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3.5V8h-4.5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
   image: '<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m5 18 5-5 3 3 2.5-2.5L20 18"/>',
   trash: '<path d="M4.5 6.5h15M9.5 6V4h5v2M6.5 6.5l1 13h9l1-13"/><path d="M10 10.5v6M14 10.5v6"/>',
   queue: '<path d="M8 6h12M8 12h12"/><circle cx="4.5" cy="6" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><path d="m11 16.5 6 3.5-6 3.5z" fill="currentColor" stroke="none"/>',
@@ -982,7 +983,7 @@ async function fetchAppleArtistMetadata(entry, saved, force) {
       S.settings.relayVersion = 1;
       S.settings.relayMetadata = false;
       S.settings.relayCapabilities = ["telegram-file", "range"];
-      S.settings.relayStatus = "ok · Relay v1 probado para descargas. Actualízalo a v3 para artistas Apple y Descubrir.";
+      S.settings.relayStatus = "ok · Relay v1 probado para descargas. Actualízalo a v4 para artistas Apple y Descubrir.";
       await kvSet("settings", S.settings).catch(() => {});
       return saved;
     }
@@ -2287,10 +2288,10 @@ async function ensureRelayCapabilities(force) {
       S.settings.relayCheckedAt = Date.now();
       relayCapabilityCheckedAt = Date.now();
       S.settings.relayStatus = checked.discovery
-        ? "ok · Relay v3 probado: descargas, artistas Apple y Descubrir activos."
+        ? "ok · Relay v3/v4 probado: descargas, artistas Apple y Descubrir activos."
         : checked.metadata
-          ? "ok · Relay v2 probado: descargas y artistas Apple. Actualízalo a v3 para Descubrir completo."
-          : "ok · Relay v1 probado para descargas. Actualízalo a v3 para artistas Apple y Descubrir.";
+          ? "ok · Relay v2 probado: descargas y artistas Apple. Actualízalo a v4 para Descubrir completo."
+          : "ok · Relay v1 probado para descargas. Actualízalo a v4 para artistas Apple y Descubrir.";
       await kvSet("settings", S.settings).catch(() => {});
       return checked.metadata;
     } catch {
@@ -4155,9 +4156,9 @@ function releasesHtml(limit) {
   const state = S.discover.releaseState || "idle";
   const relay = L.validProxyUrl(S.settings.proxyUrl);
   const relayNote = relay && !S.settings.relayDiscovery
-    ? "Tu relay aún no es v3: Deezer sí se comprueba; para Apple Music copia el código v3 en Ajustes, despliega tu Worker y pulsa Reintentar."
+    ? "Tu relay aún no llega a v3: Deezer sí se comprueba; para Apple Music copia el código v4 en Ajustes, despliega tu Worker y pulsa Reintentar."
     : !relay
-      ? "Sin relay se comprueba Deezer. Con tu relay v3 también se comprueba Apple Music."
+      ? "Sin relay se comprueba Deezer. Con tu relay v3/v4 también se comprueba Apple Music."
       : "";
   const retry = ["error", "partial", "empty"].includes(state);
   return `<div class="card releases-card" id="artist-releases"><div class="section section-tight">
@@ -4176,16 +4177,47 @@ function releasesHtml(limit) {
           : "Aún no hay novedades guardadas. Pulsa «Comprobar» con conexión."}</p>`}
   </div>`;
 }
+function homeReleasesHtml() {
+  // Inicio solo enseña lanzamientos ya disponibles. Comprobando, vacío o
+  // error no dejan hueco ni mensajes: eso vive en Descubrir → Novedades.
+  const items = L.mergeReleases([S.releaseCache || []],
+    { seenKeys: S.seenReleaseKeys, limit: 12 }).items;
+  if (!items.length) return "";
+  const card = (raw) => {
+    const item = registerCatalog(raw);
+    if (!item) return "";
+    const wished = (S.wishlist || []).some((x) => x.key === item.key);
+    const inLibrary = !!L.catalogInLibrary(item, S.tracks);
+    const action = inLibrary
+      ? `<span class="home-release-added" aria-label="Ya está en tu biblioteca">${icon("check")}</span>`
+      : wished
+        ? `<button class="home-release-plus active" data-act="nav" data-id="discover" data-sub="pending"
+            aria-label="«${esc(item.title)}» ya está en Pendientes">${icon("check")}</button>`
+        : `<button class="home-release-plus" data-act="catalog-wish" data-id="${esc(item.key)}"
+            aria-label="Añadir «${esc(item.title)}» de ${esc(item.artist)} a Pendientes">${icon("plus")}</button>`;
+    return `<article class="home-release" data-catalog-key="${esc(item.key)}">
+      <div class="home-release-art">${item.artworkUrl
+        ? `<img src="${esc(item.artworkUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+        : `<span class="home-release-ph" aria-hidden="true">${icon("music")}</span>`}
+        ${action}</div>
+      <span class="t">${esc(item.title)}</span>
+      <span class="s">${esc(item.artist)}${catalogDateLabel(item) ? " · " + esc(catalogDateLabel(item)) : ""}</span>
+    </article>`;
+  };
+  return `<div class="section home-releases-head"><h2>Novedades de tus artistas</h2>
+      <button class="btn small secondary" data-act="nav" data-id="discover" data-sub="releases">Ver todas</button></div>
+    <div class="carousel home-releases" aria-label="Lanzamientos recientes disponibles">${items.map(card).join("")}</div>`;
+}
 function viewDiscover() {
   const d = S.discover;
   const pending = L.sanitizeWishlist(S.wishlist);
   const sub = ["search", "pending", "releases"].includes(S.viewSub) ? S.viewSub : "search";
   const searchHtml = `    <div class="card"><h2>Buscar canciones y álbumes</h2>
-      <p class="muted small">Catálogo de Deezer y Apple Music${S.settings.relayDiscovery ? " vía tu relay v3" : ""}.
+      <p class="muted small">Catálogo de Deezer y Apple Music${S.settings.relayDiscovery ? " vía tu relay v3/v4" : ""}.
       Puedes escuchar la preview oficial de unos 30 segundos y guardar lo que quieras en Pendientes.
       MusicP3 no descarga canciones completas de Spotify, Apple, YouTube o Deezer.</p>
       ${L.validProxyUrl(S.settings.proxyUrl) && !S.settings.relayDiscovery
-        ? `<p class="warn small">Tu relay aún no es v3: Deezer funciona ya; para Apple Music, enlaces y novedades completas copia el código v3 en Ajustes y vuelve a desplegar tu Worker.</p>` : ""}
+        ? `<p class="warn small">Tu relay aún no llega a v3: Deezer funciona ya; para Apple Music, enlaces y novedades completas copia el código v4 en Ajustes y vuelve a desplegar tu Worker.</p>` : ""}
       <div class="discover-search">
         <div class="searchbox">${icon("search")}<input type="search" id="catalog-query"
           placeholder="Canción, álbum o artista…" value="${esc(d.query)}" aria-label="Buscar en catálogo" autocomplete="off"></div>
@@ -4200,7 +4232,7 @@ function viewDiscover() {
         : d.searched && !d.searching ? `<p class="muted">Sin resultados para esa búsqueda.</p>` : ""}
     </div>
     <div class="card"><h2>Pegar un enlace</h2>
-      <p class="muted small">Spotify, YouTube o Apple Music. Se leen solo título, artista y portada con oEmbed oficial o tu relay v3, sin enviar tu token. El enlace crea una pendiente; no descarga la canción.</p>
+      <p class="muted small">Spotify, YouTube o Apple Music. Se leen solo título, artista y portada con oEmbed oficial o tu relay v3/v4, sin enviar tu token. El enlace crea una pendiente; no descarga la canción.</p>
       <label for="catalog-link">Enlace de la canción o álbum</label>
       <input type="url" id="catalog-link" placeholder="https://open.spotify.com/track/…" value="${esc(d.link)}" autocomplete="off">
       <div class="row row-mt"><button class="btn" data-act="catalog-link-add" ${d.linkBusy ? "disabled" : ""}>
@@ -4251,10 +4283,10 @@ async function ensureDiscoveryRelay() {
     S.settings.relayCapabilities = checked.capabilities;
     S.settings.relayCheckedAt = Date.now();
     S.settings.relayStatus = checked.discovery
-      ? "ok · Relay v3 probado: descargas, artistas Apple y Descubrir activos."
+      ? "ok · Relay v3/v4 probado: descargas, artistas Apple y Descubrir activos."
       : checked.metadata
-        ? "ok · Relay v2 probado. Actualízalo a v3 para buscar en Apple, enlaces y novedades."
-        : "ok · Relay v1 probado para descargas. Actualízalo a v3 para artistas y Descubrir.";
+        ? "ok · Relay v2 probado. Actualízalo a v4 para buscar en Apple, enlaces y novedades."
+        : "ok · Relay v1 probado para descargas. Actualízalo a v4 para artistas y Descubrir.";
     await kvSet("settings", S.settings).catch(() => {});
     return !!checked.discovery;
   } catch { return !!S.settings.relayDiscovery; }
@@ -4282,7 +4314,7 @@ async function searchCatalog() {
         notes.push("Apple Music no respondió"); return null;
       });
       if (apple) groups.push(L.appleCatalogItems(apple, kind));
-    } else if (L.validProxyUrl(S.settings.proxyUrl)) notes.push("Apple Music espera tu relay v3");
+    } else if (L.validProxyUrl(S.settings.proxyUrl)) notes.push("Apple Music espera tu relay v3/v4");
     else notes.push("sin relay solo se busca Deezer");
     S.discover.results = L.mergeCatalogItems(groups).slice(0, 40);
     S.discover.results.forEach(registerCatalog);
@@ -4332,8 +4364,8 @@ async function addCatalogLink() {
       if (!item) note = "La plataforma no devolvió metadatos completos; queda guardado el enlace para revisar.";
     } else {
       note = L.validProxyUrl(S.settings.proxyUrl)
-        ? "Actualiza tu relay a v3 para leer título y portada; de momento queda el enlace en Pendientes."
-        : "Sin relay v3 queda el enlace en Pendientes; con tu relay se leerán título, artista y portada.";
+        ? "Actualiza tu relay a v4 para leer título y portada; de momento queda el enlace en Pendientes."
+        : "Sin relay v3/v4 queda el enlace en Pendientes; con tu relay se leerán título, artista y portada.";
     }
     if (!item) item = L.catalogItemFromLink(parsed, {
       title: "Pendiente de " + parsed.provider, artist: "Artista por confirmar",
@@ -4423,15 +4455,36 @@ async function deezerArtistReleases(entry) {
   }
   return { items, found: true };
 }
+const releaseSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function fetchAppleReleasesWithRetry(url) {
+  // Apple/iTunes corta con 403 cuando recibe una ráfaga. La app ya consulta
+  // en serie y con pausa; si aun así corta, reintenta con backoff antes de
+  // dar la consulta por fallida. El relay v4 hace lo mismo por dentro.
+  const delays = [900, 2200];
+  let lastError = null;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try { return await fetchJsonNoToken(url, 15000); }
+    catch (e) {
+      lastError = e;
+      const status = Number(e && e.status) || 0;
+      const retryable = [403, 408, 425, 429, 500, 502, 503, 504].includes(status) ||
+        /HTTP (403|408|425|429|500|502|503|504)\b/.test(String(e && e.message || ""));
+      if (!retryable || attempt === delays.length) throw e;
+      await releaseSleep(delays[attempt]);
+    }
+  }
+  throw lastError;
+}
 async function checkArtistReleases(manual) {
   if (releasesChecking) return;
   if (!navigator.onLine) {
     S.discover.releaseState = "error";
     S.discover.releaseStatus = "Sin conexión: no se comprobaron las novedades. Pulsa Reintentar cuando vuelva la red.";
     if (manual) toast(S.discover.releaseStatus);
-    if (["home", "discover", "more"].includes(S.view) && !playerOpen) renderMainView();
+    if (["discover", "more"].includes(S.view) && !playerOpen) renderMainView();
     return;
   }
+  const seenNames = new Set();
   const entries = [...artistKeys().values()]
     .filter((entry) => entry.main.length || entry.collab.length)
     .sort((a, b) => {
@@ -4439,6 +4492,12 @@ async function checkArtistReleases(manual) {
         [...entry.main, ...entry.collab]
           .reduce((n, t) => n + Math.min(20, t.playCount || 0) / 10, 0);
       return score(b) - score(a) || a.name.localeCompare(b.name);
+    })
+    .filter((entry) => {
+      const key = L.normalize(entry.name);
+      if (!key || seenNames.has(key)) return false;
+      seenNames.add(key);
+      return true;
     })
     .slice(0, 30);
   if (!entries.length) {
@@ -4449,49 +4508,80 @@ async function checkArtistReleases(manual) {
   }
   releasesChecking = true;
   S.discover.releaseState = "checking";
-  S.discover.releaseStatus = "Comprobando lanzamientos de " + entries.length + " artista(s)…";
-  if (["home", "discover", "more"].includes(S.view) && !playerOpen) renderMainView();
+  S.discover.releaseStatus = "Comprobando lanzamientos de " + entries.length +
+    " artista(s), en serie para no saturar Apple Music…";
+  if (["discover", "more"].includes(S.view) && !playerOpen) renderMainView();
   const firstCheck = !S.lastReleaseCheck && !(S.seenReleaseKeys || []).length;
   const groups = [S.releaseCache || []];
   let attempted = 0, succeeded = 0, failed = 0, notFound = 0;
+  let appleAttempted = 0, appleFailed = 0, appleSkipped = 0, appleConsecutiveFailures = 0;
   const failureNotes = [];
+  const noteFailure = (label, e) => {
+    const text = label + ": " + String(e && e.message || e || "sin respuesta");
+    if (!failureNotes.includes(text) && failureNotes.length < 3) failureNotes.push(text);
+  };
   try {
     const discovery = await ensureDiscoveryRelay();
     const relay = L.validProxyUrl(S.settings.proxyUrl);
-    for (let i = 0; i < entries.length; i += 3) {
-      const batch = entries.slice(i, i + 3);
-      const settled = await Promise.all(batch.map(async (entry) => {
-        const found = [];
-        attempted++;
-        try {
-          const deezer = await deezerArtistReleases(entry);
-          succeeded++;
-          if (!deezer.found) notFound++;
-          found.push(deezer.items);
-        } catch (e) {
-          failed++;
-          if (failureNotes.length < 2) failureNotes.push("Deezer: " + e.message);
+    // En serie, nunca en ráfaga: antes iban 3 artistas en paralelo y cada
+    // uno lanzaba Deezer+Apple a la vez (hasta 6 consultas, y Apple hacía
+    // búsqueda+lookup por artista: 60 llamadas upstream en segundos). Apple
+    // respondía 403 y el relay lo envolvía como 502.
+    for (const entry of entries) {
+      attempted++;
+      try {
+        const deezer = await deezerArtistReleases(entry);
+        succeeded++;
+        if (!deezer.found) notFound++;
+        groups.push(deezer.items);
+      } catch (e) {
+        failed++;
+        noteFailure("Deezer", e);
+      }
+      if (!discovery) continue;
+      const saved = S.artists.get(entry.key) || {};
+      const knownAppleId = saved.appleArtistId || saved.appleId || saved.artistId || "";
+      const notFoundAt = Number(saved.appleReleaseNotFoundAt || 0);
+      if (!knownAppleId && notFoundAt && Date.now() - notFoundAt < 30 * 86400000) {
+        appleSkipped++;
+        continue;
+      }
+      if (appleConsecutiveFailures >= 3) {
+        // Cortacircuitos: si Apple corta tres veces seguidas, no seguir
+        // golpeando; Deezer ya cubre y queda claro que es parcial.
+        appleSkipped++;
+        continue;
+      }
+      attempted++;
+      appleAttempted++;
+      const url = L.relayReleasesUrl(S.settings.proxyUrl, entry.name, knownAppleId);
+      try {
+        if (!url) throw new Error("URL de relay no válida");
+        if (appleAttempted > 1) await releaseSleep(450);
+        const apple = await fetchAppleReleasesWithRetry(url);
+        succeeded++;
+        appleConsecutiveFailures = 0;
+        const items = L.appleCatalogItems(apple, "album");
+        if (apple.artistId) {
+          // Guardar el ID: la próxima vez el relay hace solo lookup, sin
+          // búsqueda previa, y caen a la mitad las llamadas a Apple.
+          saved.appleId = String(apple.artistId);
+          saved.appleReleaseNotFoundAt = 0;
+          S.artists.set(entry.key, saved);
+          putOf("artists", saved).catch(() => {});
+        } else if (!items.length) {
+          notFound++;
+          saved.appleReleaseNotFoundAt = Date.now();
+          S.artists.set(entry.key, saved);
+          putOf("artists", saved).catch(() => {});
         }
-        if (discovery) {
-          attempted++;
-          const saved = S.artists.get(entry.key) || {};
-          const url = L.relayReleasesUrl(S.settings.proxyUrl, entry.name,
-            saved.appleArtistId || saved.appleId || saved.artistId || "");
-          try {
-            if (!url) throw new Error("URL de relay no válida");
-            const apple = await fetchJsonNoToken(url, 15000);
-            succeeded++;
-            const items = L.appleCatalogItems(apple, "album");
-            if (!items.length && !apple.artistId) notFound++;
-            found.push(items);
-          } catch (e) {
-            failed++;
-            if (failureNotes.length < 2) failureNotes.push("Apple Music: " + e.message);
-          }
-        }
-        return found;
-      }));
-      settled.flat().forEach((group) => groups.push(group));
+        groups.push(items);
+      } catch (e) {
+        failed++;
+        appleFailed++;
+        appleConsecutiveFailures++;
+        noteFailure("Apple Music", e);
+      }
     }
     if (!succeeded) {
       S.discover.releaseState = "error";
@@ -4504,10 +4594,11 @@ async function checkArtistReleases(manual) {
     const merged = L.mergeReleases(groups, { seenKeys: S.seenReleaseKeys, limit: 60 });
     S.releaseCache = merged.items;
     S.seenReleaseKeys = merged.seenKeys;
-    if (!failed) S.lastReleaseCheck = Date.now();
+    if (!failed && !appleSkipped) S.lastReleaseCheck = Date.now();
     await persistDiscovery();
     const fresh = firstCheck ? [] : merged.newItems;
-    S.discover.releaseState = failed ? "partial" : merged.items.length ? "ok" : "empty";
+    const partial = failed > 0 || appleSkipped > 0;
+    S.discover.releaseState = partial ? "partial" : merged.items.length ? "ok" : "empty";
     S.discover.releaseStatus = merged.items.length
       ? merged.items.length + " lanzamiento(s) recientes guardados" +
         (fresh.length ? "; " + fresh.length + " nuevo(s) desde la última comprobación." : ".")
@@ -4516,9 +4607,12 @@ async function checkArtistReleases(manual) {
       " búsqueda(s) no encontraron el artista exacto y se omitieron sin inventar homónimos.";
     if (failed) S.discover.releaseStatus += " Fallaron " + failed + " de " + attempted +
       " consultas" + (failureNotes.length ? " (" + failureNotes.join(" · ") + ")" : "") +
-      "; pulsa Reintentar para completarlas.";
+      "; lo de Deezer sí quedó guardado y puedes pulsar Reintentar para completar Apple.";
+    if (appleSkipped) S.discover.releaseStatus += " Apple se pausó en " + appleSkipped +
+      " artista(s) para no seguir recibiendo 403/502; se completará en la próxima comprobación" +
+      (Number(S.settings.relayVersion || 0) >= 4 ? "." : " o actualizando tu relay a v4.");
     if (!discovery && relay) S.discover.releaseStatus +=
-      " Apple Music no se comprobó porque tu relay aún no es v3; actualízalo en Ajustes.";
+      " Apple Music no se comprobó porque tu relay aún no llega a v3; actualízalo a v4 en Ajustes.";
     else if (!relay) S.discover.releaseStatus +=
       " Apple Music no se comprobó porque no hay relay conectado; Deezer sí.";
     if (fresh.length) toast("Novedades de tus artistas: " + fresh.slice(0, 3)
@@ -4607,14 +4701,7 @@ function albums() {
   albumsCacheSource = S.tracks; albumsCacheLength = S.tracks.length;
   return albumsCache;
 }
-function syncPill() {
-  if (!S.token) return `<span class="pill">Sin bot conectado</span>`;
-  const when = S.lastSync ? new Date(S.lastSync).toLocaleString("es-ES", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "nunca";
-  return `<span class="pill">${S.syncing ? "Sincronizando…" : "Bot @" + esc(S.bot?.username || "conectado") + " · " + when}</span>`;
-}
-function renderSyncPill() {
-  document.querySelectorAll("#sync-pill, #sync-pill-home").forEach((el) => { el.innerHTML = syncPill(); });
-}
+function renderSyncPill() {}
 
 function subTabsHtml(kind, currentSub, items) {
   return `<div class="subtabs" role="tablist" aria-label="${kind === "library" ? "Biblioteca" : "Descubrir"}">
@@ -4653,13 +4740,12 @@ function viewHome() {
   const mixQueueKey = registerViewQueue(mix.map((x) => x.id));
   const favoritesQueueKey = registerViewQueue(favorites.map((x) => x.id));
   return `<div class="wrap">
-    <span class="sticker">tu cinta · desde Telegram</span>
-    <div class="section"><h2>Inicio</h2><span id="sync-pill-home">${syncPill()}</span></div>
+    <div class="section"><h2>Inicio</h2></div>
     ${!S.online ? `<p class="pill">Sin conexión · suena lo descargado</p>` : ""}
     ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa Sincronizar otra vez para seguir.</p>` : ""}
     ${cur ? `<div class="card"><h2>Seguir escuchando</h2>${trackRow(cur, registerViewQueue(S.queue))}</div>` : ""}
     ${pendingSummaryHtml()}
-    ${releasesHtml(4)}
+    ${homeReleasesHtml()}
     ${mix.length ? `<div class="card"><h2>Mix del día</h2>
       <p class="muted small">${mix.length} canciones de tu biblioteca, distintas cada día.</p>
       <div class="row"><button class="btn" data-act="play-list" data-queue-key="${mixQueueKey}">${icon("play")}<span>Reproducir mix</span></button>
@@ -4971,22 +5057,22 @@ function settingsCards() {
     </div>
 `,
     relay: `    <div class="card"><h2>Tu relay propio: descargas y artistas (gratis)</h2>
-      <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión: no es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible verificada por bytes, portada incrustada real y, con el relay <strong>v2/v3</strong>, género, biografía y foto oficial de Apple Music; con <strong>v3</strong>, además, catálogo Apple, enlaces y novedades. Tu token solo va a Telegram y a tu worker en la ruta de archivos; el endpoint de artistas <strong>no recibe token</strong>, solo nombre y canciones para cruzar identidad. Nunca uses el relay de otra persona.</p>
+      <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión: no es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible verificada por bytes, portada incrustada real y, con el relay <strong>v2 o superior</strong>, género, biografía y foto oficial de Apple Music; con <strong>v3/v4</strong>, además, catálogo Apple, enlaces y novedades; v4 además espacia y reintenta Apple para evitar bloqueos 403/502. Tu token solo va a Telegram y a tu worker en la ruta de archivos; el endpoint de artistas <strong>no recibe token</strong>, solo nombre y canciones para cruzar identidad. Nunca uses el relay de otra persona.</p>
       <p class="muted small">${L.validProxyUrl(S.settings.proxyUrl)
         ? (S.settings.relayMetadata
-          ? "Relay v2/v3 detectado: descargas fiables y artistas Apple Music activos."
+          ? "Relay v2 o superior detectado: descargas fiables y artistas Apple Music activos. Para menos fallos Apple, actualiza a v4."
           : Number(S.settings.relayVersion || 0) === 1
-            ? "Relay v1 detectado: descargas sí; para artistas Apple Music y Descubrir actualiza el código a v3."
+            ? "Relay v1 detectado: descargas sí; para artistas Apple Music y Descubrir actualiza el código a v4."
             : "Relay guardado sin comprobar versión: pulsa «Probar y guardar relay».")
         : "Sin relay guardado."}</p>
       <ol class="guide">
-        <li>Toca <strong>«Copiar código del relay v3»</strong>.</li>
+        <li>Toca <strong>«Copiar código del relay v4»</strong>.</li>
         <li>Abre <a href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">dash.cloudflare.com</a> y entra en tu cuenta gratuita.</li>
         <li>Si ya tienes relay: <strong>Workers &amp; Pages → musicp3-relay → Edit code</strong>. Si no: <strong>Create → Worker</strong>, nombre <code>musicp3-relay</code> y <strong>Deploy</strong>, luego <strong>Edit code</strong>.</li>
-        <li>Selecciona todo el código viejo, bórralo, pega el código v3 y pulsa <strong>Deploy</strong>. Si Deploy sale en gris, añade una línea en blanco al final para activarlo.</li>
-        <li>Vuelve aquí, deja tu dirección <code>https://musicp3-relay.tu-cuenta.workers.dev</code> y pulsa <strong>«Probar y guardar relay»</strong>. Debe decir relay v3.</li>
+        <li>Selecciona todo el código viejo, bórralo, pega el código v4 y pulsa <strong>Deploy</strong>. Si Deploy sale en gris, añade una línea en blanco al final para activarlo.</li>
+        <li>Vuelve aquí, deja tu dirección <code>https://musicp3-relay.tu-cuenta.workers.dev</code> y pulsa <strong>«Probar y guardar relay»</strong>. Debe decir relay v4.</li>
       </ol>
-      <div class="row"><button class="btn" data-act="relay-copy">Copiar código del relay v3</button>
+      <div class="row"><button class="btn" data-act="relay-copy">Copiar código del relay v4</button>
       <a class="btn secondary" href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">Abrir Cloudflare</a></div>
       <label for="proxy-input">URL de tu relay (workers.dev)</label>
       <input type="url" id="proxy-input" autocomplete="off" placeholder="https://musicp3-relay.tu-cuenta.workers.dev" value="${esc(S.settings.proxyUrl || "")}">
@@ -5002,7 +5088,6 @@ function settingsCards() {
       <p class="muted small">${S.wishlist.length} pendiente(s) · ${S.releaseCache.length} novedad(es) guardada(s) · última comprobación ${S.lastReleaseCheck ? new Date(S.lastReleaseCheck).toLocaleString("es-ES") : "todavía no"}.</p>
       <div class="row"><button class="btn" data-act="nav" data-id="discover">Abrir Descubrir</button>
       <button class="btn secondary" data-act="releases-check" ${releasesChecking ? "disabled" : ""}>${releasesChecking ? "Comprobando…" : "Comprobar novedades"}</button></div>
-      ${releasesHtml(4)}
     </div>
 `,
     appearance: `    <div class="card"><h2>Apariencia</h2><p class="muted small">Fondo negro siempre; el color de los detalles lo eliges tú. Toca un color:</p>
@@ -5041,7 +5126,7 @@ function settingsCards() {
     </div>
 `,
     artwork: `    <div class="card"><h2>Portadas, artistas y letras</h2>
-      <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes. Nunca la miniatura de Telegram. Artistas: foto oficial, género y biografía de Apple Music vía tu relay v2/v3, cruzando tus canciones para no poner homónimos; Deezer queda de respaldo y la foto manual manda siempre. Si Apple bloquea o cambia su página, la ficha degrada a Deezer sin borrar lo guardado. MusicHoarders solo manual desde el menú de la canción. Letras de LRCLIB.</p>
+      <p class="muted small">Orden de portada: manual, foto incrustada legible, Deezer, Cover Art Archive e iTunes. Nunca la miniatura de Telegram. Artistas: foto oficial, género y biografía de Apple Music vía tu relay v2 o superior, cruzando tus canciones para no poner homónimos; Deezer queda de respaldo y la foto manual manda siempre. Si Apple bloquea o cambia su página, la ficha degrada a Deezer sin borrar lo guardado. MusicHoarders solo manual desde el menú de la canción. Letras de LRCLIB.</p>
       ${(() => { const a = L.artworkStats(S.tracks); return `<div class="stats">
         <div class="stat"><div class="n">${a.embedded}</div><div class="l">incrustadas</div></div>
         <div class="stat"><div class="n">${a.deezer}</div><div class="l">Deezer</div></div>
@@ -5061,7 +5146,7 @@ function settingsCards() {
         "Artistas: " + (S.artistPhotoStats.apple || 0) + " Apple Music · " +
         S.artistPhotoStats.deezer + " Deezer · " + S.artistPhotoStats.manual +
         " manuales · " + S.artistPhotoStats.missing + " sin foto exacta de " + S.artistPhotoStats.total + "." :
-        "Foto y ficha de artista: Apple Music oficial vía tu relay v2/v3; Deezer de respaldo si Apple no tiene foto o tu relay es v1. Guardadas sin conexión; la manual manda."}</p>
+        "Foto y ficha de artista: Apple Music oficial vía tu relay v2 o superior; Deezer de respaldo si Apple no tiene foto o tu relay es v1. Guardadas sin conexión; la manual manda."}</p>
       <details class="diag-details"><summary>Diagnóstico de portadas</summary>
       <pre class="diag" id="artwork-diagnostic">${esc(L.artworkDiagnosticText(S.lastArtworkDiagnostic))}</pre>
       <div class="row"><button class="btn secondary" data-act="copy-artwork-diagnostic">Copiar diagnóstico de portadas</button></div></details></div>
@@ -5110,8 +5195,7 @@ function moreIndexHtml() {
   const item = (arg, iconName, title, sub) =>
     `<button class="more-item" data-act="more-open" data-id="${arg}">${icon(iconName)}
       <span><strong>${title}</strong><small>${sub}</small></span><span class="more-go" aria-hidden="true">›</span></button>`;
-  return `<div class="wrap"><div class="section"><h2>Más</h2>
-      <span class="sticker sticker-small">tu cinta · desde Telegram</span></div>
+  return `<div class="wrap"><div class="section"><h2>Más</h2></div>
     <div class="more-group"><h3>Tu música</h3>
       ${item("stats", "library", "Estadísticas", "Minutos, tops y tu biblioteca en números")}
       ${item("health", "settings", "Salud de la biblioteca", "Huecos, duplicadas y «Reparar todo»")}
@@ -5161,7 +5245,7 @@ function viewMore() {
       <li><strong>Crea tu bot</strong> con @BotFather y un <strong>canal privado</strong>; añade el bot como administrador.</li>
       <li><strong>Sube o reenvía tu música</strong> al canal después de hacerlo administrador (20 MB o menos por archivo).</li>
       <li><strong>Pega el token</strong> en Ajustes → Conexión, ya dentro del icono instalado.</li>
-      <li><strong>Relay propio v3</strong> (opcional, recomendado): descargas fiables, artistas Apple y Descubrir completo.</li>
+      <li><strong>Relay propio v4</strong> (opcional, recomendado): descargas fiables, artistas Apple y Descubrir completo.</li>
       <li>Un bot por dispositivo, todos administradores del mismo canal, para no robarse canciones nuevas.</li></ol>
       <div class="row"><button class="btn" data-act="settings-cat" data-id="conexion">Ir a Conexión</button>
       <button class="btn secondary" data-act="share-app">Compartir MusicP3</button></div></div>`);
@@ -5183,7 +5267,6 @@ function environmentNotice() {
 }
 function viewOnboarding() {
   return `<div class="wrap hero">
-    <span class="sticker">tu cinta · desde Telegram</span>
     <h1>Tu música,<br>sin servidor.</h1>
     <p>MusicP3 suena desde tu canal privado de Telegram. Cada persona conecta <strong>su propio bot</strong>:
     el token y todos los datos quedan <strong>solo en su dispositivo</strong>. Nadie más los ve, porque no hay servidor que los reciba.</p>
@@ -5224,7 +5307,7 @@ function viewOnboarding() {
       <p class="muted">Es opcional para escuchar, pero recomendado si quieres descargar para sin conexión, sobre todo en iPhone.
       Se crea gratis en tu cuenta de Cloudflare y solo tú debes usarlo: tu token pasará por tu relay y Telegram al descargar, nunca por el de otra persona. Para artistas, el relay no recibe token.</p>
       <div class="row">
-        <button class="btn secondary" data-act="relay-copy">Copiar código del relay v3</button>
+        <button class="btn secondary" data-act="relay-copy">Copiar código del relay v4</button>
         <a class="btn secondary" href="https://dash.cloudflare.com" target="_blank" rel="noopener noreferrer">Abrir Cloudflare</a>
       </div>
       <p class="muted small">Puedes hacerlo ahora o después de conectar: la guía completa queda en Ajustes → «Tu relay propio: descargas y artistas».</p>
@@ -5465,7 +5548,8 @@ function miniPlayer() {
 }
 function playerControlsHtml(minimal) {
   return `<div class="controls ${minimal ? "controls-minimal" : ""}">
-    ${minimal ? "" : `<button class="ctl ${S.shuffle ? "active" : ""}" data-act="shuffle" aria-label="Aleatorio" aria-pressed="${S.shuffle}">${icon("shuffle")}</button>`}
+    ${minimal ? `<span class="ctl-spacer" aria-hidden="true"></span>`
+      : `<button class="ctl ${S.shuffle ? "active" : ""}" data-act="shuffle" aria-label="Aleatorio" aria-pressed="${S.shuffle}">${icon("shuffle")}</button><span class="ctl-spacer" aria-hidden="true"></span>`}
     <button class="ctl ctl-step" data-act="prev" aria-label="Canción anterior">${icon("prev")}</button>
     <button class="big" data-act="toggle" aria-label="${audio.paused ? "Reproducir" : "Pausar"}">${icon(audio.paused ? "play" : "pause")}</button>
     <button class="ctl ctl-step" data-act="next" aria-label="Canción siguiente">${icon("next")}</button>
@@ -5526,7 +5610,7 @@ function playerView() {
   } else {
     body = `<div class="player-layout">
       <div class="player-cover-col">
-        <div class="coverwrap"><div class="vinyl" aria-hidden="true"></div>${artImg(t, "cover")}</div>
+        <div class="coverwrap">${artImg(t, "cover")}</div>
       </div>
       <div class="player-main-col">
         ${heading}${seekHtml(dur)}${playerControlsHtml(false)}${lyricsBoxHtml(t, dur, false)}
@@ -5782,8 +5866,6 @@ function render(opts) {
   document.body.classList.toggle("has-bulk", !!S.bulkDownload);
   app.innerHTML = `
     <header class="topbar"><div class="logo">Music<span>P3</span></div>
-      <span class="sticker" aria-hidden="true">tu cinta · desde Telegram</span>
-      <span id="sync-pill" class="sync-slot">${syncPill()}</span>
       <span class="top-actions">
         <button class="iconbtn" data-act="global-search" aria-label="Buscar en tu biblioteca">${icon("search")}</button>
         <button class="btn small add-btn" data-act="add-open" aria-label="Añadir a MusicP3">${icon("plus")}<span>Añadir</span></button>
@@ -5794,7 +5876,7 @@ function render(opts) {
     <main id="main-view">${(views[S.view] || viewHome)()}</main>
     <div id="bulk-slot">${bulkDownloadHtml()}</div>
     <div id="mini-slot">${miniPlayer()}</div>
-    <nav class="nav" aria-label="Principal"><div class="nav-brand" aria-hidden="true"><strong>Music<span>P3</span></strong><small>tu cinta · desde Telegram</small></div>${navHtml}</nav>
+    <nav class="nav" aria-label="Principal"><div class="nav-brand" aria-hidden="true"><strong>Music<span>P3</span></strong></div>${navHtml}</nav>
     <div id="sheet-slot">${addSheetHtml()}</div>
     <div id="player-slot">${playerView()}</div><div id="menu-slot">${menuView()}</div>`;
   bind(); lyricEls = null; lyricGapEls = null;
@@ -6426,7 +6508,7 @@ document.addEventListener("click", async (ev) => {
     case "artwork-external": searchExternalArtworkAll(); break;
     case "relay-copy": {
       const code = L.relayWorkerCode();
-      try { await navigator.clipboard.writeText(code); toast("Código del relay v3 copiado. Pégalo en tu Worker de Cloudflare y pulsa Deploy."); }
+      try { await navigator.clipboard.writeText(code); toast("Código del relay v4 copiado. Pégalo en tu Worker de Cloudflare y pulsa Deploy."); }
       catch {
         const ta = document.createElement("textarea"); ta.value = code;
         document.body.appendChild(ta); ta.select();
@@ -6449,17 +6531,17 @@ document.addEventListener("click", async (ev) => {
       S.settings.relayDiscovery = checked.discovery;
           S.settings.relayCapabilities = checked.capabilities;
           S.settings.relayStatus = checked.discovery
-            ? "ok · Relay v3 probado: descargas, artistas Apple y Descubrir activos."
+            ? "ok · Relay v3/v4 probado: descargas, artistas Apple y Descubrir activos."
             : checked.metadata
-              ? "ok · Relay v2 probado: descargas y artistas Apple. Actualízalo a v3 para Descubrir completo."
-              : "ok · Relay v1 probado para descargas. Actualízalo a v3 para artistas Apple y Descubrir.";
+              ? "ok · Relay v2 probado: descargas y artistas Apple. Actualízalo a v4 para Descubrir completo."
+              : "ok · Relay v1 probado para descargas. Actualízalo a v4 para artistas Apple y Descubrir.";
           S.settings.relayCheckedAt = Date.now();
           await kvSet("settings", S.settings);
           toast(checked.discovery
-            ? "Relay v3 probado y guardado. Descubrir completo activo; buscando artistas Apple y pasando descargas opacas a legibles…"
+            ? "Relay v3/v4 probado y guardado. Descubrir completo activo; buscando artistas Apple y pasando descargas opacas a legibles…"
             : checked.metadata
-              ? "Relay v2 probado y guardado. Actualízalo a v3 para Descubrir completo; buscando artistas Apple y pasando descargas opacas a legibles…"
-              : "Relay v1 probado y guardado para descargas. Actualízalo a v3 para artistas Apple y Descubrir.");
+              ? "Relay v2 probado y guardado. Actualízalo a v4 para Descubrir completo; buscando artistas Apple y pasando descargas opacas a legibles…"
+              : "Relay v1 probado y guardado para descargas. Actualízalo a v4 para artistas Apple y Descubrir.");
           renderMainView();
           retryEmbeddedAfterRelay();
           migrateOpaqueToReadable("relay-guardado");
@@ -6467,10 +6549,10 @@ document.addEventListener("click", async (ev) => {
         } else {
           // «Solo probar» no guarda ni marca como probado el relay guardado.
           S.relayTestOnlyStatus = checked.discovery
-            ? "ok · Prueba correcta, pero no guardada: relay v3 correcto; pulsa «Probar y guardar relay» para usar esta dirección."
+            ? "ok · Prueba correcta, pero no guardada: relay v3/v4 correcto; pulsa «Probar y guardar relay» para usar esta dirección."
             : checked.metadata
               ? "ok · Prueba correcta, pero no guardada: relay v2 correcto, sin Descubrir completo; pulsa «Probar y guardar relay» para usar esta dirección."
-              : "ok · Prueba correcta, pero no guardada: relay v1 para descargas y sin artistas Apple. Actualiza a v3 y pulsa «Probar y guardar relay».";
+              : "ok · Prueba correcta, pero no guardada: relay v1 para descargas y sin artistas Apple. Actualiza a v4 y pulsa «Probar y guardar relay».";
           toast("Prueba OK, sin guardar. Pulsa «Probar y guardar relay» para activarla."); renderMainView();
         }
       } catch (e) {
@@ -7017,7 +7099,7 @@ async function searchExternalArtworkAll() {
     if (window.requestIdleCallback) requestIdleCallback(() => background(), { timeout: 1200 });
     else setTimeout(background, 0);
   } catch (e) {
-    $("#app").innerHTML = `<div class="wrap hero"><span class="sticker">tu cinta</span>
+    $("#app").innerHTML = `<div class="wrap hero">
       <h1>Algo falló al arrancar</h1><p>${esc(e.message)}</p>
       <p class="muted">Prueba a recargar. Tus datos siguen en este dispositivo.</p></div>`;
   }

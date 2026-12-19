@@ -1475,7 +1475,7 @@
       "&limit=10&output=jsonp" + (callback ? "&callback=" + encodeURIComponent(callback) : "");
   }
 
-  /* ---------- Artistas Apple Music vía relay propio v2/v3 ----------
+  /* ---------- Artistas Apple Music vía relay propio v2 o superior ----------
      El endpoint de metadatos nunca recibe el token: solo nombre y unas
      canciones/álbumes de la biblioteca para cruzar identidad y evitar
      homónimos. La respuesta se sanea antes de guardarla. */
@@ -1623,7 +1623,7 @@
     // EXACTAMENTE docs/worker.js (test de igualdad byte a byte).
     // String.raw + worker sin regex ni barras invertidas: copiar/pegar
     // en Cloudflare no puede perder escapes ni dar SyntaxError.
-    return String.raw`/* MusicP3 — relay propio v3 (Cloudflare Worker gratuito).
+    return String.raw`/* MusicP3 — relay propio v4 (Cloudflare Worker gratuito).
  *
  * Descargas: Telegram no deja leer los bytes del archivo desde el
  * navegador (CORS). Con TU worker, la descarga es legible, verificable por
@@ -1643,15 +1643,38 @@
  * personales ni registra peticiones. La caché de metadatos, si Cloudflare
  * la ofrece, solo guarda respuestas públicas de Apple/iTunes.
  *
+ * v4: las consultas a Apple/iTunes van en serie, con pausa, reintentos
+ * con backoff ante 403/429/5xx y caché antes que el límite de ritmo,
+ * para que comprobar novedades de muchos artistas no dispare bloqueos.
+ *
  * Actualización guiada: MusicP3 → Ajustes → Descargas fiables con tu relay.
  * O a mano: dash.cloudflare.com → Workers & Pages → tu worker → Edit code →
  * borra todo, pega este código, Deploy y prueba el relay en MusicP3.
  */
-const RELAY_VERSION = 3;
+const RELAY_VERSION = 4;
 const RELAY_CAPABILITIES = ["telegram-file", "range", "artist-metadata", "catalog-search", "link-metadata", "artist-releases"];
 const METADATA_RATE_LIMIT = 60;
 const METADATA_RATE_WINDOW_MS = 60000;
 const metadataRate = new Map();
+const upstreamInFlight = new Map();
+const upstreamJsonCache = new Map();
+let upstreamQueue = Promise.resolve();
+let lastUpstreamAt = 0;
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function scheduleUpstream(task) {
+  // Apple/iTunes corta con 403 si recibe una ráfaga. Todas las llamadas
+  // upstream de metadatos pasan por una sola cola con pausa mínima.
+  const run = upstreamQueue.then(async () => {
+    const wait = Math.max(0, 250 - (Date.now() - lastUpstreamAt));
+    if (wait) await sleepMs(wait);
+    try { return await task(); }
+    finally { lastUpstreamAt = Date.now(); }
+  });
+  upstreamQueue = run.catch(() => {});
+  return run;
+}
 
 function corsHeaders(extra) {
   const headers = {
@@ -1959,25 +1982,58 @@ async function fetchWithTimeout(url, init) {
   const allowed = ["itunes.apple.com", "music.apple.com", "open.spotify.com", "www.youtube.com"];
   if (target.protocol !== "https:" || !allowed.includes(target.hostname))
     throw new Error("Destino no permitido");
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9000);
-  try {
-    return await fetch(target.href, {
-      method: "GET",
-      headers: {
-        "Accept": "application/json, text/html;q=0.9",
-        "Accept-Language": "es-ES,es;q=0.9,en;q=0.5",
-        "User-Agent": "MusicP3 relay personal",
-      },
-      signal: controller.signal,
-      redirect: "follow",
-    });
-  } finally { clearTimeout(timer); }
+  const delays = [700, 1800];
+  let lastError = null;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    const response = await scheduleUpstream(async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      try {
+        return await fetch(target.href, {
+          method: "GET",
+          headers: {
+            "Accept": "application/json, text/html;q=0.9",
+            "Accept-Language": "es-ES,es;q=0.9,en;q=0.5",
+            "User-Agent": "MusicP3 relay personal",
+          },
+          signal: controller.signal,
+          redirect: "follow",
+        });
+      } finally { clearTimeout(timer); }
+    }).catch((error) => { lastError = error; return null; });
+    if (!response) {
+      if (attempt === delays.length) throw lastError || new Error("Sin respuesta");
+      await sleepMs(delays[attempt]);
+      continue;
+    }
+    const retryable = [403, 408, 425, 429, 500, 502, 503, 504].includes(response.status);
+    if (!retryable || attempt === delays.length) return response;
+    const retryAfter = Number(response.headers.get("Retry-After") || 0);
+    const wait = retryAfter > 0 ? Math.min(4000, retryAfter * 1000) : delays[attempt];
+    await sleepMs(wait);
+  }
+  throw lastError || new Error("Sin respuesta");
 }
 async function fetchJson(url) {
-  const response = await fetchWithTimeout(url);
-  if (!response.ok) throw new Error("Metadatos HTTP " + response.status);
-  return response.json();
+  const key = String(url);
+  const cached = upstreamJsonCache.get(key);
+  if (cached && Date.now() - cached.at < 600000) return cached.data;
+  if (upstreamInFlight.has(key)) return upstreamInFlight.get(key);
+  const task = (async () => {
+    const response = await fetchWithTimeout(url);
+    if (!response.ok) throw new Error("Metadatos HTTP " + response.status);
+    return response.json();
+  })();
+  upstreamInFlight.set(key, task);
+  try {
+    const data = await task;
+    upstreamJsonCache.set(key, { at: Date.now(), data: data });
+    if (upstreamJsonCache.size > 200) {
+      const oldest = upstreamJsonCache.keys().next().value;
+      upstreamJsonCache.delete(oldest);
+    }
+    return data;
+  } finally { upstreamInFlight.delete(key); }
 }
 function itunesSearchUrl(term, entity, country, limit) {
   const params = new URLSearchParams({
@@ -2102,10 +2158,6 @@ async function artistMetadata(request, url, ctx) {
   }
   if (!name || !tracks.length || !country)
     return jsonResponse({ ok: false, error: "name-tracks-country-required" }, 400);
-  if (!metadataRateAllowed(request)) {
-    return jsonResponse({ ok: false, error: "rate-limited" }, 429,
-      { "Retry-After": "60" });
-  }
   const canonical = new URL(url.origin + url.pathname);
   canonical.searchParams.set("name", name);
   canonical.searchParams.set("tracks", tracks.join("|"));
@@ -2116,6 +2168,10 @@ async function artistMetadata(request, url, ctx) {
   if (cache) {
     const hit = await cache.match(canonical.href).catch(() => null);
     if (hit) return hit;
+  }
+  if (!metadataRateAllowed(request)) {
+    return jsonResponse({ ok: false, error: "rate-limited" }, 429,
+      { "Retry-After": "60" });
   }
   let found;
   try {
@@ -2211,6 +2267,13 @@ async function cachedMetadata(request, url, ctx, producer, maxAge) {
     const hit = await cache.match(canonical.href).catch(() => null);
     if (hit) return hit;
   }
+  // La caché se mira antes que el límite: un acierto no consume ritmo ni
+  // puede fallar por 429 cuando Apple ya respondió antes.
+  if (!metadataRateAllowed(request)) {
+    const error = new Error("rate-limited");
+    error.status = 429;
+    throw error;
+  }
   const body = await producer();
   const response = jsonResponse(body, 200, {
     "Cache-Control": "public, max-age=" + (maxAge || 3600),
@@ -2231,8 +2294,6 @@ async function catalogMetadata(request, url, ctx) {
   const country = validCountry(url.searchParams.get("country") || "es");
   if (q.length < 2 || !country)
     return jsonResponse({ ok: false, error: "q-country-required" }, 400);
-  if (!metadataRateAllowed(request))
-    return jsonResponse({ ok: false, error: "rate-limited" }, 429, { "Retry-After": "60" });
   try {
     return await cachedMetadata(request, url, ctx, async () => {
       const data = await fetchJson(itunesSearchUrl(q,
@@ -2243,7 +2304,9 @@ async function catalogMetadata(request, url, ctx) {
     }, 21600);
   } catch (error) {
     return jsonResponse({ ok: false, error: "catalog-lookup-failed",
-      detail: cleanText(error && error.message, 160) }, 502);
+      detail: cleanText(error && error.message, 160) },
+      error && error.status === 429 ? 429 : 502,
+      error && error.status === 429 ? { "Retry-After": "60" } : {});
   }
 }
 function parsePlatformLinkWorker(value) {
@@ -2294,8 +2357,6 @@ async function linkMetadata(request, url, ctx) {
   if (extra) return jsonResponse({ ok: false, error: "parameter-not-allowed", parameter: extra }, 400);
   const parsed = parsePlatformLinkWorker(url.searchParams.get("url") || "");
   if (!parsed) return jsonResponse({ ok: false, error: "unsupported-link" }, 400);
-  if (!metadataRateAllowed(request))
-    return jsonResponse({ ok: false, error: "rate-limited" }, 429, { "Retry-After": "60" });
   try {
     return await cachedMetadata(request, url, ctx, async () => {
       let title = "", author = "", thumbnailUrl = "", album = "";
@@ -2337,7 +2398,9 @@ async function linkMetadata(request, url, ctx) {
     }, 86400);
   } catch (error) {
     return jsonResponse({ ok: false, error: "link-lookup-failed",
-      detail: cleanText(error && error.message, 160) }, 502);
+      detail: cleanText(error && error.message, 160) },
+      error && error.status === 429 ? 429 : 502,
+      error && error.status === 429 ? { "Retry-After": "60" } : {});
   }
 }
 async function releasesMetadata(request, url, ctx) {
@@ -2350,13 +2413,11 @@ async function releasesMetadata(request, url, ctx) {
   const country = validCountry(url.searchParams.get("country") || "es");
   if (!artist || !country || (wantedId && !isDigits(wantedId)))
     return jsonResponse({ ok: false, error: "artist-country-required" }, 400);
-  if (!metadataRateAllowed(request))
-    return jsonResponse({ ok: false, error: "rate-limited" }, 429, { "Retry-After": "60" });
   try {
     return await cachedMetadata(request, url, ctx, async () => {
       let artistId = wantedId;
       if (!artistId) {
-        const search = await fetchJson(itunesSearchUrl(artist, "musicArtist", country, 10));
+        const search = await fetchJson(itunesSearchUrl(artist, "musicArtist", country, 5));
         const hit = ((search && search.results) || []).find((row) =>
           row && row.artistId && normalizeText(row.artistName) === normalizeText(artist));
         artistId = hit ? String(hit.artistId) : "";
@@ -2370,10 +2431,12 @@ async function releasesMetadata(request, url, ctx) {
         .slice(0, 30);
       return { ok: true, source: "Apple Music", artist: artist,
         artistId: artistId, items: items };
-    }, 21600);
+    }, 86400);
   } catch (error) {
     return jsonResponse({ ok: false, error: "releases-lookup-failed",
-      detail: cleanText(error && error.message, 160) }, 502);
+      detail: cleanText(error && error.message, 160) },
+      error && error.status === 429 ? 429 : 502,
+      error && error.status === 429 ? { "Retry-After": "60" } : {});
   }
 }
 
@@ -2428,7 +2491,7 @@ export default {
       [...filePath].every((c) => isWord(c) || c === "." || c === "~" ||
         c === "%" || c === "/");
     if (!validRoute)
-      return new Response("MusicP3 relay v3: solo /file/bot… y metadatos públicos", {
+      return new Response("MusicP3 relay v4: solo /file/bot… y metadatos públicos", {
         status: 404, headers: cors });
     const headers = {};
     for (const h of ["Range", "If-Range"]) {

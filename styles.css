@@ -24,8 +24,6 @@ button:disabled{opacity:.45;cursor:default}
 h1,h2,h3{letter-spacing:-.02em;margin:0;overflow-wrap:anywhere}
 .ic{width:22px;height:22px;flex:0 0 auto;display:block}
 .wrap{width:100%;max-width:var(--content-max);margin:0 auto;padding:20px 16px 12px;min-width:0}
-.sticker{display:inline-block;background:var(--accent);color:var(--on-accent);font-weight:800;
-  padding:5px 12px;border-radius:999px;transform:rotate(-2deg);font-size:.85rem}
 .hero h1{font-size:clamp(2.4rem,9vw,4.2rem);line-height:1.02;margin:14px 0 8px}
 .hero p{color:var(--muted);font-size:1.05rem;line-height:1.55;max-width:36rem}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:18px;margin:16px 0;min-width:0}
@@ -153,12 +151,8 @@ ol.guide{line-height:1.65;padding-left:1.3rem} ol.guide li{margin:6px 0}
 .player-head-actions{display:flex;gap:2px}
 .player-layout{width:100%;max-width:560px;margin:0 auto}
 .coverwrap{position:relative;width:min(86vw,420px);margin:12px auto 4px}
-.player .vinyl{position:absolute;top:6%;right:-5%;width:88%;aspect-ratio:1;border-radius:50%;
-  background:repeating-radial-gradient(circle,#111 0 3px,#1d1d1d 3px 6px);
-  animation:spin 9s linear infinite;z-index:0}
-.player.paused .vinyl{animation-play-state:paused}
 @keyframes spin{to{transform:rotate(360deg)}}
-.player .art.cover{position:relative;z-index:1;width:88%;border-radius:18px;
+.player .art.cover{position:relative;width:100%;border-radius:18px;
   box-shadow:0 24px 60px rgba(0,0,0,.72)}
 .player .art.cover .art-ph{font-size:4.5rem}
 .player h2{text-align:center;font-size:clamp(1.35rem,5.5vw,1.7rem);margin-top:18px;line-height:1.2}
@@ -307,8 +301,7 @@ progress{width:100%;height:10px;accent-color:var(--accent)}
 }
 @media (prefers-reduced-motion:reduce){
   html{scroll-behavior:auto}
-  .player .vinyl{animation:none}
-  .tile{transition:none}
+    .tile{transition:none}
 }
 
 /* Arreglo v3: clases que sustituyen estilos inline (la CSP los bloqueaba) */
@@ -531,8 +524,7 @@ body.player-open .bulk-bar{bottom:calc(14px + env(safe-area-inset-bottom))}
 /* Arreglo 22: rediseño A, cinco pestañas */
 :root{--mini-h:60px}
 .top-actions{margin-left:auto;display:flex;align-items:center;gap:6px;flex:0 0 auto}
-.topbar .sticker{font-size:.72rem;padding:4px 9px;white-space:nowrap}
-.add-btn{min-height:44px;padding:8px 14px}
+.topbar .add-btn{min-height:44px;padding:8px 14px}
 .nav-group{flex:1 1 0;min-width:0;display:flex}
 .nav-group>button{flex:1;position:relative}
 .nav-sub{display:none}
@@ -571,7 +563,6 @@ body.player-open .bulk-bar{bottom:calc(14px + env(safe-area-inset-bottom))}
 .more-item span{flex:1;min-width:0}
 .more-item small{display:block;color:var(--muted);margin-top:2px;line-height:1.35}
 .more-item .more-go{flex:0 0 auto;color:var(--muted);font-size:1.35rem}
-.sticker-small{font-size:.72rem;padding:4px 9px}
 .new-list-card{border-left:5px solid var(--accent)}
 .sheet-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.68);z-index:60}
 .add-sheet{position:fixed;left:12px;right:12px;z-index:61;
@@ -586,7 +577,7 @@ body.player-open .bulk-bar{bottom:calc(14px + env(safe-area-inset-bottom))}
 .bulk-copy progress{height:5px}
 .catalog-cta{border-left:5px solid var(--accent)}
 @media (max-width:640px){
-  .topbar .sticker,.sync-slot{display:none}
+  .sync-slot{display:none}
   .add-btn span{display:inline}
   .subtabs button{font-size:.9rem}
 }
@@ -749,7 +740,7 @@ body.has-mini.has-bulk{padding-bottom:calc(var(--nav-h) + var(--mini-h) + 106px 
 
 /* Arreglo 25: reproductor sin pestañas + minimalismo con presencia.
    Negro puro, superficies suaves, menos bordes y acento configurable.
-   La pegatina/vinilo conservan la identidad «cinta casera». */
+   Identidad sobria sobre negro. */
 :root{
   --surface:#101010; --surface2:#191919; --surface3:#232323;
   --line:rgba(255,255,255,.09); --radius:20px;
@@ -964,4 +955,86 @@ input[type=url],select{
 }
 @media (prefers-reduced-motion:reduce){
   .lyrics-box .lyrics-scroll{scroll-behavior:auto}
+}
+
+
+/* Arreglo 26: controles centrados de verdad, portada sin disco,
+   Inicio limpio y novedades solo como carrusel disponible. */
+.player-layout,.player-queue-layout,.player-lyrics-layout{
+  max-width:680px;margin-left:auto;margin-right:auto;
+}
+.player-cover-col{display:flex;justify-content:center}
+.player-mode-normal .coverwrap{width:min(78vw,420px);margin:10px auto 4px}
+.player .art.cover{width:100%;margin:0 auto}
+.player .player-heading h2,.player .player-heading .artist{text-align:center}
+.player-artist-chip{margin-left:auto;margin-right:auto}
+/* Rejilla simétrica: el play es la columna central exacta y anterior/
+   siguiente quedan a la misma distancia. Aleatorio/repetición/cola no
+   desplazan el centro porque el hueco izquierdo compensa la cola. */
+.player .controls{
+  display:grid;align-items:center;justify-content:center;
+  grid-template-columns:52px 52px 52px 72px 52px 52px 52px;
+  column-gap:clamp(1px,1.4vw,7px);width:fit-content;max-width:100%;
+  margin-left:auto;margin-right:auto;
+}
+.player .controls-minimal{
+  grid-template-columns:52px 52px 72px 52px 52px;
+}
+.player .controls .ctl{width:100%;height:52px;min-width:0;flex:none;justify-self:center}
+.player .controls .ctl-spacer{width:100%;height:52px;min-width:0;display:block}
+.player .controls .big{width:72px;height:72px;min-width:72px;flex:none;justify-self:center}
+.player .controls .queue-toggle{margin-left:0}
+@media (max-width:560px){
+  .player .controls{grid-template-columns:42px 42px 46px 66px 46px 42px 42px}
+  .player .controls-minimal{grid-template-columns:42px 46px 66px 46px 42px}
+  .player .controls .ctl{width:100%;height:50px;min-width:0}
+  .player .controls .ctl-spacer{width:100%;height:50px;min-width:0}
+  .player .controls .big{width:68px;height:68px;min-width:68px}
+  .player-mode-normal .coverwrap{width:min(76vw,360px)}
+}
+@media (max-width:380px){
+  .player .controls{grid-template-columns:37px 37px 44px 62px 44px 37px 37px;column-gap:0}
+  .player .controls-minimal{grid-template-columns:37px 44px 62px 44px 37px}
+  .player .controls .ctl{width:100%;height:48px;min-width:0}
+  .player .controls .ctl-spacer{width:100%;height:48px;min-width:0}
+  .player .controls .big{width:62px;height:62px;min-width:62px}
+}
+/* Inicio: novedades disponibles en carrusel horizontal con botón +. */
+.home-releases-head{align-items:center}
+.home-releases-head .btn{margin-left:auto}
+.home-releases{gap:16px;padding-bottom:16px}
+.home-release{flex:0 0 156px;min-width:0;scroll-snap-align:start}
+.home-release-art{position:relative;width:156px;height:156px;border-radius:20px;
+  overflow:hidden;background:#171717;box-shadow:var(--shadow-lift)}
+.home-release-art img{width:100%;height:100%;object-fit:cover;display:block}
+.home-release-ph{position:absolute;inset:0;display:flex;align-items:center;
+  justify-content:center;color:var(--accent)}
+.home-release-ph .ic{width:44px;height:44px}
+.home-release-plus,.home-release-added{
+  position:absolute;right:10px;bottom:10px;width:44px;height:44px;min-width:44px;
+  border:0;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;
+  background:var(--accent);color:var(--on-accent);box-shadow:0 10px 24px rgba(0,0,0,.45);
+}
+.home-release-plus.active,.home-release-added{background:#242424;color:#fff}
+.home-release-plus .ic,.home-release-added .ic{width:22px;height:22px}
+.home-release .t{display:block;font-weight:850;letter-spacing:-.015em;margin-top:10px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.home-release .s{display:block;color:var(--muted);font-size:.88rem;margin-top:2px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:560px){
+  .home-release{flex-basis:140px}
+  .home-release-art{width:140px;height:140px}
+}
+@media (min-width:1024px){
+  .player .player-layout{display:block;max-width:680px;margin-top:18px}
+  .player-mode-normal .coverwrap{width:min(420px,100%);margin:10px auto 4px}
+  .player .player-heading h2,.player .player-heading .artist{text-align:center}
+  .lyrics-box{margin-left:auto;margin-right:auto}
+  .home-release{flex-basis:168px}
+  .home-release-art{width:168px;height:168px}
+}
+@media (max-height:620px) and (min-width:640px){
+  .player .player-layout{display:block;max-width:680px}
+  .player-mode-normal .coverwrap{width:min(300px,62vh);margin:8px auto 2px}
+  .player .player-heading h2,.player .player-heading .artist{text-align:center}
 }
