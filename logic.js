@@ -345,6 +345,31 @@
       autoCacheLimitMb: AUTO_CACHE_LIMITS_MB.includes(limit) ? limit : 500,
     };
   }
+  function sanitizeTelegramInlineBot(value) {
+    let raw = String(value || "").trim();
+    if (!raw) return "";
+    raw = raw.replace(/^https?:\/\/(?:t\.me|telegram\.me)\//i, "")
+      .replace(/^(?:t\.me|telegram\.me)\//i, "")
+      .replace(/^@+/, "").split(/[/?#\s]/)[0];
+    return /^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(raw) ? raw.toLowerCase() : "";
+  }
+  function telegramInlineQuery(bot, item) {
+    const cleanBot = sanitizeTelegramInlineBot(bot);
+    if (!cleanBot) return "";
+    const x = item || {};
+    const cleanText = (value) => String(value || "").replace(/\s+/g, " ").trim();
+    let artist = cleanText(x.artist);
+    if (/^(artista por confirmar|artista desconocido)$/i.test(artist)) artist = "";
+    const title = cleanText(x.title);
+    const search = [artist, title].filter(Boolean).join(" - ").slice(0, 220).trim();
+    return search ? "@" + cleanBot + " " + search : "";
+  }
+  function telegramInlinePlan(bot, item) {
+    const cleanBot = sanitizeTelegramInlineBot(bot);
+    const query = telegramInlineQuery(cleanBot, item);
+    return { configured: !!cleanBot && !!query, bot: cleanBot, query,
+      url: cleanBot ? "https://t.me/" + cleanBot : "", copyText: query };
+  }
   function selectAutoCacheEvictions(entries, limitBytes, incomingBytes, protectedIds) {
     const limit = Number(limitBytes) || 0;
     if (!limit) return [];
@@ -401,6 +426,7 @@
     Object.assign(settings, sanitizeAutoCacheSettings(rawSettings));
     settings.librarySort = sanitizeLibrarySort(rawSettings.librarySort);
     settings.lyricVariantByTrack = sanitizeLyricVariantChoices(rawSettings.lyricVariantByTrack);
+    settings.telegramInlineBot = sanitizeTelegramInlineBot(rawSettings.telegramInlineBot);
     const proxy = validProxyUrl(rawSettings.proxyUrl);
     if (proxy) settings.proxyUrl = proxy;
     const tracks = (state && state.tracks) || [];
@@ -602,6 +628,8 @@
       settings.librarySort = sanitizeLibrarySort(rawSettings.librarySort);
     if (rawSettings.lyricVariantByTrack != null)
       settings.lyricVariantByTrack = sanitizeLyricVariantChoices(rawSettings.lyricVariantByTrack);
+    if (Object.prototype.hasOwnProperty.call(rawSettings, "telegramInlineBot"))
+      settings.telegramInlineBot = sanitizeTelegramInlineBot(rawSettings.telegramInlineBot);
     const proxyUrl = validProxyUrl(rawSettings.proxyUrl);
     const token = typeof data.token === "string" &&
       /^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(data.token.trim()) ? data.token.trim() : null;
@@ -4314,6 +4342,7 @@ export default {
   const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, lyricTextProfile, splitLyricVariants, splitPlainLyricVariants, chooseLyricVariant, sanitizeLyricVariantChoices, compactLyricWindow, clampSeekTime, seekPreview, bufferedSeekEnd, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, pickDeezerArtist, deezerArtistAlbumsUrl, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
     advanceShuffle, previousShuffle, streamRetryDecision, opaquePlaybackErrorAction,
     imageFailureAction, AUTO_CACHE_LIMITS_MB, sanitizeAutoCacheSettings,
+    sanitizeTelegramInlineBot, telegramInlineQuery, telegramInlinePlan,
     selectAutoCacheEvictions, sanitizeImportedLyrics, mergeImportedData,
     METADATA_FIELDS, sanitizeManualFields, isMetadataProtected, metadataValue,
     applyMetadataPatch, editTrackMetadata, duplicateTrackGroups, libraryHealth,

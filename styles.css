@@ -1198,3 +1198,37 @@ input[type=url],select{
   [data-act="add-sync"].is-busy .ic,.dl-badge.downloading .ic{animation:none}
 }
 
+
+/* Arreglo 29: bot inline en Pendientes y temporizador como una fila más
+   del menú de tres puntitos, sin tarjeta separada. */
+.sleep-menu{margin:0;padding:0;border:0;border-radius:0;background:none}
+.menu .sheet button.item.sleep-toggle{gap:14px}
+.menu .sheet button.item.sleep-toggle .ic{color:var(--muted)}
+.menu .sheet button.item.sleep-toggle.active .ic{color:var(--accent)}
+.sleep-toggle .item-main{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
+.sleep-toggle .item-main small{color:var(--muted);font-size:.86rem}
+.sleep-toggle .sleep-chevron{display:flex;flex:0 0 auto;color:var(--muted);
+  transition:transform .18s ease}
+.sleep-toggle .sleep-chevron .ic{width:20px;height:20px}
+.sleep-menu.open .sleep-chevron{transform:rotate(180deg)}
+.sleep-panel{margin:0 0 4px 38px;border-left:1px solid var(--line);padding-left:8px}
+.sleep-option{display:flex;align-items:center;gap:10px;width:100%;min-height:48px;
+  text-align:left;background:none;border:0;border-bottom:1px solid var(--line);
+  color:var(--text);padding:10px 6px;font:inherit;font-size:1rem;cursor:pointer}
+.sleep-option:last-child{border-bottom:0}
+.sleep-option-check{display:flex;align-items:center;justify-content:center;
+  width:24px;height:24px;flex:0 0 24px;color:var(--accent)}
+.sleep-option-check .ic{width:20px;height:20px}
+.sleep-option-label{flex:1;min-width:0}
+.sleep-option.active{color:var(--accent);font-weight:800}
+.sleep-custom-row{display:flex;gap:8px;flex-wrap:wrap;margin:0;align-items:center;
+  min-height:56px;border-bottom:1px solid var(--line);padding:6px}
+.sleep-custom-row.active{color:var(--accent)}
+.sleep-custom-row label{margin:0;flex:1 1 120px}
+.sleep-custom-row input{width:100%;min-height:44px;padding:9px 10px;text-align:center}
+@media (hover:hover) and (pointer:fine){
+  .sleep-option:hover{background-color:rgba(255,255,255,.07)}
+}
+@media (prefers-reduced-motion:reduce){
+  .sleep-toggle .sleep-chevron{transition:none}
+}

@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.28.0";
-const SW_VERSION = "v29";
+const APP_VERSION = "1.29.0";
+const SW_VERSION = "v30";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -105,8 +105,8 @@ const blobDel = (k) => tx("blobs", "readwrite", (s) => s.delete(k));
 /* ---------- Estado ---------- */
 const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
-  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayDiscovery: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500, librarySort: "title", lyricVariantByTrack: {} }, view: "home", viewArg: null, viewSub: null, viewCat: null, query: "", libraryChip: "all",
-  queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0, sleepAtTrackEnd: false, bulkDownload: null, lastForegroundSyncAttempt: 0,
+  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayDiscovery: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500, librarySort: "title", lyricVariantByTrack: {}, telegramInlineBot: "" }, view: "home", viewArg: null, viewSub: null, viewCat: null, query: "", libraryChip: "all",
+  queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0, sleepAtTrackEnd: false, sleepMinutes: 0, inlineBotStatus: "", inlineBotDraft: null, bulkDownload: null, lastForegroundSyncAttempt: 0,
   downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
   lastDownloadDiagnostic: null, lastPlaybackDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null, artistPhotoStats: null,
@@ -3225,7 +3225,7 @@ async function step(dir) {
 }
 audio.addEventListener("ended", async () => {
   if (S.sleepAtTrackEnd) {
-    S.sleepAtTrackEnd = false; intendedPlaying = false; S.sessionPosition = 0;
+    S.sleepAtTrackEnd = false; S.sleepMinutes = 0; intendedPlaying = false; S.sessionPosition = 0;
     audio.pause(); toast("Temporizador: fin de la canción. Buenas noches.");
     saveSession(); updatePlaybackButtons(); if (playerOpen) renderPlayerSlot();
     return;
@@ -3251,7 +3251,7 @@ audio.addEventListener("error", () => {
 let sessionSaveTicks = 0;
 setInterval(() => {
   if (L.sleepTimerDecision({ until: S.sleepUntil }).due) {
-    S.sleepUntil = 0; intendedPlaying = false; audio.pause();
+    S.sleepUntil = 0; S.sleepMinutes = 0; intendedPlaying = false; audio.pause();
     toast("Temporizador: música apagada. Buenas noches.");
     updatePlaybackButtons(); if (playerOpen) renderPlayerSlot();
   }
@@ -3352,6 +3352,7 @@ let lyricFollow = true, lyricProgrammaticUntil = 0; // seguir la línea actual; 
 let seekScrubbing = false, seekPreviewAt = null, seekCommitTimer = null;
 let menuTrackId = null;
 let metadataEditId = null;
+let sleepMenuOpen = false;
 let navStack = [{ view: "home", sub: null, arg: null, cat: null, player: false, playerMode: "normal", menu: null, sheet: null, query: "", scroll: 0 }];
 let navIndex = 0;
 const routeNow = () => navStack[navIndex];
@@ -3365,7 +3366,7 @@ function syncRoute(route) {
   playerOpen = !!route.player;
   playerMode = playerOpen ? L.sanitizePlayerMode(route.playerMode) : "normal";
   menuTrackId = route.menu || null;
-  if (!menuTrackId) metadataEditId = null;
+  if (!menuTrackId) { metadataEditId = null; sleepMenuOpen = false; }
 }
 function writeHistory(replace) {
   try {
@@ -3447,6 +3448,7 @@ function goBack(fallbackPatch) {
 }
 function closeMenu() {
   metadataEditId = null;
+  sleepMenuOpen = false;
   if (!menuTrackId) return;
   if (navIndex > 0 && routeNow().menu) history.back();
   else replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
@@ -4181,7 +4183,9 @@ async function sendLocalTrackToTelegram(track, opts) {
 /* ---------- Paquete E: descubrir y conseguir canciones ----------
    Legalidad y privacidad: solo catálogo, portadas, enlaces y previews
    oficiales de unos 30 s. Nunca se descarga una canción completa de
-   Spotify/Apple/YouTube/Deezer ni se usan bots de terceros. Una pendiente
+   Spotify/Apple/YouTube/Deezer ni se integra ningún bot de terceros. Si la
+   persona configura su propio bot inline, MusicP3 solo copia la consulta y
+   abre Telegram; elegir el resultado y reenviarlo sigue siendo manual. Una pendiente
    se consigue cuando entra por tu canal o cuando subes tu archivo. El token
    de Telegram no viaja a ningún endpoint de metadatos. */
 const catalogRegistry = new Map();
@@ -4232,6 +4236,7 @@ function catalogCard(raw, opts) {
   const inLibrary = L.catalogInLibrary(item, S.tracks);
   const wished = (S.wishlist || []).some((x) => x.key === item.key);
   const localMatch = inLibrary && inLibrary.source === "local" ? inLibrary : null;
+  const inlinePlan = L.telegramInlinePlan(S.settings.telegramInlineBot, item);
   const isPreviewing = previewKey === item.key && !previewAudio.paused;
   const meta = [item.artist, item.album && item.album !== item.title ? item.album : "",
     item.duration ? L.formatTime(item.duration) : "", catalogDateLabel(item),
@@ -4254,13 +4259,18 @@ function catalogCard(raw, opts) {
           : !o.wishlist ? `<button class="btn small" data-act="catalog-wish" data-id="${esc(item.key)}">${icon("plus")}<span>Añadir a Pendientes</span></button>` : ""}
         ${(item.links || []).map((link) => `<a class="btn small secondary" href="${esc(link.url)}"
           target="_blank" rel="noopener noreferrer">Abrir en ${esc(link.label)}</a>`).join("")}
+        ${o.wishlist && !inLibrary ? `<button class="btn small" data-act="catalog-telegram" data-id="${esc(item.key)}"
+            aria-label="Preguntar a Telegram por ${esc(item.title)} de ${esc(item.artist)}">${icon("share")}<span>Preguntar a Telegram</span></button>` : ""}
         ${o.wishlist ? `<button class="btn small secondary" data-act="catalog-remove" data-id="${esc(item.key)}">${icon("trash")}<span>Quitar</span></button>
           ${localMatch ? `<button class="btn small" data-act="local-send-telegram" data-id="${esc(localMatch.id)}">${icon("share")}<span>Enviar archivo local a mi canal</span></button>`
             : `<label class="btn small secondary btn-label">${icon("plus")}<span>Buscar/subir mi archivo</span>
                 <input type="file" accept="${LOCAL_AUDIO_ACCEPT}" data-act-file="local-audio" multiple hidden></label>
               <button class="btn small secondary" data-act="sync">${icon("sync")}<span>Sincronizar canal</span></button>`}` : ""}
       </div>
-      ${o.wishlist && !localMatch ? `<p class="muted small catalog-note">Para enviarla a Telegram primero tiene que entrar el archivo: súbelo desde Archivos o reenvíalo a tu canal y sincroniza. MusicP3 no la descarga de la plataforma.</p>` : ""}
+      ${o.wishlist && !localMatch ? `<p class="muted small catalog-note">${inlinePlan.configured
+        ? "«Preguntar a Telegram» copia «" + esc(inlinePlan.query) + "» y abre @" + esc(inlinePlan.bot) +
+          ". Pega la consulta en tu canal o en Mensajes guardados, elige el resultado y reenvíalo a tu canal; después sincroniza aquí."
+        : "Configura tu @bot inline en Ajustes → Conexión para copiar la consulta y abrir Telegram desde aquí. MusicP3 no recomienda ningún bot ni descarga la canción."}</p>` : ""}
     </div>
   </article>`;
 }
@@ -4458,6 +4468,60 @@ async function addCatalogToWishlist(key) {
   toast(result.added ? "Añadida a Pendientes: «" + item.title + "» de " + item.artist + "."
     : "Ya estaba en Pendientes: «" + item.title + "».");
   renderMainView();
+}
+async function copyTextToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    document.body.appendChild(ta);
+    ta.select();
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch { copied = false; }
+    ta.remove();
+    return copied;
+  }
+}
+function openInlineBotSettings() {
+  navigate({ view: "more", sub: null, arg: "settings", cat: "conexion",
+    player: false, menu: null, sheet: null }, { scroll: 0 });
+  setTimeout(() => {
+    const input = $("#inline-bot-input");
+    if (input) { input.focus(); if (input.select) input.select(); }
+  }, 80);
+}
+async function askTelegramInline(key, deps) {
+  const d = deps || {};
+  const item = (S.wishlist || []).find((x) => x.key === key) ||
+    catalogRegistry.get(key) ||
+    (S.discover.results || []).find((x) => x.key === key) ||
+    (S.releaseCache || []).find((x) => x.key === key);
+  if (!item) {
+    toast("Esa pendiente ya no está; vuelve a abrir Pendientes.");
+    return { state: "missing" };
+  }
+  const plan = L.telegramInlinePlan(S.settings.telegramInlineBot, item);
+  if (!plan.configured) {
+    toast("Escribe primero tu @bot inline en Ajustes → Conexión.");
+    (d.navigateSettings || openInlineBotSettings)();
+    return { state: "unconfigured", ...plan };
+  }
+  // Telegram no permite preescribir una consulta inline que la dispare: su
+  // enlace oficial con texto antepone un espacio si empieza por @. Por eso
+  // se abre el bot elegido y la consulta viaja copiada para pegarla en un
+  // chat. Abrir antes de copiar evita que iOS bloquee la ventana.
+  const openFn = d.openFn || ((url) => window.open(url, "_blank", "noopener,noreferrer"));
+  const opened = openFn(plan.url);
+  const copied = await (d.copyFn || copyTextToClipboard)(plan.query).catch(() => false);
+  const message = copied
+    ? "Consulta copiada: " + plan.query + ". Pégala en tu canal o en Mensajes guardados, elige el resultado y reenvíalo a tu canal; después sincroniza."
+    : "No se pudo copiar. En Telegram escribe: " + plan.query;
+  (d.toastFn || toast)(message);
+  if (!opened && !d.openFn) location.href = plan.url;
+  return { state: copied ? "copied" : "copy-failed", ...plan, opened: !!opened };
 }
 async function addCatalogLink() {
   const input = $("#catalog-link");
@@ -5193,6 +5257,23 @@ function settingsCards() {
       ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa «Sincronizar ahora» otra vez para seguir.</p>` : ""}
     </div>
 `,
+    inlineBot: `    <div class="card" id="inline-bot-card"><h2>Preguntar a Telegram desde Pendientes</h2>
+      <p class="muted small">Escribe el <strong>@usuario</strong> del bot inline que tú quieras usar. MusicP3 no recomienda ninguno, no lo integra y no descarga canciones: en Pendientes solo copiará la consulta <code>@bot artista - canción</code> y abrirá ese bot en Telegram. Tú pegas la consulta en tu canal o en Mensajes guardados, eliges el resultado y lo reenvías a tu canal; al sincronizar, la pendiente saldrá sola.</p>
+      <label for="inline-bot-input">@usuario del bot inline</label>
+      <input type="text" id="inline-bot-input" autocomplete="off" autocapitalize="none" spellcheck="false"
+        placeholder="@usuario_del_bot" value="${esc(S.inlineBotDraft != null ? S.inlineBotDraft :
+          (L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot) ?
+            "@" + L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot) : ""))}">
+      <div class="row row-mt"><button class="btn" data-act="inline-bot-save">Guardar bot inline</button>
+      <button class="btn secondary" data-act="inline-bot-clear" ${L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot) ? "" : "disabled"}>Quitar</button></div>
+      <p class="muted small" id="inline-bot-status" aria-live="polite">${esc(S.inlineBotStatus ||
+        (L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot)
+          ? "Guardado: @" + L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot) +
+            ". Se guarda solo en este dispositivo y viaja saneado en tu copia, sin token."
+          : "Sin configurar. Déjalo vacío si no quieres usar ningún bot inline."))}</p>
+      <p class="muted small">Telegram no deja preescribir una consulta inline que la dispare, así que la consulta se copia para pegarla. El bot que elijas verá esa consulta cuando la pegues en Telegram.</p>
+    </div>
+`,
     relay: `    <div class="card"><h2>Tu relay propio: descargas y artistas (gratis)</h2>
       <p class="muted small"><strong>Honesto:</strong> sin relay, la caché opaca de Safari puede verificar la duración y aun así no servir la canción sin conexión: no es fiable. El camino fiable es tu propio Cloudflare Worker gratuito: descarga legible verificada por bytes, portada incrustada real y, con el relay <strong>v2 o superior</strong>, género, biografía y foto oficial de Apple Music; con <strong>v3/v4</strong>, además, catálogo Apple, enlaces y novedades; v4 además espacia y reintenta Apple para evitar bloqueos 403/502. Tu token solo va a Telegram y a tu worker en la ruta de archivos; el endpoint de artistas <strong>no recibe token</strong>, solo nombre y canciones para cruzar identidad. Nunca uses el relay de otra persona.</p>
       <p class="muted small">${L.validProxyUrl(S.settings.proxyUrl)
@@ -5221,7 +5302,7 @@ function settingsCards() {
         "Sin relay: descarga opaca de Safari, intento no fiable; artistas con foto Deezer."))}</p></div>
 `,
     discover: `    <div class="card"><h2>Descubrir y conseguir canciones</h2>
-      <p class="muted small">Busca en Deezer y Apple Music, escucha previews oficiales de 30 segundos, pega enlaces de Spotify, YouTube o Apple Music y guarda Pendientes. Al sincronizar o subir tu archivo coincidente, la pendiente se enlaza sola. No se descarga música completa de plataformas ni se usan bots de terceros.</p>
+      <p class="muted small">Busca en Deezer y Apple Music, escucha previews oficiales de 30 segundos, pega enlaces de Spotify, YouTube o Apple Music y guarda Pendientes. Al sincronizar o subir tu archivo coincidente, la pendiente se enlaza sola. No se descarga música completa de plataformas ni se integra ningún bot de terceros; tu bot inline opcional solo recibe la consulta que tú pegues en Telegram.</p>
       <p class="muted small">${S.wishlist.length} pendiente(s) · ${S.releaseCache.length} novedad(es) guardada(s) · última comprobación ${S.lastReleaseCheck ? new Date(S.lastReleaseCheck).toLocaleString("es-ES") : "todavía no"}.</p>
       <div class="row"><button class="btn" data-act="nav" data-id="discover">Abrir Descubrir</button>
       <button class="btn secondary" data-act="releases-check" ${releasesChecking ? "disabled" : ""}>${releasesChecking ? "Comprobando…" : "Comprobar novedades"}</button></div>
@@ -5311,7 +5392,7 @@ function settingsCards() {
 }
 
 const SETTINGS_CATEGORIES = [
-  ["conexion", "Conexión", "Bot de Telegram, sincronización y relay propio"],
+  ["conexion", "Conexión", "Bot de Telegram, bot inline de Pendientes y relay propio"],
   ["biblioteca", "Biblioteca", "Salud, reparación, portadas, artistas y letras"],
   ["descargas", "Descargas y almacenamiento", "Caché automática, límite y espacio"],
   ["apariencia", "Apariencia", "Color de detalles sobre fondo negro"],
@@ -5320,7 +5401,7 @@ const SETTINGS_CATEGORIES = [
 ];
 function settingsCategoryCards(cat, cards) {
   return {
-    conexion: cards.bot + cards.relay,
+    conexion: cards.bot + cards.inlineBot + cards.relay,
     biblioteca: cards.health + cards.artwork,
     descargas: cards.downloads,
     apariencia: cards.appearance,
@@ -5525,22 +5606,34 @@ function sleepTimerMenuHtml(t) {
   const cur = current();
   if (!playerOpen || !cur || tid(cur) !== tid(t)) return "";
   const active = sleepTimerActive();
-  return `<section class="sleep-menu" aria-label="Temporizador de apagado">
-    <div class="sleep-menu-head">${icon("clock")}<span><strong>Temporizador</strong>
-      <small>${active ? "Activo: " + esc(sleepTimerLabel()) : "Apaga la música cuando quieras"}</small></span>
-      ${active ? '<span class="sleep-active-badge">Activo</span>' : ""}</div>
-    <div class="sleep-options">
-      ${[15, 30, 60].map((m) => `<button class="btn small secondary" data-act="sleep" data-id="${m}">${m} min</button>`).join("")}
-      <button class="btn small ${S.sleepAtTrackEnd ? "" : "secondary"}" data-act="sleep-end"
-        aria-pressed="${S.sleepAtTrackEnd}">Al terminar esta canción</button>
-    </div>
-    <div class="sleep-custom-row">
-      <label for="sleep-custom"><span class="sr-only">Minutos personalizados</span>
-        <input type="number" id="sleep-custom" min="1" max="720" step="1" inputmode="numeric" placeholder="Minutos"></label>
-      <button class="btn small secondary" data-act="sleep-custom">Activar</button>
-      ${active ? `<button class="btn small" data-act="sleep" data-id="0">Cancelar (${esc(sleepTimerLabel())})</button>` : ""}
-    </div>
-  </section>`;
+  const selectedMinutes = active && !S.sleepAtTrackEnd ? Number(S.sleepMinutes || 0) : 0;
+  const customSelected = selectedMinutes > 0 && ![15, 30, 60].includes(selectedMinutes);
+  const option = (act, id, label, selected) =>
+    `<button class="sleep-option ${selected ? "active" : ""}" data-act="${act}" data-id="${esc(id)}"
+      aria-pressed="${!!selected}"><span class="sleep-option-check" aria-hidden="true">${selected ? icon("check") : ""}</span>
+      <span class="sleep-option-label">${label}</span>
+      ${selected ? '<span class="sleep-active-badge">Activo</span>' : ""}</button>`;
+  return `<div class="sleep-menu ${sleepMenuOpen ? "open" : ""}">
+    <button class="item sleep-toggle ${active ? "active" : ""}" data-act="sleep-toggle" data-id="${esc(t.id)}"
+      aria-expanded="${sleepMenuOpen}" aria-controls="sleep-panel">
+      ${icon("clock")}<span class="item-main"><span>Temporizador</span>
+      <small>${active ? "Activo · " + esc(sleepTimerLabel()) : "Apaga la música cuando quieras"}</small></span>
+      ${active ? '<span class="sleep-active-badge">Activo</span>' : ""}
+      <span class="sleep-chevron" aria-hidden="true">${icon("chevronDown")}</span></button>
+    ${sleepMenuOpen ? `<div class="sleep-panel" id="sleep-panel" role="group" aria-label="Opciones del temporizador">
+      ${[15, 30, 60].map((m) => option("sleep", m, m + " minutos", selectedMinutes === m)).join("")}
+      ${option("sleep-end", t.id, "Al terminar esta canción", S.sleepAtTrackEnd)}
+      <div class="sleep-custom-row ${customSelected ? "active" : ""}">
+        <span class="sleep-option-check" aria-hidden="true">${customSelected ? icon("check") : ""}</span>
+        <label for="sleep-custom"><span class="sr-only">Minutos personalizados</span>
+          <input type="number" id="sleep-custom" min="1" max="720" step="1" inputmode="numeric"
+            placeholder="Minutos" value="${customSelected ? selectedMinutes : ""}"></label>
+        <button class="btn small secondary" data-act="sleep-custom">Activar</button>
+        ${customSelected ? '<span class="sleep-active-badge">Activo</span>' : ""}
+      </div>
+      ${active ? option("sleep", 0, "Cancelar temporizador", false) : ""}
+    </div>` : ""}
+  </div>`;
 }
 function lyricVariantSelectorHtml() {
   if (!lyricVariants || lyricVariants.length < 2) return "";
@@ -6236,7 +6329,11 @@ async function importBackup(file) {
         merged.settings.librarySort || S.settings.librarySort),
       lyricVariantByTrack: L.sanitizeLyricVariantChoices({
         ...(S.settings.lyricVariantByTrack || {}),
-        ...(merged.settings.lyricVariantByTrack || {}) }) };
+        ...(merged.settings.lyricVariantByTrack || {}) }),
+      telegramInlineBot: L.sanitizeTelegramInlineBot(
+        merged.settings.telegramInlineBot != null
+          ? merged.settings.telegramInlineBot : S.settings.telegramInlineBot) };
+    S.inlineBotDraft = null; S.inlineBotStatus = "";
     if (includeProxy && data.settings.proxyUrl) {
       S.settings.proxyUrl = data.settings.proxyUrl;
       S.settings.relayStatus = "Relay importado: pulsa «Probar y guardar relay» para comprobarlo antes de descargar.";
@@ -6416,6 +6513,17 @@ function bind(root) {
       if (cur) await enforceAutoCacheLimit(cur).catch(() => {});
       toast("Límite de caché automática guardado.");
       renderMainView();
+    });
+  }
+  const inlineBotInput = find("#inline-bot-input");
+  if (inlineBotInput && !inlineBotInput.dataset.boundInlineBot) {
+    inlineBotInput.dataset.boundInlineBot = "1";
+    inlineBotInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        const save = document.querySelector('[data-act="inline-bot-save"]');
+        if (save) save.click();
+      }
     });
   }
   const catalogQuery = find("#catalog-query");
@@ -6615,6 +6723,36 @@ document.addEventListener("click", async (ev) => {
       toast("Pendiente quitada.");
       renderMainView(); break;
     case "catalog-preview": toggleCatalogPreview(id); break;
+    case "catalog-telegram": askTelegramInline(id); break;
+    case "inline-bot-save": {
+      const input = $("#inline-bot-input");
+      const raw = ((input && input.value) || "").trim();
+      const bot = L.sanitizeTelegramInlineBot(raw);
+      if (raw && !bot) {
+        S.inlineBotDraft = raw;
+        S.inlineBotStatus = "Ese @usuario no es válido. Usa solo letras, números y guiones bajos, de 5 a 32 caracteres y empezando por una letra; también vale pegar su enlace t.me.";
+        toast("Revisa el @usuario del bot inline.");
+        renderMainView();
+        setTimeout(() => { const f = $("#inline-bot-input"); if (f) f.focus(); }, 40);
+        break;
+      }
+      S.settings.telegramInlineBot = bot;
+      S.inlineBotDraft = null;
+      S.inlineBotStatus = bot
+        ? "Guardado: @" + bot + ". En Pendientes, «Preguntar a Telegram» copiará la consulta y abrirá ese bot."
+        : "Bot inline quitado. Pendientes te llevará aquí si quieres configurar uno.";
+      await kvSet("settings", S.settings);
+      toast(bot ? "Bot inline guardado: @" + bot + "." : "Bot inline quitado.");
+      renderMainView();
+      break; }
+    case "inline-bot-clear":
+      S.settings.telegramInlineBot = "";
+      S.inlineBotDraft = null;
+      S.inlineBotStatus = "Bot inline quitado. Pendientes te llevará aquí si quieres configurar uno.";
+      await kvSet("settings", S.settings);
+      toast("Bot inline quitado.");
+      renderMainView();
+      break;
     case "releases-check": checkArtistReleases(true); break;
     case "repair-all": repairAllLibrary(); break;
     case "repair-cancel":
@@ -6767,14 +6905,25 @@ document.addEventListener("click", async (ev) => {
     case "prev": step(-1); break;
     case "shuffle": S.shuffle = !S.shuffle; resetShuffleState([]); saveSession(); updateShuffleRepeatDom(); break;
     case "repeat": S.repeat = S.repeat === "off" ? "all" : S.repeat === "all" ? "one" : "off"; saveSession(); updateShuffleRepeatDom(); break;
+    case "sleep-toggle":
+      sleepMenuOpen = !sleepMenuOpen;
+      renderMenuSlot();
+      setTimeout(() => {
+        const toggle = document.querySelector('[data-act="sleep-toggle"]');
+        if (toggle) toggle.focus({ preventScroll: true });
+      }, 0);
+      break;
     case "sleep": {
       const m = L.sanitizeSleepMinutes(id);
       S.sleepUntil = m ? Date.now() + m * 60000 : 0;
-      if (!m || m) S.sleepAtTrackEnd = false;
+      S.sleepMinutes = m || 0;
+      S.sleepAtTrackEnd = false;
+      sleepMenuOpen = false;
       toast(m ? `La música se apaga en ${m} minutos.` : "Temporizador cancelado.");
       if (playerOpen) renderPlayerSlot(); if (menuTrackId) renderMenuSlot(); break; }
     case "sleep-end":
-      S.sleepAtTrackEnd = true; S.sleepUntil = 0;
+      S.sleepAtTrackEnd = true; S.sleepUntil = 0; S.sleepMinutes = 0;
+      sleepMenuOpen = false;
       toast("La música se apagará al terminar esta canción.");
       if (playerOpen) renderPlayerSlot(); if (menuTrackId) renderMenuSlot(); break;
     case "sleep-custom": {
@@ -6782,6 +6931,7 @@ document.addEventListener("click", async (ev) => {
       const m = L.sanitizeSleepMinutes(input && input.value);
       if (!m) { toast("Escribe entre 1 y 720 minutos."); break; }
       S.sleepUntil = Date.now() + m * 60000; S.sleepAtTrackEnd = false;
+      S.sleepMinutes = m; sleepMenuOpen = false;
       toast(`La música se apaga en ${m} minutos.`);
       if (playerOpen) renderPlayerSlot(); if (menuTrackId) renderMenuSlot(); break; }
     case "bulk-download-cancel":
@@ -7169,7 +7319,8 @@ async function searchExternalArtworkAll() {
     S.settings = { ...S.settings, ...(settings || {}),
       ...L.sanitizeAutoCacheSettings(settings || {}),
       librarySort: L.sanitizeLibrarySort(settings && settings.librarySort),
-      lyricVariantByTrack: L.sanitizeLyricVariantChoices(settings && settings.lyricVariantByTrack) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null; S.lastPlaybackDiagnostic = playbackDiagnostic || null;
+      lyricVariantByTrack: L.sanitizeLyricVariantChoices(settings && settings.lyricVariantByTrack),
+      telegramInlineBot: L.sanitizeTelegramInlineBot(settings && settings.telegramInlineBot) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null; S.lastPlaybackDiagnostic = playbackDiagnostic || null;
     const [tracks, playlists, artists] = await Promise.all([
       allOf("tracks"), allOf("playlists"), allOf("artists")]);
     S.tracks = tracks.map((t) => ({ ...t, id: tid(t) }));
