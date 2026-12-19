@@ -400,6 +400,7 @@
       settings.accent = String(rawSettings.accent).toLowerCase();
     Object.assign(settings, sanitizeAutoCacheSettings(rawSettings));
     settings.librarySort = sanitizeLibrarySort(rawSettings.librarySort);
+    settings.lyricVariantByTrack = sanitizeLyricVariantChoices(rawSettings.lyricVariantByTrack);
     const proxy = validProxyUrl(rawSettings.proxyUrl);
     if (proxy) settings.proxyUrl = proxy;
     const tracks = (state && state.tracks) || [];
@@ -599,6 +600,8 @@
       Object.assign(settings, sanitizeAutoCacheSettings(rawSettings));
     if (rawSettings.librarySort != null)
       settings.librarySort = sanitizeLibrarySort(rawSettings.librarySort);
+    if (rawSettings.lyricVariantByTrack != null)
+      settings.lyricVariantByTrack = sanitizeLyricVariantChoices(rawSettings.lyricVariantByTrack);
     const proxyUrl = validProxyUrl(rawSettings.proxyUrl);
     const token = typeof data.token === "string" &&
       /^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(data.token.trim()) ? data.token.trim() : null;
@@ -2434,6 +2437,407 @@ export default {
       return u.origin;
     } catch { return null; }
   }
+
+  /* Letras multilingües de LRCLIB: a veces la misma marca trae original y
+     traducción/romanización, o vienen alternas/bloques. Se separan solo con
+     evidencia clara; si no, se devuelve una única variante intacta. La
+     nativa/original manda por defecto. */
+  const LYRIC_SCRIPT_LABELS = {
+    ko: "Coreano", ja: "Japonés", zh: "Chino", cy: "Cirílico", ar: "Árabe",
+    he: "Hebreo", el: "Griego", th: "Tailandés", hi: "Hindi",
+    es: "Español", en: "Inglés", pt: "Portugués", fr: "Francés",
+    de: "Alemán", it: "Italiano", latin: "Latino",
+  };
+  const LYRIC_STOPWORDS = {
+    es: "de la el en y que los del se las por un una para con no su al lo como mas pero sus le ya o este si porque esta entre cuando muy sin sobre tambien me hasta hay donde quien desde todo nos durante ni contra otros ese eso ante ellos esto mi antes algunos que unos yo otro otras otra el tanto esa estos mucho nada cual poco ella estar estas algunas algo nosotros mis tu te ti tus ellas quiero puedo vivir amor corazon noche dia siempre nunca contigo sin ti",
+    en: "the be to of and a in that it was for on are as with his they i at this have from or one had by but not what all were we when your can said there use an each which she do how their if will up other about out many then them these so some her would make like him into time has look two more write go see number no way could people my than first been call who oil its now find long down day did get come made may part you me our love night heart without live",
+    pt: "de a o que e do da em um para com nao uma os no se na por mais as dos como mas foi ao ele das tem a seu sua ou ser quando muito ha nos ja esta eu tambem so pelo pela ate isso ela entre era depois sem mesmo aos ter seus quem nas me esse eles estao voce tinha foram essa num nem suas meu as minha numa pelos elas havia seja qual sera nos tenho lhe deles essas esses pelas este fosse dele tu te voces vos lhes meus minhas teu tua teus tuas nosso nossa nossos nossas dela delas esta estes estas aquele aquela aqueles aquelas isto aquilo",
+    fr: "de la le les des du un une et est dans que qui pour pas sur plus par au aux ce il ne se son sa ses avec mais nous vous ils elles je tu mon ma mes ton ta tes notre nos votre vos leur leurs suis es sommes etes sont ai as a avons avez ont etre avoir faire comme tout tous toute toutes meme aussi tres peu trop bien mal toujours jamais amour coeur nuit jour",
+    de: "der die das und ist ein eine einen einem einer eines den dem des in im am vom zum zur bei mit sich auf fur ist im ein eine als auch es an werden aus er hat dass sie nach wird bei einer um am sind noch wie einem uber einen so zum haben nur oder aber vor sich bis mehr durch man sein war sei ich du wir ihr mein meine dein deine unser euer liebe herz nacht tag immer nie ohne dich",
+    it: "di che e la per un in con del sono le i dei a da lo gli si piu anche ma io tu lui lei noi voi loro mio mia tuoi tua nostro vostra loro questo questa questi queste quello quella quelli quelle essere avere fare come tutto tutti tutta tutte stesso anche molto poco troppo bene male sempre mai amore cuore notte giorno senza te",
+  };
+  function lyricScriptCounts(text) {
+    const s = String(text || "");
+    const count = (re) => (s.match(re) || []).length;
+    return {
+      ko: count(/[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/g),
+      ja: count(/[\u3040-\u30FF\u31F0-\u31FF]/g),
+      zh: count(/[\u4E00-\u9FFF]/g),
+      cy: count(/[\u0400-\u04FF]/g), ar: count(/[\u0600-\u06FF]/g),
+      he: count(/[\u0590-\u05FF]/g), el: count(/[\u0370-\u03FF]/g),
+      th: count(/[\u0E00-\u0E7F]/g), hi: count(/[\u0900-\u097F]/g),
+      latin: count(/[A-Za-zÀ-ÖØ-öø-ÿ]/g),
+    };
+  }
+  function lyricTextProfile(text) {
+    const raw = String(text || "").trim();
+    const counts = lyricScriptCounts(raw);
+    const nonLatin = ["ko", "ja", "zh", "cy", "ar", "he", "el", "th", "hi"]
+      .map((k) => [k, counts[k]]).sort((a, b) => b[1] - a[1])[0];
+    // Kana manda sobre kanji: una línea japonesa mezcla ambos.
+    if (counts.ja >= 1 && counts.ja + counts.zh >= Math.max(2, counts.latin * 0.35))
+      return { key: "ja", script: "ja", language: "ja", label: LYRIC_SCRIPT_LABELS.ja, confidence: 1 };
+    if (nonLatin[1] >= 2 && nonLatin[1] >= counts.latin * 0.35)
+      return { key: nonLatin[0], script: nonLatin[0], language: nonLatin[0],
+        label: LYRIC_SCRIPT_LABELS[nonLatin[0]], confidence: 1 };
+    if (!counts.latin)
+      return { key: "unknown", script: "unknown", language: "", label: "Original", confidence: 0 };
+    const tokens = normalize(raw).split(/[^a-z]+/).filter(Boolean);
+    const scores = {};
+    for (const [lang, words] of Object.entries(LYRIC_STOPWORDS)) {
+      const set = new Set(words.split(/\s+/));
+      scores[lang] = tokens.reduce((n, t) => n + (set.has(t) ? 2 : 0), 0);
+    }
+    if (/\b(te amo|a ti|sin ti|contigo|quiero|corazon)\b/.test(normalize(raw))) scores.es += 3;
+    if (/\b(i love you|without you|my heart|tonight)\b/.test(normalize(raw))) scores.en += 3;
+    if (/[ñ¡¿]/i.test(raw)) scores.es += 4;
+    if (/[ãõ]/i.test(raw)) scores.pt += 4;
+    if (/[ßäöü]/i.test(raw)) scores.de += 3;
+    if (/[àâçéèêëîïôùûÿœæ]/i.test(raw)) scores.fr += 2;
+    const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+    const [lang, score] = ranked[0] || ["", 0];
+    const second = ranked[1] ? ranked[1][1] : 0;
+    if (score >= 2 && score > second)
+      return { key: "latin-" + lang, script: "latin", language: lang,
+        label: LYRIC_SCRIPT_LABELS[lang], confidence: Math.min(1, score / 6) };
+    return { key: "latin-unknown", script: "latin", language: "",
+      label: "Latino", confidence: 0 };
+  }
+  function lyricHeadingInfo(text) {
+    const raw = String(text || "").trim();
+    if (raw.length > 48) return null;
+    const clean = raw.replace(/^[\[\(\{<]+|[\]\)\}>:：]+$/g, "").trim();
+    const n = normalize(clean);
+    if (!n) return null;
+    const bracketed = /^[\[\(\{<].*[\]\)\}>]$/.test(raw) || /[:：]$/.test(raw);
+    const names = [
+      ["romanization", "Romanización", "romanization", /romaniz|romaji|romaja|transliter/],
+      ["translation", "Traducción", "translation", /traduccion|translation|translated|traducido/],
+      ["original", "Original", "original", /original|native|nativa|letra original/],
+      ["latin-es", "Español", "translation", /^(espanol|spanish|castellano)$/],
+      ["latin-en", "Inglés", "translation", /^(ingles|english)$/],
+      ["ko", "Coreano", "language", /^(coreano|korean|한국어)$/],
+      ["ja", "Japonés", "language", /^(japones|japanese|日本語)$/],
+      ["zh", "Chino", "language", /^(chino|chinese|中文)$/],
+      ["latin-pt", "Portugués", "translation", /^(portugues|portuguese)$/],
+      ["latin-fr", "Francés", "translation", /^(frances|french)$/],
+      ["latin-de", "Alemán", "translation", /^(aleman|german)$/],
+      ["latin-it", "Italiano", "translation", /^(italiano|italian)$/],
+    ];
+    for (const [key, label, kind, re] of names) {
+      if (re.test(n) && (bracketed || n.length <= 24))
+        return { key, label, kind };
+    }
+    return null;
+  }
+  function expandInlineLyricLine(line, index) {
+    const text = String((line && line.text) || "").trim();
+    let parts = null;
+    const slash = text.split(/\s+(?:\/|\|)\s+/).map((x) => x.trim()).filter(Boolean);
+    if (slash.length >= 2 && slash.length <= 3) parts = slash;
+    if (!parts) {
+      const m = text.match(/^(.{2,}?)\s*[\(\[]([^\(\)\[\]]{2,})[\)\]]\s*$/);
+      if (m) parts = [m[1].trim(), m[2].trim()];
+    }
+    if (!parts) return [{ ...line, text, _index: index }];
+    const profiles = parts.map(lyricTextProfile);
+    if (new Set(profiles.map((p) => p.key)).size < 2)
+      return [{ ...line, text, _index: index }];
+    return parts.map((part, i) => ({ ...line, text: part, words: [],
+      _index: index + i / 10, _profile: profiles[i] }));
+  }
+  function prepareLyricEntries(lines) {
+    const entries = [];
+    let explicit = null;
+    (lines || []).forEach((line, index) => {
+      const heading = lyricHeadingInfo(line && line.text);
+      if (heading) { explicit = heading; return; }
+      for (const entry of expandInlineLyricLine(line || {}, index)) {
+        entry._explicit = explicit;
+        entry._profile = entry._profile || lyricTextProfile(entry.text);
+        entries.push(entry);
+      }
+    });
+    return entries;
+  }
+  function cleanLyricEntry(entry) {
+    const { _index, _profile, _explicit, ...line } = entry || {};
+    return { ...line, text: String(line.text || "").trim() };
+  }
+  function finalizeLyricVariants(groups, sourceLines, opts) {
+    const options = opts || {};
+    const merged = new Map();
+    for (const group of groups || []) {
+      if (!group || !group.entries || !group.entries.length) continue;
+      const key = group.key;
+      if (!merged.has(key)) merged.set(key, { ...group, entries: [] });
+      merged.get(key).entries.push(...group.entries);
+    }
+    const variants = [...merged.values()].map((group) => {
+      const seen = new Set();
+      const entries = group.entries.slice()
+        .sort((a, b) => (a.t - b.t) || (a._index - b._index))
+        .filter((entry) => {
+          const k = entry.t + "|" + normalize(entry.text);
+          if (!entry.text || seen.has(k)) return false;
+          seen.add(k); return true;
+        });
+      const profile = entries[0] && entries[0]._profile || lyricTextProfile("");
+      return { key: group.key, label: group.label || profile.label,
+        kindHint: group.kind || "", profile, entries,
+        lines: entries.map(cleanLyricEntry),
+        firstIndex: Math.min(...entries.map((e) => e._index)),
+        firstTime: Math.min(...entries.map((e) => e.t >= 0 ? e.t : 0)),
+        lastTime: Math.max(...entries.map((e) => e.t >= 0 ? e.t : 0)) };
+    }).filter((v) => v.lines.length);
+    const single = () => {
+      const lines = prepareLyricEntries(sourceLines || [])
+        .filter((e, i, all) => {
+          // En una sola variante no se duplican segmentos inline separados.
+          return !all.some((other) => other !== e &&
+            Math.floor(other._index) === Math.floor(e._index) && other._index < e._index);
+        }).map(cleanLyricEntry);
+      // Si la preparación perdió algo por un encabezado ambiguo, manda el origen.
+      const safe = lines.length ? lines : (sourceLines || []).map((l) => ({ ...l }));
+      return [{ id: "original", label: "Original", kind: "original",
+        profile: lyricTextProfile(safe.map((l) => l.text).join(" ")), lines: safe }];
+    };
+    // Líneas cortas ambiguas («Te amo a ti») pueden caer en latin-unknown:
+    // si no hay original no latino que las convierta en romanización, se
+    // unen a la única traducción latina conocida en vez de perderse.
+    const unknownLatin = variants.find((v) => v.key === "latin-unknown");
+    const knownLatin = variants.filter((v) => v.key.startsWith("latin-") && v.key !== "latin-unknown");
+    const hasNonLatin = variants.some((v) => v.profile.script !== "latin" && v.profile.script !== "unknown");
+    if (unknownLatin && knownLatin.length === 1 && !hasNonLatin) {
+      knownLatin[0].entries.push(...unknownLatin.entries);
+      knownLatin[0].lines = knownLatin[0].entries.slice()
+        .sort((a, b) => (a.t - b.t) || (a._index - b._index)).map(cleanLyricEntry);
+      variants.splice(variants.indexOf(unknownLatin), 1);
+    }
+    if (variants.length < 2) return single();
+    const maxLines = Math.max(...variants.map((v) => v.lines.length));
+    const meaningful = variants.filter((v) => v.lines.length >= 2 &&
+      v.lines.length >= maxLines * 0.18);
+    if (meaningful.length < 2) return single();
+    const metadataProfile = lyricTextProfile(
+      [options.title, options.artist, options.album].filter(Boolean).join(" "));
+    const hasLatin = meaningful.some((v) => v.profile.script === "latin");
+    const maxSpan = Math.max(1, ...meaningful.map((v) => v.lastTime - v.firstTime));
+    meaningful.forEach((v, order) => {
+      let score = (v.lines.length / maxLines) * 22 +
+        ((v.lastTime - v.firstTime) / maxSpan) * 8;
+      score += Math.max(0, 30 - v.firstIndex * 4);
+      if (v.kindHint === "original") score += 60;
+      if (v.kindHint === "translation" || v.kindHint === "romanization") score -= 60;
+      if (hasLatin && v.profile.script !== "latin" && v.profile.script !== "unknown") score += 20;
+      if (metadataProfile.script !== "latin" && metadataProfile.script !== "unknown" &&
+          v.profile.script === metadataProfile.script) score += 38;
+      if (metadataProfile.language && v.profile.language === metadataProfile.language) score += 18;
+      v._score = score; v._order = order;
+    });
+    const original = meaningful.slice().sort((a, b) =>
+      b._score - a._score || a.firstIndex - b.firstIndex)[0];
+    const usedIds = new Set();
+    const out = meaningful.map((v) => {
+      const isOriginal = v === original;
+      let kind = isOriginal ? "original" : v.kindHint || "translation";
+      let label = v.label;
+      if (!isOriginal && v.key === "latin-unknown" &&
+          original.profile.script !== "latin" && original.profile.script !== "unknown") {
+        kind = "romanization"; label = "Romanización";
+      } else if (!isOriginal && v.key === "latin-unknown") {
+        label = "Traducción";
+      }
+      if (isOriginal && label !== "Original") label = "Original · " + label;
+      let id = isOriginal ? "original-" + v.key
+        : kind === "romanization" ? "romanization" : v.key;
+      if (usedIds.has(id)) id += "-" + usedIds.size;
+      usedIds.add(id);
+      return { id, label, kind, profile: v.profile, lines: v.lines,
+        _firstIndex: v.firstIndex, _isOriginal: isOriginal };
+    }).sort((a, b) => Number(b._isOriginal) - Number(a._isOriginal) ||
+      a._firstIndex - b._firstIndex)
+      .map(({ _firstIndex, _isOriginal, ...v }) => v);
+    return out;
+  }
+  function splitLyricVariants(lines, opts) {
+    const source = (lines || []).filter((l) => l && String(l.text || "").trim());
+    const entries = prepareLyricEntries(source);
+    if (entries.length < 4) return finalizeLyricVariants([], source, opts);
+    const explicitGroups = new Map();
+    for (const entry of entries) {
+      if (!entry._explicit) continue;
+      const key = entry._explicit.key;
+      if (!explicitGroups.has(key)) explicitGroups.set(key, {
+        key, label: entry._explicit.label, kind: entry._explicit.kind, entries: [] });
+      explicitGroups.get(key).entries.push(entry);
+    }
+    if (explicitGroups.size >= 2 &&
+        [...explicitGroups.values()].filter((g) => g.entries.length >= 2).length >= 2)
+      return finalizeLyricVariants([...explicitGroups.values()], source, opts);
+    const synced = entries.filter((e) => e.t >= 0);
+    if (synced.length >= 6 && synced.length >= entries.length * 0.7) {
+      const sorted = synced.slice().sort((a, b) => a.t - b.t || a._index - b._index);
+      const clusters = [];
+      for (const entry of sorted) {
+        const cluster = clusters[clusters.length - 1];
+        if (cluster && entry.t - cluster[0].t <= 0.35) cluster.push(entry);
+        else clusters.push([entry]);
+      }
+      const multi = clusters.filter((cluster) =>
+        new Set(cluster.map((e) => e._profile.key)).size >= 2);
+      if (multi.length >= 3 && multi.length >= clusters.length * 0.22) {
+        const groups = new Map();
+        for (const entry of entries) {
+          const key = entry._profile.key;
+          if (!groups.has(key)) groups.set(key, { key,
+            label: entry._profile.label, entries: [] });
+          groups.get(key).entries.push(entry);
+        }
+        return finalizeLyricVariants([...groups.values()], source, opts);
+      }
+    }
+    // Alternas: ABAB con parejas temporales claras, o plain alterna.
+    const ordered = entries.slice().sort((a, b) =>
+      ((a.t >= 0 ? a.t : 0) - (b.t >= 0 ? b.t : 0)) || a._index - b._index);
+    const counts = new Map();
+    ordered.forEach((e) => counts.set(e._profile.key, (counts.get(e._profile.key) || 0) + 1));
+    const dominant = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2);
+    if (ordered.length >= 8 && dominant.length === 2 &&
+        dominant.every(([, n]) => n >= ordered.length * 0.28) &&
+        dominant.reduce((n, [, c]) => n + c, 0) >= ordered.length * 0.86) {
+      let transitions = 0;
+      for (let i = 1; i < ordered.length; i++)
+        if (ordered[i]._profile.key !== ordered[i - 1]._profile.key) transitions++;
+      const plain = ordered.every((e) => !(e.t >= 0));
+      let paired = plain;
+      if (!plain && ordered.length >= 8) {
+        const within = [], between = [];
+        for (let i = 0; i + 1 < ordered.length; i += 2) {
+          within.push(Math.abs(ordered[i + 1].t - ordered[i].t));
+          if (ordered[i + 2]) between.push(Math.abs(ordered[i + 2].t - ordered[i + 1].t));
+        }
+        const median = (xs) => xs.slice().sort((a, b) => a - b)[Math.floor(xs.length / 2)] || 0;
+        paired = median(within) <= 1.25 && median(between) >= median(within) + 0.45;
+      }
+      if (paired && transitions >= (ordered.length - 1) * 0.72) {
+        const groups = new Map();
+        for (const entry of ordered) {
+          const key = entry._profile.key;
+          if (!groups.has(key)) groups.set(key, { key,
+            label: entry._profile.label, entries: [] });
+          groups.get(key).entries.push(entry);
+        }
+        return finalizeLyricVariants([...groups.values()], source, opts);
+      }
+    }
+    return finalizeLyricVariants([], source, opts);
+  }
+  function splitPlainLyricVariants(text, opts) {
+    const rawLines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+    const nonBlank = rawLines.map((x) => x.trim()).filter(Boolean)
+      .map((text) => ({ t: -1, text }));
+    const alternating = splitLyricVariants(nonBlank, opts);
+    if (alternating.length > 1) return alternating;
+    const blocks = [];
+    let current = [], explicit = null;
+    const flush = () => { if (current.length) blocks.push({ explicit, lines: current }); current = []; };
+    for (const raw of rawLines) {
+      const text = raw.trim();
+      const heading = lyricHeadingInfo(text);
+      if (heading) { flush(); explicit = heading; continue; }
+      if (!text) { flush(); continue; }
+      current.push({ t: -1, text });
+    }
+    flush();
+    const headed = blocks.filter((b) => b.explicit && b.lines.length >= 2);
+    if (headed.length >= 2) {
+      const entries = [];
+      headed.forEach((block) => block.lines.forEach((line) => entries.push({
+        ...line, _index: entries.length, _explicit: block.explicit,
+        _profile: lyricTextProfile(line.text) })));
+      const groups = new Map();
+      entries.forEach((entry) => {
+        const key = entry._explicit.key;
+        if (!groups.has(key)) groups.set(key, { key, label: entry._explicit.label,
+          kind: entry._explicit.kind, entries: [] });
+        groups.get(key).entries.push(entry);
+      });
+      return finalizeLyricVariants([...groups.values()], nonBlank, opts);
+    }
+    const profiled = blocks.filter((b) => b.lines.length >= 3).map((block) => ({
+      ...block, profile: lyricTextProfile(block.lines.map((l) => l.text).join(" ")) }));
+    const makeGroups = (chosen) => {
+      const groups = new Map(); let index = 0;
+      chosen.forEach((block) => block.lines.forEach((line) => {
+        const key = block.profile.key;
+        if (!groups.has(key)) groups.set(key, { key, label: block.profile.label, entries: [] });
+        groups.get(key).entries.push({ ...line, _index: index++,
+          _profile: lyricTextProfile(line.text) });
+      }));
+      return finalizeLyricVariants([...groups.values()], nonBlank, opts);
+    };
+    if (profiled.length === 2 && profiled[0].profile.key !== profiled[1].profile.key &&
+        Math.min(profiled[0].lines.length, profiled[1].lines.length) >=
+          Math.max(profiled[0].lines.length, profiled[1].lines.length) * 0.45)
+      return makeGroups(profiled);
+    if (profiled.length >= 4) {
+      const keys = profiled.map((b) => b.profile.key);
+      const unique = [...new Set(keys)];
+      const alternatingBlocks = unique.length === 2 &&
+        keys.every((key, i) => i === 0 || key !== keys[i - 1]);
+      if (alternatingBlocks) return makeGroups(profiled);
+    }
+    return finalizeLyricVariants([], nonBlank, opts);
+  }
+  function chooseLyricVariant(variants, savedId) {
+    const list = variants || [];
+    return list.find((v) => v.id === savedId) ||
+      list.find((v) => v.kind === "original") || list[0] || null;
+  }
+  function sanitizeLyricVariantChoices(value) {
+    const out = {};
+    if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+    for (const [key, choice] of Object.entries(value).slice(0, 1000)) {
+      const id = String(key || "").slice(0, 160);
+      const variant = typeof choice === "string" ? choice.slice(0, 80) : "";
+      if (id && /^[a-z0-9_-]+$/i.test(variant)) out[id] = variant;
+    }
+    return out;
+  }
+  function compactLyricWindow(lines, active, total) {
+    const list = lines || [], size = Math.max(3, Math.min(7, total || 5));
+    if (!list.length) return { start: 0, end: 0, lines: [] };
+    const synced = list.some((l) => l.t >= 0);
+    let start = 0;
+    if (synced && active >= 0) start = Math.max(0, Math.min(active - 1, list.length - size));
+    const end = Math.min(list.length, start + size);
+    return { start, end, lines: list.slice(start, end)
+      .map((line, i) => ({ ...line, index: start + i })) };
+  }
+  function clampSeekTime(value, duration) {
+    const dur = Number(duration) || 0;
+    const at = Math.max(0, Number(value) || 0);
+    return dur > 0 && isFinite(dur) ? Math.min(at, dur) : at;
+  }
+  function seekPreview(value, duration) {
+    const dur = Number(duration) || 0;
+    const at = clampSeekTime(value, dur);
+    return { at, duration: dur, remaining: Math.max(0, dur - at),
+      percent: dur > 0 ? Math.max(0, Math.min(100, at / dur * 100)) : 0 };
+  }
+  function bufferedSeekEnd(ranges, current, duration) {
+    const dur = Number(duration) || 0, at = Number(current) || 0;
+    let end = 0;
+    for (const range of ranges || []) {
+      const start = Number(range && range.start) || 0;
+      const stop = Number(range && range.end) || 0;
+      if (stop > end && start <= at + 1) end = stop;
+      else if (!end && stop > end) end = stop;
+    }
+    return dur > 0 ? Math.min(end, dur) : end;
+  }
+
   /* Salto de letra: solo líneas con marca de tiempo; clampa a la duración. */
   function lyricSeekTarget(lines, index, duration) {
     const line = lines && lines[index];
@@ -3819,7 +4223,7 @@ export default {
   }
 
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, lyricTextProfile, splitLyricVariants, splitPlainLyricVariants, chooseLyricVariant, sanitizeLyricVariantChoices, compactLyricWindow, clampSeekTime, seekPreview, bufferedSeekEnd, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
     advanceShuffle, previousShuffle, streamRetryDecision, opaquePlaybackErrorAction,
     imageFailureAction, AUTO_CACHE_LIMITS_MB, sanitizeAutoCacheSettings,
     selectAutoCacheEvictions, sanitizeImportedLyrics, mergeImportedData,
