@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.24.0";
-const SW_VERSION = "v25";
+const APP_VERSION = "1.25.0";
+const SW_VERSION = "v26";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -38,6 +38,7 @@ const ICON_PATHS = {
   queue: '<path d="M8 6h12M8 12h12"/><circle cx="4.5" cy="6" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><path d="m11 16.5 6 3.5-6 3.5z" fill="currentColor" stroke="none"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
   expand: '<path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/>',
+  queueLines: '<path d="M5 7h14M5 12h14M5 17h14"/>',
   collapse: '<path d="M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5"/>',
   music: '<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>',
   up: '<path d="m6 14 6-6 6 6"/>',
@@ -117,7 +118,7 @@ const S = {
   wishlist: [], seenReleaseKeys: [], releaseCache: [], lastReleaseCheck: 0,
   discover: { query: "", kind: "track", results: [], searching: false,
     searched: false, status: "", link: "", linkBusy: false, linkStatus: "",
-    releaseStatus: "" },
+    releaseStatus: "", releaseState: "idle" },
   repair: { running:false, cancelled:false, done:0, total:0, label:"", summary:"" },
 };
 const IS_IOS = L.isIOSPlatform({ userAgent: navigator.userAgent, platform: navigator.platform,
@@ -3227,14 +3228,14 @@ async function loadDemo() {
    historial: el botón/gesto atrás de Android y del navegador vuelve a la
    anterior dentro de la app, y el botón "Volver" hace lo mismo. El scroll
    de cada pantalla se guarda y se restaura al regresar. */
-let playerOpen = false, playerTab = "cover", lyricLines = [], lyricTrackId = null;
-let lyricVariants = [], lyricVariantId = "", lyricExpanded = false;
+let playerOpen = false, playerMode = "normal", lyricLines = [], lyricTrackId = null;
+let lyricVariants = [], lyricVariantId = "";
 let lyricState = "idle", lyricLoadKey = "", lyricEls = null, lyricGapEls = null; // idle|loading|ready|missing|error
 let lyricFollow = true, lyricProgrammaticUntil = 0; // seguir la línea actual; el scroll manual lo apaga
 let seekScrubbing = false, seekPreviewAt = null, seekCommitTimer = null;
 let menuTrackId = null;
 let metadataEditId = null;
-let navStack = [{ view: "home", sub: null, arg: null, cat: null, player: false, menu: null, sheet: null, query: "", scroll: 0 }];
+let navStack = [{ view: "home", sub: null, arg: null, cat: null, player: false, playerMode: "normal", menu: null, sheet: null, query: "", scroll: 0 }];
 let navIndex = 0;
 const routeNow = () => navStack[navIndex];
 function routeHash(route) { return L.routeHashFor(route); }
@@ -3245,6 +3246,7 @@ function syncRoute(route) {
   S.viewCat = route.cat || null;
   S.query = route.query || "";
   playerOpen = !!route.player;
+  playerMode = playerOpen ? L.sanitizePlayerMode(route.playerMode) : "normal";
   menuTrackId = route.menu || null;
   if (!menuTrackId) metadataEditId = null;
 }
@@ -3280,8 +3282,10 @@ function navigate(patch, opts) {
     (beforeRoute.cat || null) === (afterRoute.cat || null) &&
     (beforeRoute.sheet || null) === (afterRoute.sheet || null) &&
     (beforeRoute.query || "") === (afterRoute.query || "") &&
-    !!beforeRoute.player === !!afterRoute.player;
-  const samePlayer = !!beforeRoute.player === !!afterRoute.player;
+    !!beforeRoute.player === !!afterRoute.player &&
+    L.sanitizePlayerMode(beforeRoute.playerMode) === L.sanitizePlayerMode(afterRoute.playerMode);
+  const samePlayer = !!beforeRoute.player === !!afterRoute.player &&
+    L.sanitizePlayerMode(beforeRoute.playerMode) === L.sanitizePlayerMode(afterRoute.playerMode);
   if (beforeRoute.view === afterRoute.view &&
       (beforeRoute.sub || null) === (afterRoute.sub || null) &&
       (beforeRoute.arg || null) === (afterRoute.arg || null) &&
@@ -3307,7 +3311,10 @@ function navigate(patch, opts) {
     renderPlayerSlot(); renderMiniSlot(); renderMenuSlot();
     document.body.classList.toggle("player-open", playerOpen);
     document.body.classList.toggle("has-mini", !!current() && !playerOpen);
-    if (o.focusBack) {
+    if (o.focusPlayerControl) {
+      const control = document.querySelector(o.focusPlayerControl);
+      if (control) control.focus({ preventScroll: true });
+    } else if (o.focusBack) {
       const back = document.querySelector(".player [data-autofocus]");
       if (back) back.focus({ preventScroll: true });
     }
@@ -3326,6 +3333,22 @@ function closeMenu() {
   if (!menuTrackId) return;
   if (navIndex > 0 && routeNow().menu) history.back();
   else replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
+}
+function setPlayerMode(mode, focusSelector) {
+  const next = L.sanitizePlayerMode(mode);
+  if (!playerOpen || playerMode === next) return;
+  if (next === "lyrics") lyricFollow = true;
+  const opts = { scroll: window.scrollY || 0,
+    focusPlayerControl: focusSelector || null };
+  if (next === "normal") goBack({ player: true, playerMode: "normal", menu: null });
+  else navigate({ player: true, playerMode: next, menu: null }, opts);
+  // goBack directo puede resolver por replaceRoute; en ambos casos el
+  // render parcial ya ocurrió y el foco vuelve al icono que se tocó.
+  if (next === "normal" && focusSelector) {
+    const control = document.querySelector(focusSelector);
+    if (control) control.focus({ preventScroll: true });
+  }
+  highlightLyric(true);
 }
 window.addEventListener("popstate", (ev) => {
   const st = ev.state;
@@ -3350,6 +3373,7 @@ window.addEventListener("popstate", (ev) => {
       (beforeRoute.sheet || null) === (afterRoute.sheet || null) &&
       (beforeRoute.query || "") === (afterRoute.query || "") &&
       !!beforeRoute.player === !!afterRoute.player &&
+      L.sanitizePlayerMode(beforeRoute.playerMode) === L.sanitizePlayerMode(afterRoute.playerMode) &&
       beforeRoute.menu !== afterRoute.menu && $("#menu-slot")) {
     renderMenuSlot(); return;
   }
@@ -3359,10 +3383,20 @@ window.addEventListener("popstate", (ev) => {
       (beforeRoute.cat || null) === (afterRoute.cat || null) &&
       (beforeRoute.sheet || null) === (afterRoute.sheet || null) &&
       (beforeRoute.query || "") === (afterRoute.query || "") &&
-      !!beforeRoute.player !== !!afterRoute.player && $("#player-slot")) {
+      (!!beforeRoute.player !== !!afterRoute.player ||
+       L.sanitizePlayerMode(beforeRoute.playerMode) !== L.sanitizePlayerMode(afterRoute.playerMode)) &&
+      $("#player-slot")) {
     renderPlayerSlot(); renderMiniSlot(); renderMenuSlot();
     document.body.classList.toggle("player-open", playerOpen);
     document.body.classList.toggle("has-mini", !!current() && !playerOpen);
+    if (afterRoute.player && L.sanitizePlayerMode(afterRoute.playerMode) === "normal" &&
+        L.sanitizePlayerMode(beforeRoute.playerMode) !== "normal") {
+      const selector = L.sanitizePlayerMode(beforeRoute.playerMode) === "lyrics"
+        ? '[data-act="lyrics-expand"]' : '[data-act="queue-toggle"]';
+      const control = document.querySelector(selector);
+      if (control) control.focus({ preventScroll: true });
+    }
+    highlightLyric(true);
     return;
   }
   render({ scroll: routeNow().scroll || 0 });
@@ -4118,15 +4152,28 @@ function releasesHtml(limit) {
     { seenKeys: S.seenReleaseKeys, limit: limit || 8 }).items;
   const when = S.lastReleaseCheck ? new Date(S.lastReleaseCheck).toLocaleString("es-ES",
     { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "todavía no";
-  return `<div class="card" id="artist-releases"><div class="section section-tight">
+  const state = S.discover.releaseState || "idle";
+  const relay = L.validProxyUrl(S.settings.proxyUrl);
+  const relayNote = relay && !S.settings.relayDiscovery
+    ? "Tu relay aún no es v3: Deezer sí se comprueba; para Apple Music copia el código v3 en Ajustes, despliega tu Worker y pulsa Reintentar."
+    : !relay
+      ? "Sin relay se comprueba Deezer. Con tu relay v3 también se comprueba Apple Music."
+      : "";
+  const retry = ["error", "partial", "empty"].includes(state);
+  return `<div class="card releases-card" id="artist-releases"><div class="section section-tight">
       <h2>Novedades de mis artistas</h2>
       <button class="btn small secondary" data-act="releases-check" ${releasesChecking ? "disabled" : ""}>
-        ${icon("sync")}<span>${releasesChecking ? "Comprobando…" : "Comprobar"}</span></button></div>
-    <p class="muted small">Lanzamientos recientes de artistas de tu biblioteca en Deezer y Apple Music. Última comprobación: ${esc(when)}. Solo previews oficiales y enlaces; nada se descarga de la plataforma.</p>
-    ${S.discover.releaseStatus ? `<p class="muted small" aria-live="polite">${esc(S.discover.releaseStatus)}</p>` : ""}
+        ${icon("sync")}<span>${releasesChecking ? "Comprobando…" : retry ? "Reintentar" : "Comprobar"}</span></button></div>
+    <p class="muted small">Lanzamientos recientes de artistas principales y en colaboración en Deezer y Apple Music. Última comprobación buena: ${esc(when)}. Solo previews oficiales y enlaces; nada se descarga de la plataforma.</p>
+    ${relayNote ? `<p class="warn small">${esc(relayNote)}</p>` : ""}
+    ${S.discover.releaseStatus ? `<p class="${state === "error" ? "warn" : "muted"} small release-status" aria-live="polite">${esc(S.discover.releaseStatus)}</p>` : ""}
     ${items.length ? `<div class="catalog-list">${items.map((item) =>
       catalogCard(item, { release: true })).join("")}</div>`
-      : `<p class="muted">Aún no hay novedades guardadas. Pulsa «Comprobar» con conexión${L.validProxyUrl(S.settings.proxyUrl) && !S.settings.relayDiscovery ? " y actualiza tu relay a v3 para Apple Music" : ""}.</p>`}
+      : `<p class="muted">${state === "empty"
+        ? "Comprobado: no salieron lanzamientos recientes de tus artistas en los últimos 18 meses. No es un error; puedes reintentarlo cuando quieras."
+        : state === "error"
+          ? "No se pudo completar la comprobación y no se guardó como si estuviera bien. Revisa la conexión o el relay y pulsa Reintentar."
+          : "Aún no hay novedades guardadas. Pulsa «Comprobar» con conexión."}</p>`}
   </div>`;
 }
 function viewDiscover() {
@@ -4182,8 +4229,13 @@ async function fetchJsonNoToken(url, timeoutMs) {
     const response = await fetch(url, { signal: ctrl.signal, credentials: "omit",
       referrerPolicy: "no-referrer", cache: "no-store" });
     const data = await response.json().catch(() => null);
-    if (!response.ok || !data || data.ok !== true)
-      throw new Error("HTTP " + response.status);
+    if (!response.ok || !data || data.ok !== true) {
+      const detail = data && (data.detail || data.error);
+      const error = new Error(detail ? String(detail) + " (HTTP " + response.status + ")"
+        : "HTTP " + response.status);
+      error.status = response.status;
+      throw error;
+    }
     return data;
   } finally { clearTimeout(timer); }
 }
@@ -4339,75 +4391,144 @@ previewAudio.addEventListener("ended", () => {
   previewKey = "";
   if (["discover", "home", "more"].includes(S.view) && !playerOpen) renderMainView();
 });
+function deezerDataOrThrow(data, label) {
+  if (!data || data.error) {
+    const detail = data && data.error && (data.error.message || data.error.type || data.error.code);
+    throw new Error(label + (detail ? ": " + detail : " no respondió bien"));
+  }
+  return data;
+}
 async function deezerArtistReleases(entry) {
-  const search = await jsonp(L.deezerArtistSearchUrl(entry.name), 15000);
-  const hit = L.deezerArtistCandidates(search, entry.name)
-    .find((x) => L.normalize(x.name) === L.normalize(entry.name));
-  if (!hit || !hit.id) return [];
-  const data = await jsonp("https://api.deezer.com/artist/" +
-    encodeURIComponent(hit.id) + "/albums?limit=30", 15000);
-  return L.deezerCatalogItems(data, "album")
-    .map((item) => ({ ...item, artist: entry.name }));
+  const saved = S.artists.get(entry.key) || {};
+  let artistId = saved.deezerId || "";
+  if (!artistId) {
+    const search = deezerDataOrThrow(
+      await jsonp(L.deezerArtistSearchUrl(entry.name), 12000), "Deezer artistas");
+    const hit = L.pickDeezerArtist(search, entry.name);
+    if (!hit || !hit.id) return { items: [], found: false };
+    artistId = hit.id;
+    saved.deezerId = hit.id;
+    S.artists.set(entry.key, saved);
+    putOf("artists", saved).catch(() => {});
+  }
+  const items = [];
+  for (let index = 0; index < 200; index += 100) {
+    const data = deezerDataOrThrow(await jsonp(
+      L.deezerArtistAlbumsUrl(artistId, index, 100), 12000), "Deezer álbumes");
+    items.push(...L.deezerCatalogItems(data, "album", entry.name));
+    const rows = Array.isArray(data.data) ? data.data : [];
+    const hasRecent = items.some((item) =>
+      L.releaseTimestamp(item) >= Date.now() - 540 * 86400000);
+    if (!data.next || rows.length < 100 || hasRecent) break;
+  }
+  return { items, found: true };
 }
 async function checkArtistReleases(manual) {
   if (releasesChecking) return;
   if (!navigator.onLine) {
-    if (manual) toast("Sin conexión: las novedades se comprueban cuando vuelva la red.");
+    S.discover.releaseState = "error";
+    S.discover.releaseStatus = "Sin conexión: no se comprobaron las novedades. Pulsa Reintentar cuando vuelva la red.";
+    if (manual) toast(S.discover.releaseStatus);
+    if (["home", "discover", "more"].includes(S.view) && !playerOpen) renderMainView();
     return;
   }
   const entries = [...artistKeys().values()]
-    .filter((entry) => entry.main.length)
-    .sort((a, b) => b.main.length - a.main.length ||
-      b.main.reduce((n, t) => n + (t.playCount || 0), 0) -
-      a.main.reduce((n, t) => n + (t.playCount || 0), 0))
-    .slice(0, 24);
+    .filter((entry) => entry.main.length || entry.collab.length)
+    .sort((a, b) => {
+      const score = (entry) => entry.main.length * 3 + entry.collab.length +
+        [...entry.main, ...entry.collab]
+          .reduce((n, t) => n + Math.min(20, t.playCount || 0) / 10, 0);
+      return score(b) - score(a) || a.name.localeCompare(b.name);
+    })
+    .slice(0, 30);
   if (!entries.length) {
-    if (manual) toast("Añade música primero: las novedades salen de tus artistas.");
+    S.discover.releaseState = "empty";
+    S.discover.releaseStatus = "Añade música primero: las novedades salen de tus artistas principales y en colaboración.";
+    if (manual) toast(S.discover.releaseStatus);
     return;
   }
   releasesChecking = true;
+  S.discover.releaseState = "checking";
   S.discover.releaseStatus = "Comprobando lanzamientos de " + entries.length + " artista(s)…";
   if (["home", "discover", "more"].includes(S.view) && !playerOpen) renderMainView();
   const firstCheck = !S.lastReleaseCheck && !(S.seenReleaseKeys || []).length;
   const groups = [S.releaseCache || []];
-  let failures = 0;
+  let attempted = 0, succeeded = 0, failed = 0, notFound = 0;
+  const failureNotes = [];
   try {
     const discovery = await ensureDiscoveryRelay();
-    for (let i = 0; i < entries.length; i += 4) {
-      const batch = entries.slice(i, i + 4);
+    const relay = L.validProxyUrl(S.settings.proxyUrl);
+    for (let i = 0; i < entries.length; i += 3) {
+      const batch = entries.slice(i, i + 3);
       const settled = await Promise.all(batch.map(async (entry) => {
         const found = [];
-        const deezer = await deezerArtistReleases(entry).catch(() => null);
-        if (deezer) found.push(deezer); else failures++;
+        attempted++;
+        try {
+          const deezer = await deezerArtistReleases(entry);
+          succeeded++;
+          if (!deezer.found) notFound++;
+          found.push(deezer.items);
+        } catch (e) {
+          failed++;
+          if (failureNotes.length < 2) failureNotes.push("Deezer: " + e.message);
+        }
         if (discovery) {
+          attempted++;
           const saved = S.artists.get(entry.key) || {};
           const url = L.relayReleasesUrl(S.settings.proxyUrl, entry.name,
-            saved.appleArtistId || saved.artistId || "");
-          const apple = url ? await fetchJsonNoToken(url).catch(() => null) : null;
-          if (apple) found.push(L.appleCatalogItems(apple, "album"));
-          else failures++;
+            saved.appleArtistId || saved.appleId || saved.artistId || "");
+          try {
+            if (!url) throw new Error("URL de relay no válida");
+            const apple = await fetchJsonNoToken(url, 15000);
+            succeeded++;
+            const items = L.appleCatalogItems(apple, "album");
+            if (!items.length && !apple.artistId) notFound++;
+            found.push(items);
+          } catch (e) {
+            failed++;
+            if (failureNotes.length < 2) failureNotes.push("Apple Music: " + e.message);
+          }
         }
         return found;
       }));
       settled.flat().forEach((group) => groups.push(group));
     }
+    if (!succeeded) {
+      S.discover.releaseState = "error";
+      S.discover.releaseStatus = "No se pudieron comprobar las novedades: ninguna fuente respondió" +
+        (failureNotes.length ? " (" + failureNotes.join(" · ") + ")" : "") +
+        ". No se marcó como comprobado; pulsa Reintentar.";
+      if (manual) toast(S.discover.releaseStatus);
+      return;
+    }
     const merged = L.mergeReleases(groups, { seenKeys: S.seenReleaseKeys, limit: 60 });
     S.releaseCache = merged.items;
     S.seenReleaseKeys = merged.seenKeys;
-    S.lastReleaseCheck = Date.now();
+    if (!failed) S.lastReleaseCheck = Date.now();
     await persistDiscovery();
     const fresh = firstCheck ? [] : merged.newItems;
-    S.discover.releaseStatus = merged.items.length + " lanzamiento(s) recientes guardados" +
-      (fresh.length ? "; " + fresh.length + " nuevo(s) desde la última comprobación." : ".") +
-      (failures ? " Algunas fuentes no respondieron y se reintentarán." : "") +
-      (!discovery && L.validProxyUrl(S.settings.proxyUrl)
-        ? " Apple Music espera tu relay v3." : "");
+    S.discover.releaseState = failed ? "partial" : merged.items.length ? "ok" : "empty";
+    S.discover.releaseStatus = merged.items.length
+      ? merged.items.length + " lanzamiento(s) recientes guardados" +
+        (fresh.length ? "; " + fresh.length + " nuevo(s) desde la última comprobación." : ".")
+      : "Comprobado en " + succeeded + " fuente(s): no salieron lanzamientos recientes de tus artistas en los últimos 18 meses.";
+    if (notFound) S.discover.releaseStatus += " " + notFound +
+      " búsqueda(s) no encontraron el artista exacto y se omitieron sin inventar homónimos.";
+    if (failed) S.discover.releaseStatus += " Fallaron " + failed + " de " + attempted +
+      " consultas" + (failureNotes.length ? " (" + failureNotes.join(" · ") + ")" : "") +
+      "; pulsa Reintentar para completarlas.";
+    if (!discovery && relay) S.discover.releaseStatus +=
+      " Apple Music no se comprobó porque tu relay aún no es v3; actualízalo en Ajustes.";
+    else if (!relay) S.discover.releaseStatus +=
+      " Apple Music no se comprobó porque no hay relay conectado; Deezer sí.";
     if (fresh.length) toast("Novedades de tus artistas: " + fresh.slice(0, 3)
       .map((x) => "«" + x.title + "» de " + x.artist).join(", ") +
       (fresh.length > 3 ? " y " + (fresh.length - 3) + " más" : "") + ".");
     else if (manual) toast(S.discover.releaseStatus);
   } catch (e) {
-    S.discover.releaseStatus = "No se pudieron comprobar las novedades: " + e.message;
+    S.discover.releaseState = "error";
+    S.discover.releaseStatus = "No se pudieron comprobar las novedades: " + e.message +
+      ". No se marcó como comprobado; pulsa Reintentar.";
     if (manual) toast(S.discover.releaseStatus);
   } finally {
     releasesChecking = false;
@@ -5222,45 +5343,27 @@ function lyricsStatusHtml() {
     : "Buscando la letra…"}</p>
     ${lyricState === "loading" ? "" : '<button class="btn small secondary" data-act="lyrics-retry">Reintentar</button>'}`;
 }
-function compactLyricLinesHtml() {
-  const active = L.activeLyricIndex(lyricLines, audio.currentTime || 0);
-  const win = L.compactLyricWindow(lyricLines, active, 5);
-  return win.lines.map((l) => lyricLineHtml(l, l.index)).join("");
-}
-function compactLyricsHtml(t) {
-  const ready = lyricTrackId === tid(t) && lyricLines.length;
-  return `<section class="lyrics-card" data-act="lyrics-expand" aria-label="Letra, vista compacta">
-    <div class="lyrics-card-head">
-      <span class="lyrics-card-title">Letra</span>
-      ${lyricVariantSelectorHtml()}
-      <button type="button" class="lyrics-expand-btn" data-act="lyrics-expand"
-        aria-label="Ampliar la letra">${icon("expand")}<span>Ampliar</span></button>
-    </div>
-    ${ready
-      ? `<div class="lyrics lyrics-compact" id="lyrics-compact-lines">${compactLyricLinesHtml()}</div>
-         <p class="lyrics-card-hint">Toca la tarjeta para verla entera.</p>`
-      : `<div class="lyrics lyrics-compact lyrics-compact-status">${lyricsStatusHtml()}</div>`}
-  </section>`;
-}
-function expandedLyricsHtml(t, dur) {
+function lyricsBoxHtml(t, dur, full) {
   const ready = lyricTrackId === tid(t) && lyricLines.length;
   const gaps = L.lyricGaps(ready ? lyricLines : [], dur);
   const gapAfter = new Map(gaps.map((g) => [g.afterIndex, g]));
   const dots = (g) => `<div class="lyric-gap" data-gap-start="${g.start}" data-gap-end="${g.end}" aria-hidden="true"><span></span><span></span><span></span></div>`;
-  return `<section class="lyrics-stage lyrics-expanded" aria-label="Letra completa">
-    <div class="lyrics-expanded-head">
+  return `<section class="lyrics-box ${full ? "lyrics-full" : "lyrics-card"}"
+      aria-label="${full ? "Letra a pantalla completa" : "Letra"}">
+    <div class="lyrics-box-head">
       <span class="lyrics-card-title">Letra</span>
       ${lyricVariantSelectorHtml()}
-      <button type="button" class="lyrics-expand-btn" data-act="lyrics-collapse"
-        aria-label="Reducir la letra">${icon("collapse")}<span>Reducir</span></button>
+      <button type="button" class="lyrics-size-btn"
+        data-act="${full ? "lyrics-collapse" : "lyrics-expand"}"
+        aria-label="${full ? "Volver a la portada y al recuadro de letra" : "Ver la letra a pantalla completa"}"
+        aria-pressed="${!!full}">${icon(full ? "collapse" : "expand")}</button>
     </div>
     ${ready
       ? `<div class="lyrics-scroll" id="lyrics-scroll" tabindex="0" aria-label="Letra desplazable">
            <div class="lyrics">${gapAfter.has(-1) ? dots(gapAfter.get(-1)) : ""}${lyricLines.map((l, i) =>
              lyricLineHtml(l, i) + (gapAfter.has(i) ? dots(gapAfter.get(i)) : "")).join("")}</div>
          </div>
-         <button type="button" class="lyrics-follow" data-act="lyrics-follow" ${lyricFollow ? "hidden" : ""}>Volver a la línea actual</button>
-         <p class="muted small lyrics-hint">Toca una línea para saltar a ese momento. Si desplazas tú, la vista se queda donde la dejes.</p>`
+         <button type="button" class="lyrics-follow" data-act="lyrics-follow" ${lyricFollow ? "hidden" : ""}>Volver a la línea actual</button>`
       : `<div class="lyrics-scroll lyrics-scroll-status"><div class="lyrics">${lyricsStatusHtml()}</div></div>`}
   </section>`;
 }
@@ -5342,7 +5445,7 @@ function commitSeek(value) {
   seekScrubbing = false; seekPreviewAt = null;
   try { audio.currentTime = target; } catch {}
   S.sessionPosition = target;
-  lyricActiveShown = -2; lyricCompactShown = -999;
+  lyricActiveShown = -2;
   updateSeekDom(target);
   highlightLyric(true);
   saveSession();
@@ -5360,23 +5463,32 @@ function miniPlayer() {
     <div class="bar-buffered" id="mini-buffered"></div>
     <div class="bar" id="mini-bar"></div></div>`;
 }
-function playerView() {
-  const t = current(); if (!t || !playerOpen) return "";
-  const dur = audio.duration || t.duration || 0;
-  let body = "";
-  if (playerTab === "lyrics") {
-    body = expandedLyricsHtml(t, dur);
-  } else if (playerTab === "queue") {
-    body = `<div class="queue-tools">
-        <label for="queue-playlist-name">Guardar esta cola como lista</label>
-        <div class="row"><input type="text" id="queue-playlist-name" class="flex-input" placeholder="Nombre de la lista">
-        <button class="btn small" data-act="queue-save-playlist">Guardar cola</button></div>
-        <div class="row row-mt">
-          <button class="btn small secondary" data-act="queue-clear">Limpiar cola</button>
-          <span class="muted small">Limpiar conserva la canción actual y quita las demás.</span>
-        </div>
+function playerControlsHtml(minimal) {
+  return `<div class="controls ${minimal ? "controls-minimal" : ""}">
+    ${minimal ? "" : `<button class="ctl ${S.shuffle ? "active" : ""}" data-act="shuffle" aria-label="Aleatorio" aria-pressed="${S.shuffle}">${icon("shuffle")}</button>`}
+    <button class="ctl ctl-step" data-act="prev" aria-label="Canción anterior">${icon("prev")}</button>
+    <button class="big" data-act="toggle" aria-label="${audio.paused ? "Reproducir" : "Pausar"}">${icon(audio.paused ? "play" : "pause")}</button>
+    <button class="ctl ctl-step" data-act="next" aria-label="Canción siguiente">${icon("next")}</button>
+    ${minimal ? "" : `<button class="ctl ${S.repeat !== "off" ? "active" : ""}" data-act="repeat"
+      aria-label="Repetición: ${S.repeat === "one" ? "esta canción" : S.repeat === "all" ? "toda la cola" : "desactivada"}"
+      aria-pressed="${S.repeat !== "off"}">${icon("repeat")}${S.repeat === "one" ? '<span class="ctl-badge">1</span>' : ""}</button>`}
+    <button class="ctl queue-toggle ${playerMode === "queue" ? "active" : ""}" data-act="queue-toggle"
+      aria-label="${playerMode === "queue" ? "Ocultar la cola y volver a la portada" : "Ver la cola"}"
+      aria-pressed="${playerMode === "queue"}">${icon("queueLines")}</button>
+  </div>`;
+}
+function playerQueueHtml() {
+  return `<section class="player-queue" aria-label="Cola de reproducción">
+    <div class="queue-tools">
+      <label for="queue-playlist-name">Guardar esta cola como lista</label>
+      <div class="row"><input type="text" id="queue-playlist-name" class="flex-input" placeholder="Nombre de la lista">
+      <button class="btn small" data-act="queue-save-playlist">Guardar cola</button></div>
+      <div class="row row-mt">
+        <button class="btn small secondary" data-act="queue-clear">Limpiar cola</button>
+        <span class="muted small">Limpiar conserva la canción actual y quita las demás.</span>
       </div>
-      <div class="queue-list">${S.queue.map((id, i) => {
+    </div>
+    <div class="queue-list">${S.queue.map((id, i) => {
       const q = trackById(id); if (!q) return "";
       return `<div class="track-row ${i === S.qIndex ? "playing" : ""}">${artImg(q)}
         <span class="meta"><span class="t">${esc(q.title)}${i === S.qIndex ? ' <span class="now-badge">actual</span>' : ""}</span><span class="s">${esc(q.artist)}</span></span>
@@ -5384,16 +5496,48 @@ function playerView() {
         <button class="iconbtn" data-act="queue-down" data-id="${i}" ${i >= S.queue.length - 1 ? "disabled" : ""} aria-label="Bajar ${esc(q.title)} en la cola">${icon("down")}</button>
         <button class="iconbtn" data-act="queue-jump" data-id="${i}" aria-label="Ir a ${esc(q.title)}">${icon("play")}</button>
         <button class="iconbtn" data-act="queue-remove" data-id="${i}" aria-label="Quitar ${esc(q.title)} de la cola${i === S.qIndex ? " (es la actual: pasará a la siguiente)" : ""}">${icon("close")}</button></div>`;
-    }).join("")}</div>`;
-  } else {
-    body = compactLyricsHtml(t);
-  }
+    }).join("")}</div>
+  </section>`;
+}
+function playerView() {
+  const t = current(); if (!t || !playerOpen) return "";
+  const dur = audio.duration || t.duration || 0;
   const timerOn = sleepTimerActive();
-  return `<section class="player ${audio.paused ? "paused" : ""}" role="dialog" aria-modal="true" aria-label="Reproductor">
+  const mode = L.sanitizePlayerMode(playerMode);
+  const artistChip = (() => { const name = L.primaryArtist(t.artist); const key = L.normalize(name);
+    const entry = artistKeys().get(key); if (!entry) return "";
+    return `<button type="button" class="player-artist-chip" data-act="open-artist" data-id="${esc(key)}"
+      aria-label="Ver artista ${esc(name)}">${artistPhoto(entry, "chip-art")}<span>${esc(name)}</span></button>`; })();
+  const heading = `<div class="player-heading">
+      <h2>${esc(t.title)}</h2>
+      <p class="artist">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}${t.source === "local" ? " · Solo en este dispositivo" : ""}</p>
+      ${mode === "normal" ? artistChip : ""}
+    </div>`;
+  let body = "";
+  if (mode === "lyrics") {
+    body = `<div class="player-lyrics-layout">
+      ${lyricsBoxHtml(t, dur, true)}
+      <div class="player-bottom-bar">${seekHtml(dur)}${playerControlsHtml(true)}</div>
+    </div>`;
+  } else if (mode === "queue") {
+    body = `<div class="player-queue-layout">
+      ${heading}${seekHtml(dur)}${playerControlsHtml(false)}${playerQueueHtml()}
+    </div>`;
+  } else {
+    body = `<div class="player-layout">
+      <div class="player-cover-col">
+        <div class="coverwrap"><div class="vinyl" aria-hidden="true"></div>${artImg(t, "cover")}</div>
+      </div>
+      <div class="player-main-col">
+        ${heading}${seekHtml(dur)}${playerControlsHtml(false)}${lyricsBoxHtml(t, dur, false)}
+      </div>
+    </div>`;
+  }
+  return `<section class="player player-mode-${mode} ${audio.paused ? "paused" : ""}" role="dialog" aria-modal="true" aria-label="Reproductor">
     <div class="player-head">
       <button class="back-btn player-back" data-act="close-player" data-autofocus aria-label="Volver atrás">
         ${icon("back")}<span>Volver</span></button>
-      <span class="player-kicker">Sonando ahora</span>
+      <span class="player-kicker">${mode === "queue" ? "Cola" : "Sonando ahora"}</span>
       <span class="player-head-actions">
         <button class="iconbtn ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}"
           aria-label="${t.favorite ? "Quitar de favoritas" : "Añadir a favoritas"}" aria-pressed="${!!t.favorite}">${icon(t.favorite ? "heartFill" : "heart")}</button>
@@ -5401,36 +5545,7 @@ function playerView() {
           aria-label="Opciones de ${esc(t.title)}${timerOn ? ", temporizador activo: " + esc(sleepTimerLabel()) : ""}">${icon("dots")}${timerOn ? '<span class="timer-dot" aria-hidden="true"></span>' : ""}</button>
       </span>
     </div>
-    <div class="player-layout">
-      <div class="player-cover-col">
-        <div class="coverwrap"><div class="vinyl" aria-hidden="true"></div>${artImg(t, "cover")}</div>
-      </div>
-      <div class="player-main-col">
-        <h2>${esc(t.title)}</h2>
-        <p class="artist">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}${t.source === "local" ? " · Solo en este dispositivo" : ""}</p>
-        ${(() => { const name = L.primaryArtist(t.artist); const key = L.normalize(name);
-          const entry = artistKeys().get(key); if (!entry) return "";
-          return `<button type="button" class="player-artist-chip" data-act="open-artist" data-id="${esc(key)}"
-            aria-label="Ver artista ${esc(name)}">${artistPhoto(entry, "chip-art")}<span>${esc(name)}</span></button>`; })()}
-        ${seekHtml(dur)}
-        <div class="controls">
-          <button class="ctl ${S.shuffle ? "active" : ""}" data-act="shuffle" aria-label="Aleatorio" aria-pressed="${S.shuffle}">${icon("shuffle")}</button>
-          <button class="ctl ctl-step" data-act="prev" aria-label="Canción anterior">${icon("prev")}</button>
-          <button class="big" data-act="toggle" aria-label="${audio.paused ? "Reproducir" : "Pausar"}">${icon(audio.paused ? "play" : "pause")}</button>
-          <button class="ctl ctl-step" data-act="next" aria-label="Canción siguiente">${icon("next")}</button>
-          <button class="ctl ${S.repeat !== "off" ? "active" : ""}" data-act="repeat"
-            aria-label="Repetición: ${S.repeat === "one" ? "esta canción" : S.repeat === "all" ? "toda la cola" : "desactivada"}">
-            ${icon("repeat")}${S.repeat === "one" ? '<span class="ctl-badge">1</span>' : ""}</button>
-        </div>
-        <div class="tabs" role="tablist" aria-label="Vista del reproductor">
-          ${[["cover", "Portada"], ["lyrics", "Letra"], ["queue", "Cola"]].map(([id, name]) =>
-            `<button type="button" role="tab" id="player-tab-${id}" aria-selected="${playerTab === id}"
-              aria-controls="player-panel" tabindex="${playerTab === id ? "0" : "-1"}"
-              data-act="player-tab" data-id="${id}" class="${playerTab === id ? "active" : ""}">${name}</button>`).join("")}
-        </div>
-        <div role="tabpanel" id="player-panel" aria-labelledby="player-tab-${playerTab}">${body}</div>
-      </div>
-    </div>
+    ${body}
   </section>`;
 }
 async function loadLyricsForPlayer(force) {
@@ -5442,7 +5557,7 @@ async function loadLyricsForPlayer(force) {
   if (!same) {
     lyricLines = []; lyricVariants = []; lyricVariantId = "";
     lyricEls = null; lyricGapEls = null; lyricActiveShown = -2;
-    lyricCompactShown = -999; lyricFollow = true;
+    lyricFollow = true;
   }
   lyricTrackId = tid(t); lyricState = "loading";
   const key = tid(t) + ":" + Date.now() + ":" + Math.random(); lyricLoadKey = key;
@@ -5462,20 +5577,20 @@ async function loadLyricsForPlayer(force) {
   lyricVariantId = chosen ? chosen.id : "";
   lyricLines = chosen ? chosen.lines : [];
   lyricState = lyricLines.length ? "ready" : data && data.missing ? "missing" : "error";
-  lyricEls = null; lyricGapEls = null; lyricActiveShown = -2; lyricCompactShown = -999;
+  lyricEls = null; lyricGapEls = null; lyricActiveShown = -2;
   if (playerOpen) renderPlayerSlot(); // una sola vez: estado terminal no relanza
 }
-let lyricActiveShown = -2, lyricGapShown = null, lyricCompactShown = -999;
+let lyricActiveShown = -2, lyricGapShown = null;
 function setLyricFollow(follow) {
   lyricFollow = !!follow;
   const btn = document.querySelector(".lyrics-follow");
   if (btn) btn.hidden = lyricFollow;
 }
-/* Scroll manual dentro de la letra ampliada: manda el usuario y el
+/* Scroll manual dentro del recuadro o la letra completa: manda el usuario y el
    auto-seguimiento se apaga hasta tocar una línea o «Volver a la línea
    actual». El scroll programático del contenedor no dispara estos gestos. */
 function lyricManualScroll(ev) {
-  if (!playerOpen || playerTab !== "lyrics" || !lyricExpanded || !lyricFollow) return;
+  if (!playerOpen || playerMode === "queue" || !lyricFollow) return;
   const target = ev.target;
   if (!target || !target.closest || !target.closest(".lyrics-scroll")) return;
   if (target.closest(".lyrics-follow")) return;
@@ -5492,7 +5607,7 @@ function seekToLyric(index) {
   const wasPaused = audio.paused;
   audio.currentTime = target;
   setLyricFollow(true); // tocar una línea vuelve a seguir la letra
-  lyricActiveShown = -2; lyricCompactShown = -999;
+  lyricActiveShown = -2;
   updateSeekDom(target);
   highlightLyric(true);
   if ("mediaSession" in navigator && navigator.mediaSession.setPositionState) {
@@ -5502,46 +5617,32 @@ function seekToLyric(index) {
   if (!wasPaused && audio.paused) togglePlayback();
   saveSession();
 }
-function anchorLyricLine(activeEl) {
+function anchorLyricLine(activeEl, smooth) {
   const scroller = document.querySelector("#lyrics-scroll");
   if (!activeEl) return;
+  const reduced = window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const behavior = smooth && !reduced ? "smooth" : "auto";
   if (!scroller) {
-    if (activeEl.scrollIntoView) activeEl.scrollIntoView({ block: "center", behavior: "auto" });
+    if (activeEl.scrollIntoView) activeEl.scrollIntoView({ block: "center", behavior });
     return;
   }
   lyricProgrammaticUntil = Date.now() + 500;
   if (activeEl.getBoundingClientRect && scroller.getBoundingClientRect) {
     const lineRect = activeEl.getBoundingClientRect();
     const boxRect = scroller.getBoundingClientRect();
-    scroller.scrollTop += lineRect.top - boxRect.top -
-      scroller.clientHeight / 2 + lineRect.height / 2;
+    const top = Math.max(0, scroller.scrollTop + lineRect.top - boxRect.top -
+      scroller.clientHeight / 2 + lineRect.height / 2);
+    if (scroller.scrollTo) scroller.scrollTo({ top, behavior });
+    else scroller.scrollTop = top;
   } else if (activeEl.scrollIntoView) {
-    activeEl.scrollIntoView({ block: "center", behavior: "auto" });
+    activeEl.scrollIntoView({ block: "center", behavior });
   }
 }
 function highlightLyric(force) {
-  if (!playerOpen || lyricState !== "ready" || !lyricLines.length) return;
+  if (!playerOpen || playerMode === "queue" || lyricState !== "ready" || !lyricLines.length) return;
   const time = seekScrubbing && seekPreviewAt != null ? seekPreviewAt : audio.currentTime || 0;
   const active = L.activeLyricIndex(lyricLines, time);
-  if (playerTab === "cover") {
-    // Compacta: solo se repinta la ventana de 5 líneas al cambiar de frase.
-    if (!force && active === lyricCompactShown) return;
-    const box = document.querySelector("#lyrics-compact-lines");
-    if (!box) return;
-    box.innerHTML = compactLyricLinesHtml();
-    lyricCompactShown = active;
-    lyricEls = [...box.querySelectorAll("[data-lyric]")];
-    for (const el of lyricEls) {
-      const i = Number(el.dataset.lyric), dist = active < 0 ? 9 : i - active;
-      el.classList.toggle("active", dist === 0);
-      el.classList.toggle("past", dist < 0);
-      el.dataset.dist = String(Math.max(-4, Math.min(4, dist)));
-      if (dist === 0) el.setAttribute("aria-current", "true");
-      else el.removeAttribute("aria-current");
-    }
-    return;
-  }
-  if (playerTab !== "lyrics") return;
   const fresh = !lyricEls || !lyricEls.length;
   if (fresh) {
     lyricEls = [...document.querySelectorAll("#lyrics-scroll [data-lyric]")];
@@ -5550,7 +5651,7 @@ function highlightLyric(force) {
   const gapKey = (lyricGapEls || [])
     .map((el) => (time >= Number(el.dataset.gapStart) && time < Number(el.dataset.gapEnd) ? "1" : "0")).join("");
   // Sin relleno progresivo: solo se toca el DOM cuando cambia la frase
-  // activa (salto de trozo en trozo, estilo Spotify) o un hueco instrumental.
+  // activa o un hueco instrumental; el recuadro baja suavemente a la frase.
   if (!force && !fresh && active === lyricActiveShown && gapKey === lyricGapShown) return;
   for (const el of lyricEls) {
     const i = Number(el.dataset.lyric), dist = active < 0 ? 9 : i - active;
@@ -5563,7 +5664,7 @@ function highlightLyric(force) {
     el.classList.toggle("active", time >= Number(el.dataset.gapStart) && time < Number(el.dataset.gapEnd));
   }
   const activeEl = active >= 0 ? lyricEls.find((el) => Number(el.dataset.lyric) === active) : null;
-  if (lyricFollow && activeEl) anchorLyricLine(activeEl);
+  if (lyricFollow && activeEl) anchorLyricLine(activeEl, !force && !fresh);
   lyricActiveShown = active;
   lyricGapShown = gapKey;
 }
@@ -6470,29 +6571,26 @@ document.addEventListener("click", async (ev) => {
       if (S.bulkDownload && !S.bulkDownload.running) {
         S.bulkDownload = null; bulkDomSignature = ""; updateBulkDownloadDom(true);
       } break;
-    case "open-player": if (!ev.target.closest("button")) navigate({ player: true, menu: null }, { focusBack: true, scroll: window.scrollY || 0 }); break;
-    case "close-player": goBack({ player: false }); break;
-    case "player-tab":
-      playerTab = id;
-      lyricExpanded = id === "lyrics";
-      if (id === "lyrics") lyricFollow = true;
-      renderPlayerSlot();
-      highlightLyric(true);
+    case "open-player": if (!ev.target.closest("button")) navigate({ player: true, playerMode: "normal", menu: null }, { focusBack: true, scroll: window.scrollY || 0 }); break;
+    case "close-player":
+      if (playerMode !== "normal") setPlayerMode("normal", ".player-back");
+      else goBack({ player: false, playerMode: "normal" });
       break;
     case "lyrics-expand":
-      playerTab = "lyrics"; lyricExpanded = true; lyricFollow = true;
-      renderPlayerSlot(); highlightLyric(true);
+      setPlayerMode("lyrics", '[data-act="lyrics-collapse"]');
       break;
     case "lyrics-collapse":
-      playerTab = "cover"; lyricExpanded = false;
-      renderPlayerSlot(); highlightLyric(true);
+      setPlayerMode("normal", '[data-act="lyrics-expand"]');
+      break;
+    case "queue-toggle":
+      setPlayerMode(playerMode === "queue" ? "normal" : "queue", '[data-act="queue-toggle"]');
       break;
     case "lyric-variant": {
       const chosen = lyricVariants.find((v) => v.id === id);
       const cur = current();
       if (!chosen || !cur) break;
       lyricVariantId = chosen.id; lyricLines = chosen.lines;
-      lyricEls = null; lyricGapEls = null; lyricActiveShown = -2; lyricCompactShown = -999;
+      lyricEls = null; lyricGapEls = null; lyricActiveShown = -2;
       S.settings.lyricVariantByTrack = L.sanitizeLyricVariantChoices({
         ...(S.settings.lyricVariantByTrack || {}), [tid(cur)]: chosen.id });
       await kvSet("settings", S.settings).catch(() => {});
@@ -6686,39 +6784,21 @@ document.addEventListener("keydown", (ev) => {
     }
     return;
   }
-  if (target && target.getAttribute && target.getAttribute("role") === "tab" &&
-      ["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) {
-    ev.preventDefault();
-    const tabs = [...document.querySelectorAll('[role="tab"][data-act="player-tab"]')];
-    const at = tabs.indexOf(target);
-    const next = ev.key === "Home" ? tabs[0]
-      : ev.key === "End" ? tabs[tabs.length - 1]
-      : tabs[(at + (ev.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
-    if (next) {
-      playerTab = next.dataset.id;
-      lyricExpanded = playerTab === "lyrics";
-      if (playerTab === "lyrics") lyricFollow = true;
-      renderPlayerSlot();
-      const again = document.querySelector("#player-tab-" + playerTab);
-      if (again) again.focus();
-      highlightLyric(true);
-    }
-    return;
-  }
   if (ev.key === "Escape") {
     if (routeNow().sheet) goBack({ sheet: null });
     else if (menuTrackId) closeMenu();
-    else if (playerOpen && lyricExpanded) {
-      playerTab = "cover"; lyricExpanded = false; renderPlayerSlot(); highlightLyric(true);
-    }
-    else if (playerOpen) goBack({ player: false });
+    else if (playerOpen && playerMode === "lyrics")
+      setPlayerMode("normal", '[data-act="lyrics-expand"]');
+    else if (playerOpen && playerMode === "queue")
+      setPlayerMode("normal", '[data-act="queue-toggle"]');
+    else if (playerOpen) goBack({ player: false, playerMode: "normal" });
     else if (S.viewCat) goBack({ view: "more", arg: "settings", cat: null });
     else if (S.viewArg) goBack({ view: S.view, sub: S.viewSub, arg: null });
     return;
   }
   if (typing) return;
   if ((ev.key === "Enter" || ev.key === " ") && target && target.classList && target.classList.contains("mini")) {
-    ev.preventDefault(); navigate({ player: true, menu: null }, { focusBack: true, scroll: window.scrollY || 0 }); return;
+    ev.preventDefault(); navigate({ player: true, playerMode: "normal", menu: null }, { focusBack: true, scroll: window.scrollY || 0 }); return;
   }
   if (!current()) return;
   if (ev.key === " " || ev.key.toLowerCase() === "k") {
@@ -6743,7 +6823,10 @@ document.addEventListener("touchend", (ev) => {
   const t = ev.changedTouches[0];
   const dy = t.clientY - swipeStart.y, dx = Math.abs(t.clientX - swipeStart.x);
   swipeStart = null;
-  if (dy > 90 && dx < 70) goBack({ player: false });
+  if (dy > 90 && dx < 70) {
+    if (playerMode !== "normal") setPlayerMode("normal", ".player-back");
+    else goBack({ player: false, playerMode: "normal" });
+  }
 }, { passive: true });
 window.addEventListener("online", () => { S.online = true; toast("Conexión recuperada."); renderMainView(); syncTelegram(false); });
 window.addEventListener("offline", () => { S.online = false; toast("Sin conexión: suena lo descargado."); renderMainView(); });

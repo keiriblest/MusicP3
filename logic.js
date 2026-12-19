@@ -1108,11 +1108,15 @@
   }
 
   /* Navegación: pila pura de rutas {view, arg, player, menu, scroll}. */
+  const PLAYER_MODES = ["normal", "lyrics", "queue"];
+  function sanitizePlayerMode(mode) {
+    return PLAYER_MODES.includes(mode) ? mode : "normal";
+  }
   function routeKey(route) {
     if (!route) return "";
     return [route.view || "home", route.sub || "", route.arg || "",
-      route.cat || "", route.player ? "player" : "", route.menu || "",
-      route.sheet || ""].join("|");
+      route.cat || "", route.player ? "player:" + sanitizePlayerMode(route.playerMode) : "",
+      route.menu || "", route.sheet || ""].join("|");
   }
   function pushRoute(stack, route) {
     const next = [...(stack || [])];
@@ -1450,6 +1454,21 @@
       url: r.picture_xl || r.picture_big || r.picture_medium || r.picture || null,
       exact: normalize(r.name) === key, raw: r,
     })).filter((c) => c.url && c.exact).sort((a, b) => b.fans - a.fans);
+  }
+  function pickDeezerArtist(data, name) {
+    const key = normalize(name);
+    return ((data && data.data) || []).map((r) => ({
+      id: r.id, name: r.name || "", fans: Number(r.nb_fan || 0),
+      url: r.picture_xl || r.picture_big || r.picture_medium || r.picture || null,
+      exact: normalize(r.name) === key, raw: r,
+    })).filter((c) => c.id && c.exact).sort((a, b) => b.fans - a.fans)[0] || null;
+  }
+  function deezerArtistAlbumsUrl(id, index, limit, callback) {
+    const safeIndex = Math.max(0, Math.floor(Number(index) || 0));
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 100)));
+    return "https://api.deezer.com/artist/" + encodeURIComponent(String(id || "")) +
+      "/albums?index=" + safeIndex + "&limit=" + safeLimit + "&output=jsonp" +
+      (callback ? "&callback=" + encodeURIComponent(callback) : "");
   }
   function deezerArtistSearchUrl(name, callback) {
     return "https://api.deezer.com/search/artist?q=" + encodeURIComponent(name || "") +
@@ -3892,11 +3911,11 @@ export default {
     item.key = catalogKey(item);
     return item;
   }
-  function deezerCatalogItems(data, kind) {
+  function deezerCatalogItems(data, kind, fallbackArtist) {
     const rows = data && Array.isArray(data.data) ? data.data : [];
     return rows.map((row) => {
       if (!row || !row.id || !row.title) return null;
-      const artist = row.artist && row.artist.name;
+      const artist = row.artist && row.artist.name || fallbackArtist || "";
       if (kind === "album") return sanitizeCatalogItem({
         id: "deezer:album:" + row.id, kind: "album", source: "Deezer",
         externalId: row.id, title: row.title, artist,
@@ -4150,8 +4169,11 @@ export default {
   const SETTINGS_CATS = ["conexion", "biblioteca", "descargas", "apariencia", "datos", "avanzado"];
   const LIBRARY_CHIPS = ["all", "favorites", "downloaded", "local"];
   function baseRoute(patch) {
-    return { view: "home", sub: null, arg: null, cat: null, player: false,
-      menu: null, sheet: null, query: "", scroll: 0, ...(patch || {}) };
+    const route = { view: "home", sub: null, arg: null, cat: null, player: false,
+      playerMode: "normal", menu: null, sheet: null, query: "", scroll: 0,
+      ...(patch || {}) };
+    route.playerMode = route.player ? sanitizePlayerMode(route.playerMode) : "normal";
+    return route;
   }
   function parseRouteHash(hash) {
     const raw = String(hash || "").replace(/^#\/?/, "");
@@ -4160,7 +4182,9 @@ export default {
     }) : [];
     const [a, b, c] = parts;
     if (!a) return baseRoute();
-    if (a === "reproductor") return baseRoute({ player: true });
+    if (a === "reproductor")
+      return baseRoute({ player: true,
+        playerMode: b === "letra" ? "lyrics" : b === "cola" ? "queue" : "normal" });
     if (a === "home") return baseRoute();
     if (a === "library") {
       if (!b) return baseRoute({ view: "library", sub: "songs" });
@@ -4189,7 +4213,8 @@ export default {
   }
   function routeHashFor(route) {
     const r = baseRoute(route || {});
-    if (r.player) return "#/reproductor";
+    if (r.player) return "#/reproductor" +
+      (r.playerMode === "lyrics" ? "/letra" : r.playerMode === "queue" ? "/cola" : "");
     if (r.view === "library") {
       const sub = LIBRARY_TABS.includes(r.sub) ? r.sub : "songs";
       return "#/library/" + sub + (r.arg ? "/" + encodeURIComponent(r.arg) : "");
@@ -4223,7 +4248,7 @@ export default {
   }
 
 
-  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, lyricTextProfile, splitLyricVariants, splitPlainLyricVariants, chooseLyricVariant, sanitizeLyricVariantChoices, compactLyricWindow, clampSeekTime, seekPreview, bufferedSeekEnd, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
+  const api = { MAX_FILE_BYTES, normalize, slug, parseArtists, primaryArtist, parseLrc, classifyChannelPost, smartLists, buildExport, validateImport, formatTime, parseEmbeddedMetadata, artworkAction, routeKey, pushRoute, replaceRoute, downloadErrorInfo, downloadBackoffMs, verifyDownload, readDownloadBlob, diagnosticText, musicHoardersUrl, artworkStats, pickCoverCandidate, cleanCoverText, itunesArtworkUrl, artworkDiagnosticText, lyricSeekTarget, activeLyricIndex, lyricTextProfile, splitLyricVariants, splitPlainLyricVariants, chooseLyricVariant, sanitizeLyricVariantChoices, compactLyricWindow, clampSeekTime, seekPreview, bufferedSeekEnd, DOWNLOAD_CHUNK_BYTES, chunkPlan, parseContentRange, assembleChunks, downloadChunked, sniffImageMime, isIOSPlatform, deezerSearchUrl, deezerCoverCandidates, musicBrainzRetryMs, OFFLINE_AUDIO_CACHE, normalizeId, offlineAudioPath, canonicalOfflineAudioUrl, offlineAudioIdFromUrl, opaqueVerifyFailureAction, validProxyUrl, opaqueDurationCheck, shouldFallbackToOpaque, reconcileDownloadSets, lyricGaps, cleanLyricsTitle, cleanLyricsAlbum, lyricsQueryVariants, lyricsCandidateScore, pickLyricsCandidate, deezerArtistCandidates, pickDeezerArtist, deezerArtistAlbumsUrl, deezerArtistSearchUrl, relayWorkerCode, detectClientEnvironment, appShareUrl, moveItem, playlistRemoveTrack, playlistMoveTrack, duplicatePlaylistData, queueMove, queueRemove, clearQueue, removeTrackReferences, ensureAccentContrast, formatBytes, artworkNeedsWork, embeddedArtworkBlocked, SYNC_UPDATE_LIMIT, telegramBotKey, telegramOffsetForBot, withTelegramOffset, withoutTelegramOffset, IMPORT_LIMITS, sanitizeSession, ensureShuffleBag, peekShuffleIndex,
     advanceShuffle, previousShuffle, streamRetryDecision, opaquePlaybackErrorAction,
     imageFailureAction, AUTO_CACHE_LIMITS_MB, sanitizeAutoCacheSettings,
     selectAutoCacheEvictions, sanitizeImportedLyrics, mergeImportedData,
@@ -4252,7 +4277,8 @@ export default {
     releaseTimestamp, mergeReleases, relayCatalogUrl, relayLinkUrl,
     relayReleasesUrl, LIBRARY_TABS, DISCOVER_TABS, MORE_PAGES,
     SETTINGS_CATS, LIBRARY_CHIPS, parseRouteHash, routeHashFor,
-    sanitizeLibraryChip, filterLibraryChip, unseenReleaseCount };
+    sanitizeLibraryChip, filterLibraryChip, unseenReleaseCount,
+    PLAYER_MODES, sanitizePlayerMode };
   global.MusicP3Logic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
