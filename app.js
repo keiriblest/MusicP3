@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.29.0";
-const SW_VERSION = "v30";
+const APP_VERSION = "1.30.0";
+const SW_VERSION = "v31";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -105,8 +105,8 @@ const blobDel = (k) => tx("blobs", "readwrite", (s) => s.delete(k));
 /* ---------- Estado ---------- */
 const S = {
   token: null, bot: null, offset: 0, tracks: [], playlists: [], artists: new Map(),
-  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayDiscovery: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500, librarySort: "title", lyricVariantByTrack: {}, telegramInlineBot: "" }, view: "home", viewArg: null, viewSub: null, viewCat: null, query: "", libraryChip: "all",
-  queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0, sleepAtTrackEnd: false, sleepMinutes: 0, inlineBotStatus: "", inlineBotDraft: null, bulkDownload: null, lastForegroundSyncAttempt: 0,
+  settings: { accent: "#ff7a29", proxyUrl: "", relayStatus: "", relayCheckedAt: 0, relayVersion: 0, relayMetadata: false, relayDiscovery: false, relayCapabilities: [], autoCache: true, autoCacheLimitMb: 500, librarySort: "title", lyricVariantByTrack: {}, telegramInlineBot: "", telegramChannelUrl: "" }, view: "home", viewArg: null, viewSub: null, viewCat: null, query: "", libraryChip: "all",
+  queue: [], qIndex: -1, shuffle: false, repeat: "off", shuffleBag: [], shuffleHistory: [], sessionPosition: 0, sleepUntil: 0, sleepAtTrackEnd: false, sleepMinutes: 0, inlineBotStatus: "", inlineBotDraft: null, inlineChannelStatus: "", inlineChannelDraft: null, bulkDownload: null, lastForegroundSyncAttempt: 0,
   downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
   lastDownloadDiagnostic: null, lastPlaybackDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null, artistPhotoStats: null,
@@ -4184,8 +4184,8 @@ async function sendLocalTrackToTelegram(track, opts) {
    Legalidad y privacidad: solo catálogo, portadas, enlaces y previews
    oficiales de unos 30 s. Nunca se descarga una canción completa de
    Spotify/Apple/YouTube/Deezer ni se integra ningún bot de terceros. Si la
-   persona configura su propio bot inline, MusicP3 solo copia la consulta y
-   abre Telegram; elegir el resultado y reenviarlo sigue siendo manual. Una pendiente
+   persona configura su propio bot inline y su canal, MusicP3 solo copia la
+   consulta y abre ese canal; pegar y elegir el resultado sigue siendo manual. Una pendiente
    se consigue cuando entra por tu canal o cuando subes tu archivo. El token
    de Telegram no viaja a ningún endpoint de metadatos. */
 const catalogRegistry = new Map();
@@ -4236,7 +4236,7 @@ function catalogCard(raw, opts) {
   const inLibrary = L.catalogInLibrary(item, S.tracks);
   const wished = (S.wishlist || []).some((x) => x.key === item.key);
   const localMatch = inLibrary && inLibrary.source === "local" ? inLibrary : null;
-  const inlinePlan = L.telegramInlinePlan(S.settings.telegramInlineBot, item);
+  const inlinePlan = L.telegramInlinePlan(S.settings.telegramInlineBot, S.settings.telegramChannelUrl, item);
   const isPreviewing = previewKey === item.key && !previewAudio.paused;
   const meta = [item.artist, item.album && item.album !== item.title ? item.album : "",
     item.duration ? L.formatTime(item.duration) : "", catalogDateLabel(item),
@@ -4268,9 +4268,8 @@ function catalogCard(raw, opts) {
               <button class="btn small secondary" data-act="sync">${icon("sync")}<span>Sincronizar canal</span></button>`}` : ""}
       </div>
       ${o.wishlist && !localMatch ? `<p class="muted small catalog-note">${inlinePlan.configured
-        ? "«Preguntar a Telegram» copia «" + esc(inlinePlan.query) + "» y abre @" + esc(inlinePlan.bot) +
-          ". Pega la consulta en tu canal o en Mensajes guardados, elige el resultado y reenvíalo a tu canal; después sincroniza aquí."
-        : "Configura tu @bot inline en Ajustes → Conexión para copiar la consulta y abrir Telegram desde aquí. MusicP3 no recomienda ningún bot ni descarga la canción."}</p>` : ""}
+        ? "«Preguntar a Telegram» copia «" + esc(inlinePlan.query) + "» y abre tu canal. Pega la consulta allí, elige el resultado y después sincroniza aquí."
+        : "Configura tu @bot inline y el enlace o @usuario de tu canal en Ajustes → Conexión para copiar la consulta y abrir tu canal desde aquí. MusicP3 no recomienda ningún bot ni descarga la canción."}</p>` : ""}
     </div>
   </article>`;
 }
@@ -4485,11 +4484,11 @@ async function copyTextToClipboard(text) {
     return copied;
   }
 }
-function openInlineBotSettings() {
+function openInlineBotSettings(field) {
   navigate({ view: "more", sub: null, arg: "settings", cat: "conexion",
     player: false, menu: null, sheet: null }, { scroll: 0 });
   setTimeout(() => {
-    const input = $("#inline-bot-input");
+    const input = $(field === "channel" ? "#inline-channel-input" : "#inline-bot-input");
     if (input) { input.focus(); if (input.select) input.select(); }
   }, 80);
 }
@@ -4503,22 +4502,25 @@ async function askTelegramInline(key, deps) {
     toast("Esa pendiente ya no está; vuelve a abrir Pendientes.");
     return { state: "missing" };
   }
-  const plan = L.telegramInlinePlan(S.settings.telegramInlineBot, item);
+  const plan = L.telegramInlinePlan(S.settings.telegramInlineBot, S.settings.telegramChannelUrl, item);
   if (!plan.configured) {
-    toast("Escribe primero tu @bot inline en Ajustes → Conexión.");
-    (d.navigateSettings || openInlineBotSettings)();
+    const missingChannel = plan.missing.includes("channel") && !plan.missing.includes("bot");
+    toast(missingChannel
+      ? "Escribe primero el enlace o @usuario de tu canal en Ajustes → Conexión."
+      : "Escribe primero tu @bot inline y tu canal en Ajustes → Conexión.");
+    (d.navigateSettings || openInlineBotSettings)(missingChannel ? "channel" : "bot");
     return { state: "unconfigured", ...plan };
   }
   // Telegram no permite preescribir una consulta inline que la dispare: su
   // enlace oficial con texto antepone un espacio si empieza por @. Por eso
-  // se abre el bot elegido y la consulta viaja copiada para pegarla en un
-  // chat. Abrir antes de copiar evita que iOS bloquee la ventana.
+  // se abre el canal configurado y la consulta viaja copiada para pegarla
+  // allí. Abrir antes de copiar evita que iOS bloquee la ventana.
   const openFn = d.openFn || ((url) => window.open(url, "_blank", "noopener,noreferrer"));
   const opened = openFn(plan.url);
   const copied = await (d.copyFn || copyTextToClipboard)(plan.query).catch(() => false);
   const message = copied
-    ? "Consulta copiada: " + plan.query + ". Pégala en tu canal o en Mensajes guardados, elige el resultado y reenvíalo a tu canal; después sincroniza."
-    : "No se pudo copiar. En Telegram escribe: " + plan.query;
+    ? "Consulta copiada: " + plan.query + ". Pégala en tu canal, elige el resultado y después sincroniza aquí."
+    : "No se pudo copiar. En tu canal escribe: " + plan.query;
   (d.toastFn || toast)(message);
   if (!opened && !d.openFn) location.href = plan.url;
   return { state: copied ? "copied" : "copy-failed", ...plan, opened: !!opened };
@@ -5258,20 +5260,31 @@ function settingsCards() {
     </div>
 `,
     inlineBot: `    <div class="card" id="inline-bot-card"><h2>Preguntar a Telegram desde Pendientes</h2>
-      <p class="muted small">Escribe el <strong>@usuario</strong> del bot inline que tú quieras usar. MusicP3 no recomienda ninguno, no lo integra y no descarga canciones: en Pendientes solo copiará la consulta <code>@bot artista - canción</code> y abrirá ese bot en Telegram. Tú pegas la consulta en tu canal o en Mensajes guardados, eliges el resultado y lo reenvías a tu canal; al sincronizar, la pendiente saldrá sola.</p>
+      <p class="muted small">Escribe el <strong>@usuario</strong> del bot inline que tú quieras usar y el <strong>enlace o @usuario de tu canal</strong>. MusicP3 no recomienda ningún bot, no lo integra y no descarga canciones: en Pendientes copiará la consulta <code>@bot artista - canción</code> y abrirá tu canal. Tú pegas la consulta allí, eliges el resultado y sincronizas; la pendiente saldrá sola.</p>
       <label for="inline-bot-input">@usuario del bot inline</label>
       <input type="text" id="inline-bot-input" autocomplete="off" autocapitalize="none" spellcheck="false"
         placeholder="@usuario_del_bot" value="${esc(S.inlineBotDraft != null ? S.inlineBotDraft :
           (L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot) ?
             "@" + L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot) : ""))}">
       <div class="row row-mt"><button class="btn" data-act="inline-bot-save">Guardar bot inline</button>
-      <button class="btn secondary" data-act="inline-bot-clear" ${L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot) ? "" : "disabled"}>Quitar</button></div>
+      <button class="btn secondary" data-act="inline-bot-clear" ${L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot) ? "" : "disabled"}>Quitar bot</button></div>
       <p class="muted small" id="inline-bot-status" aria-live="polite">${esc(S.inlineBotStatus ||
         (L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot)
           ? "Guardado: @" + L.sanitizeTelegramInlineBot(S.settings.telegramInlineBot) +
             ". Se guarda solo en este dispositivo y viaja saneado en tu copia, sin token."
-          : "Sin configurar. Déjalo vacío si no quieres usar ningún bot inline."))}</p>
-      <p class="muted small">Telegram no deja preescribir una consulta inline que la dispare, así que la consulta se copia para pegarla. El bot que elijas verá esa consulta cuando la pegues en Telegram.</p>
+          : "Sin bot configurado. Déjalo vacío si no quieres usar ningún bot inline."))}</p>
+      <label for="inline-channel-input">Enlace o @usuario de tu canal</label>
+      <input type="text" id="inline-channel-input" autocomplete="off" autocapitalize="none" spellcheck="false"
+        placeholder="@tu_canal o https://t.me/+…" value="${esc(S.inlineChannelDraft != null ? S.inlineChannelDraft :
+          L.sanitizeTelegramChannelUrl(S.settings.telegramChannelUrl))}">
+      <div class="row row-mt"><button class="btn" data-act="inline-channel-save">Guardar canal</button>
+      <button class="btn secondary" data-act="inline-channel-clear" ${L.sanitizeTelegramChannelUrl(S.settings.telegramChannelUrl) ? "" : "disabled"}>Quitar canal</button></div>
+      <p class="muted small" id="inline-channel-status" aria-live="polite">${esc(S.inlineChannelStatus ||
+        (L.sanitizeTelegramChannelUrl(S.settings.telegramChannelUrl)
+          ? "Canal guardado: " + L.sanitizeTelegramChannelUrl(S.settings.telegramChannelUrl) +
+            ". «Preguntar a Telegram» abrirá este canal, no el bot."
+          : "Sin canal configurado. Pega @tu_canal, su enlace t.me o el enlace de invitación de tu canal privado."))}</p>
+      <p class="muted small">Telegram no deja que una web ni un bot dispare una consulta inline de otro bot, así que la consulta se copia para pegarla en tu canal. El bot que elijas verá esa consulta cuando la pegues en Telegram.</p>
     </div>
 `,
     relay: `    <div class="card"><h2>Tu relay propio: descargas y artistas (gratis)</h2>
@@ -5302,7 +5315,7 @@ function settingsCards() {
         "Sin relay: descarga opaca de Safari, intento no fiable; artistas con foto Deezer."))}</p></div>
 `,
     discover: `    <div class="card"><h2>Descubrir y conseguir canciones</h2>
-      <p class="muted small">Busca en Deezer y Apple Music, escucha previews oficiales de 30 segundos, pega enlaces de Spotify, YouTube o Apple Music y guarda Pendientes. Al sincronizar o subir tu archivo coincidente, la pendiente se enlaza sola. No se descarga música completa de plataformas ni se integra ningún bot de terceros; tu bot inline opcional solo recibe la consulta que tú pegues en Telegram.</p>
+      <p class="muted small">Busca en Deezer y Apple Music, escucha previews oficiales de 30 segundos, pega enlaces de Spotify, YouTube o Apple Music y guarda Pendientes. Al sincronizar o subir tu archivo coincidente, la pendiente se enlaza sola. No se descarga música completa de plataformas ni se integra ningún bot de terceros; tu bot inline opcional solo recibe la consulta que tú pegues en tu canal.</p>
       <p class="muted small">${S.wishlist.length} pendiente(s) · ${S.releaseCache.length} novedad(es) guardada(s) · última comprobación ${S.lastReleaseCheck ? new Date(S.lastReleaseCheck).toLocaleString("es-ES") : "todavía no"}.</p>
       <div class="row"><button class="btn" data-act="nav" data-id="discover">Abrir Descubrir</button>
       <button class="btn secondary" data-act="releases-check" ${releasesChecking ? "disabled" : ""}>${releasesChecking ? "Comprobando…" : "Comprobar novedades"}</button></div>
@@ -5392,7 +5405,7 @@ function settingsCards() {
 }
 
 const SETTINGS_CATEGORIES = [
-  ["conexion", "Conexión", "Bot de Telegram, bot inline de Pendientes y relay propio"],
+  ["conexion", "Conexión", "Bot de Telegram, bot inline y canal de Pendientes, y relay propio"],
   ["biblioteca", "Biblioteca", "Salud, reparación, portadas, artistas y letras"],
   ["descargas", "Descargas y almacenamiento", "Caché automática, límite y espacio"],
   ["apariencia", "Apariencia", "Color de detalles sobre fondo negro"],
@@ -6332,8 +6345,11 @@ async function importBackup(file) {
         ...(merged.settings.lyricVariantByTrack || {}) }),
       telegramInlineBot: L.sanitizeTelegramInlineBot(
         merged.settings.telegramInlineBot != null
-          ? merged.settings.telegramInlineBot : S.settings.telegramInlineBot) };
-    S.inlineBotDraft = null; S.inlineBotStatus = "";
+          ? merged.settings.telegramInlineBot : S.settings.telegramInlineBot),
+      telegramChannelUrl: L.sanitizeTelegramChannelUrl(
+        merged.settings.telegramChannelUrl != null
+          ? merged.settings.telegramChannelUrl : S.settings.telegramChannelUrl) };
+    S.inlineBotDraft = null; S.inlineBotStatus = ""; S.inlineChannelDraft = null; S.inlineChannelStatus = "";
     if (includeProxy && data.settings.proxyUrl) {
       S.settings.proxyUrl = data.settings.proxyUrl;
       S.settings.relayStatus = "Relay importado: pulsa «Probar y guardar relay» para comprobarlo antes de descargar.";
@@ -6522,6 +6538,17 @@ function bind(root) {
       if (ev.key === "Enter") {
         ev.preventDefault();
         const save = document.querySelector('[data-act="inline-bot-save"]');
+        if (save) save.click();
+      }
+    });
+  }
+  const inlineChannelInput = find("#inline-channel-input");
+  if (inlineChannelInput && !inlineChannelInput.dataset.boundInlineChannel) {
+    inlineChannelInput.dataset.boundInlineChannel = "1";
+    inlineChannelInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        const save = document.querySelector('[data-act="inline-channel-save"]');
         if (save) save.click();
       }
     });
@@ -6739,7 +6766,7 @@ document.addEventListener("click", async (ev) => {
       S.settings.telegramInlineBot = bot;
       S.inlineBotDraft = null;
       S.inlineBotStatus = bot
-        ? "Guardado: @" + bot + ". En Pendientes, «Preguntar a Telegram» copiará la consulta y abrirá ese bot."
+        ? "Guardado: @" + bot + ". En Pendientes, «Preguntar a Telegram» copiará la consulta y abrirá tu canal."
         : "Bot inline quitado. Pendientes te llevará aquí si quieres configurar uno.";
       await kvSet("settings", S.settings);
       toast(bot ? "Bot inline guardado: @" + bot + "." : "Bot inline quitado.");
@@ -6751,6 +6778,35 @@ document.addEventListener("click", async (ev) => {
       S.inlineBotStatus = "Bot inline quitado. Pendientes te llevará aquí si quieres configurar uno.";
       await kvSet("settings", S.settings);
       toast("Bot inline quitado.");
+      renderMainView();
+      break;
+    case "inline-channel-save": {
+      const input = $("#inline-channel-input");
+      const raw = ((input && input.value) || "").trim();
+      const channelUrl = L.sanitizeTelegramChannelUrl(raw);
+      if (raw && !channelUrl) {
+        S.inlineChannelDraft = raw;
+        S.inlineChannelStatus = "Ese canal no es válido. Usa @tu_canal, https://t.me/tu_canal o el enlace de invitación https://t.me/+… de tu canal privado.";
+        toast("Revisa el enlace de tu canal.");
+        renderMainView();
+        setTimeout(() => { const f = $("#inline-channel-input"); if (f) f.focus(); }, 40);
+        break;
+      }
+      S.settings.telegramChannelUrl = channelUrl;
+      S.inlineChannelDraft = null;
+      S.inlineChannelStatus = channelUrl
+        ? "Canal guardado: " + channelUrl + ". «Preguntar a Telegram» abrirá este canal, no el bot."
+        : "Canal quitado. Pendientes te llevará aquí si quieres configurar uno.";
+      await kvSet("settings", S.settings);
+      toast(channelUrl ? "Canal guardado." : "Canal quitado.");
+      renderMainView();
+      break; }
+    case "inline-channel-clear":
+      S.settings.telegramChannelUrl = "";
+      S.inlineChannelDraft = null;
+      S.inlineChannelStatus = "Canal quitado. Pendientes te llevará aquí si quieres configurar uno.";
+      await kvSet("settings", S.settings);
+      toast("Canal quitado.");
       renderMainView();
       break;
     case "releases-check": checkArtistReleases(true); break;
@@ -7320,7 +7376,8 @@ async function searchExternalArtworkAll() {
       ...L.sanitizeAutoCacheSettings(settings || {}),
       librarySort: L.sanitizeLibrarySort(settings && settings.librarySort),
       lyricVariantByTrack: L.sanitizeLyricVariantChoices(settings && settings.lyricVariantByTrack),
-      telegramInlineBot: L.sanitizeTelegramInlineBot(settings && settings.telegramInlineBot) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null; S.lastPlaybackDiagnostic = playbackDiagnostic || null;
+      telegramInlineBot: L.sanitizeTelegramInlineBot(settings && settings.telegramInlineBot),
+      telegramChannelUrl: L.sanitizeTelegramChannelUrl(settings && settings.telegramChannelUrl) }; S.lastSync = lastSync || null; S.lastDownloadDiagnostic = diagnostic || null; S.lastArtworkDiagnostic = artDiagnostic || null; S.lastPlaybackDiagnostic = playbackDiagnostic || null;
     const [tracks, playlists, artists] = await Promise.all([
       allOf("tracks"), allOf("playlists"), allOf("artists")]);
     S.tracks = tracks.map((t) => ({ ...t, id: tid(t) }));
