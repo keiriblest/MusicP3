@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.27.0";
-const SW_VERSION = "v28";
+const APP_VERSION = "1.28.0";
+const SW_VERSION = "v29";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -28,8 +28,9 @@ const ICON_PATHS = {
   back: '<path d="m14.5 5.5-6 6.5 6 6.5"/>',
   chevronDown: '<path d="m5.5 9.5 6.5 6 6.5-6"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
-  download: '<path d="M12 4v11"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M5 20h14"/>',
-  downloaded: '<path d="M12 4v10"/><path d="m7 9.5 5 5 5-5"/><path d="M5 20h14"/><path d="m15.5 17.5 2 2 3.5-3.5"/>',
+  download: '<circle cx="12" cy="12" r="8.2" opacity=".42"/><path d="M12 7.2v7"/><path d="m8.7 11.4 3.3 3.3 3.3-3.3"/>',
+  downloading: '<path d="M19.6 9.2A8.2 8.2 0 1 0 20.2 14"/><path d="M12 7.2v7"/><path d="m8.7 11.4 3.3 3.3 3.3-3.3"/>',
+  downloaded: '<circle cx="12" cy="12" r="8.6" fill="currentColor" stroke="none"/><path d="m8.2 12.4 2.5 2.5 5.1-5.4" stroke="#000" stroke-width="2.3"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
   sync: '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3.5V8h-4.5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
@@ -109,7 +110,7 @@ const S = {
   downloaded: new Set(), downloadedOpaque: new Set(), opaqueCached: new Set(), opaqueVerified: {}, downloading: new Map(), artUrls: new Map(), artistUrls: new Map(),
   swScope: "", lostOpaqueDownloads: [], brokenArtwork: new Map(), opaqueBroken: new Set(), storageInfo: {},
   lastDownloadDiagnostic: null, lastPlaybackDiagnostic: null, lastArtworkError: "", lastArtworkDiagnostic: null, artistPhotoStats: null,
-  syncing: false, enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
+  syncing: false, updatingApp: false, updateStatus: "", enriching: false, lastSync: null, online: navigator.onLine, tabQueries: {},
   relayTestOnlyStatus: "", storageRequested: false,
   offsetByBot: {}, syncLimitReached: false, booted: false,
   artistFilter: "all", healthLyrics: null, healthLyricsLoading: false,
@@ -338,6 +339,121 @@ async function syncTelegram(manual, opts) {
     else if (e.code === 409) toast("Otro dispositivo o servidor está sincronizando con este mismo bot. Usa un bot por dispositivo.");
     else if (manual) toast("No se pudo sincronizar: " + e.message);
   } finally { S.syncing = false; renderSyncPill(); }
+}
+
+
+/* Actualizar/Sincronizar manual: primero se busca una versión nueva de la
+   app. Si el service worker nuevo ya está esperando o termina de instalar,
+   se guarda la sesión y se recarga una sola vez; si no hay versión, el
+   mismo toque sincroniza el canal como siempre. Las sincronizaciones
+   automáticas (arranque, volver a primer plano, recuperar red) no pasan
+   por aquí: nunca recargan la app sin que Keiri lo pida. */
+function waitForInstallingWorker(worker, timeoutMs) {
+  if (!worker) return Promise.resolve(false);
+  if (worker.state === "installed" || worker.state === "activated")
+    return Promise.resolve(true);
+  if (worker.state === "redundant") return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value) => {
+      if (done) return; done = true;
+      clearTimeout(timer);
+      if (worker.removeEventListener)
+        worker.removeEventListener("statechange", onState);
+      resolve(value);
+    };
+    const onState = () => {
+      if (worker.state === "installed" || worker.state === "activated")
+        finish(true);
+      else if (worker.state === "redundant") finish(false);
+    };
+    const timer = setTimeout(() => finish(
+      worker.state === "installed" || worker.state === "activated"),
+      timeoutMs || 12000);
+    if (worker.addEventListener) worker.addEventListener("statechange", onState);
+    else finish(false);
+  });
+}
+async function checkForAppUpdate(opts) {
+  const o = opts || {};
+  if (!navigator.onLine) return { state: "offline" };
+  let registration = o.registration || null;
+  if (!registration) {
+    if (!("serviceWorker" in navigator)) return { state: "unsupported" };
+    registration = await ensureServiceWorker().catch(() => null);
+  }
+  if (!registration || typeof registration.update !== "function")
+    return { state: "unsupported" };
+  if (registration.waiting) return { state: "available", registration };
+  let found = null;
+  const onUpdateFound = () => { found = registration.installing || found; };
+  if (registration.addEventListener)
+    registration.addEventListener("updatefound", onUpdateFound);
+  try {
+    await registration.update();
+  } finally {
+    if (registration.removeEventListener)
+      registration.removeEventListener("updatefound", onUpdateFound);
+  }
+  const worker = registration.waiting || registration.installing || found;
+  if (!worker) return { state: "current", registration };
+  const ready = await waitForInstallingWorker(worker, o.timeoutMs);
+  return ready
+    ? { state: "available", registration, worker }
+    : { state: "current", registration };
+}
+async function updateOrSync(opts) {
+  const o = opts || {};
+  if (S.syncing || S.updatingApp) return { state: "busy" };
+  if (!navigator.onLine) {
+    toast("Sin conexión: no se puede comprobar la versión ni sincronizar.");
+    return { state: "offline" };
+  }
+  S.updatingApp = true; S.updateStatus = "checking"; renderSyncPill();
+  toast("Comprobando si hay una versión nueva de MusicP3…");
+  let check;
+  try {
+    check = await checkForAppUpdate(o);
+  } catch {
+    check = { state: "error" };
+  }
+  try {
+    if (check.state === "available") {
+      const playing = current() && !audio.paused;
+      const ask = o.confirmFn || ((msg) => confirm(msg));
+      if (playing && !ask("Hay una versión nueva de MusicP3. Para aplicarla la página se recargará y la canción quedará pausada donde va, lista para seguir. ¿Actualizar ahora?")) {
+        S.updateStatus = "deferred";
+        toast("Actualización para luego. Sincronizando canciones nuevas del canal…");
+      } else {
+        S.updateStatus = "updating"; renderSyncPill();
+        toast(playing
+          ? "Nueva versión lista. Guardando tu posición y actualizando…"
+          : "Nueva versión lista. Actualizando MusicP3…");
+        await saveSession().catch(() => {});
+        if (check.registration && check.registration.waiting &&
+            check.registration.waiting.postMessage)
+          check.registration.waiting.postMessage({ type: "SKIP_WAITING" });
+        await new Promise((r) => setTimeout(r, o.reloadDelayMs == null ? 650 : o.reloadDelayMs));
+        (o.reloadFn || (() => location.reload()))();
+        return { state: "updating" };
+      }
+    } else if (check.state === "current") {
+      S.updateStatus = "current";
+      toast("Sin versión nueva. Sincronizando canciones nuevas del canal…");
+    } else if (check.state === "offline") {
+      toast("Sin conexión: no se puede comprobar la versión ni sincronizar.");
+      return check;
+    } else {
+      S.updateStatus = "check-error";
+      toast("No se pudo comprobar la versión. Sincronizando canciones nuevas del canal…");
+    }
+  } finally {
+    if (S.updateStatus !== "updating") {
+      S.updatingApp = false; renderSyncPill();
+    }
+  }
+  await (o.syncFn || (() => syncTelegram(true)))();
+  return { state: check.state === "available" ? "deferred" : check.state };
 }
 
 /* ---------- Portadas: incrustada primero, rápida y sin bloquear ----------
@@ -4646,8 +4762,10 @@ function trackRow(t, queueKey, playlistId, index, total, opts) {
       ${opts && opts.showTrackNumber ? `<span class="track-number" aria-label="${t.trackNumber ? "Pista " + esc(t.trackNumber) : "Sin número de pista"}">${t.discNumber && t.discNumber > 1 ? esc(t.discNumber) + "·" : ""}${t.trackNumber ? esc(t.trackNumber) : "–"}</span>` : ""}
       <span class="meta"><span class="t">${esc(t.title)}</span>
       <span class="s">${esc(t.artist)}${t.album ? " · " + esc(t.album) : ""}${t.source === "local" ? " · Solo en este dispositivo" : ""}</span></span>
-      ${downloaded ? `<span class="dl-badge" title="${t.source === "local" ? "Solo en este dispositivo" : "Descargada"}">${icon("downloaded")}</span>` : ""}
-      <span class="dl-status" data-dl-status="${esc(t.id)}" ${S.downloading.has(t.id) ? "" : "hidden"}>${esc((S.downloading.get(t.id) || {}).label || "")}</span>
+      ${S.downloading.has(tid(t))
+        ? `<span class="dl-badge downloading" title="Descargando" aria-label="Descargando">${icon("downloading")}</span>`
+        : downloaded ? `<span class="dl-badge downloaded" title="${t.source === "local" ? "Solo en este dispositivo" : "Descargada"}" aria-label="${t.source === "local" ? "Solo en este dispositivo" : "Descargada"}">${icon("downloaded")}</span>` : ""}
+      <span class="dl-status" data-dl-status="${esc(t.id)}" ${S.downloading.has(tid(t)) ? "" : "hidden"}>${esc((S.downloading.get(tid(t)) || {}).label || "")}</span>
       <span class="dur">${t.duration ? L.formatTime(t.duration) : ""}</span>
     </button>
     <button class="iconbtn ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}"
@@ -4701,7 +4819,18 @@ function albums() {
   albumsCacheSource = S.tracks; albumsCacheLength = S.tracks.length;
   return albumsCache;
 }
-function renderSyncPill() {}
+function renderSyncPill() {
+  const busy = !!(S.syncing || S.updatingApp);
+  document.querySelectorAll('[data-act="sync"],[data-act="add-sync"]').forEach((btn) => {
+    btn.disabled = busy;
+    btn.classList.toggle("is-busy", busy);
+    if (btn.id === "sync-btn")
+      btn.setAttribute("aria-label", S.updatingApp
+        ? "Comprobando si hay una versión nueva de MusicP3"
+        : S.syncing ? "Sincronizando con Telegram"
+        : "Actualizar MusicP3 y sincronizar con Telegram");
+  });
+}
 
 function subTabsHtml(kind, currentSub, items) {
   return `<div class="subtabs" role="tablist" aria-label="${kind === "library" ? "Biblioteca" : "Descubrir"}">
@@ -4950,13 +5079,13 @@ function viewPlaylists() {
         ${trackList(list, own ? own.id : null)}</div>`;
     }
   }
-  return `<div class="wrap"><div class="section"><h2>Listas</h2></div>
+  return `<div class="wrap playlists-view"><div class="section playlists-title"><h2>Listas</h2></div>
     <div class="card new-list-card"><h2>Nueva lista</h2>
       <div class="row"><input type="text" id="new-playlist" class="flex-input" placeholder="Nombre de la lista" aria-label="Nombre de la nueva lista">
       <button class="btn" data-act="playlist-create">${icon("plus")}<span>Crear lista</span></button></div>
       <p class="muted small">Añade canciones desde el menú de opciones de cada canción.</p></div>
-    <div class="searchbox">${icon("search")}<input type="search" id="search" placeholder="Buscar lista, canción o artista…" value="${esc(S.query)}" aria-label="Buscar listas" autocomplete="off"></div>
-    <div id="search-results">${playlistsResultsHtml()}</div></div>`;
+    <div class="searchbox playlists-search">${icon("search")}<input type="search" id="search" placeholder="Buscar lista, canción o artista…" value="${esc(S.query)}" aria-label="Buscar listas" autocomplete="off"></div>
+    <div id="search-results" class="playlists-results">${playlistsResultsHtml()}</div></div>`;
 }
 function settingsCards() {
   const downloadedCount = S.tracks.filter((t) => t.source !== "local" &&
@@ -5797,7 +5926,7 @@ function menuView() {
       : S.downloaded.has(tid(t))
         ? item("download-remove", "downloaded", "Eliminar descarga")
         : S.downloading.has(t.id)
-          ? item("download", "download", esc(S.downloading.get(t.id).label || "Descargando…"))
+          ? item("download", "downloading", esc(S.downloading.get(tid(t)).label || "Descargando…"), "disabled")
           : item("download", "download", "Descargar para sin conexión")}
     ${sleepTimerMenuHtml(t)}
     ${item("metadata-edit", "library", "Editar metadatos")}
@@ -5882,8 +6011,8 @@ function render(opts) {
       <span class="top-actions">
         <button class="iconbtn" data-act="global-search" aria-label="Buscar en tu biblioteca">${icon("search")}</button>
         <button class="btn small add-btn" data-act="add-open" aria-label="Añadir a MusicP3">${icon("plus")}<span>Añadir</span></button>
-        ${S.token ? `<button class="iconbtn" id="sync-btn" data-act="sync" ${S.syncing ? "disabled" : ""}
-          aria-label="Sincronizar con Telegram">${icon("sync")}</button>` : ""}
+        ${S.token ? `<button class="iconbtn ${S.syncing || S.updatingApp ? "is-busy" : ""}" id="sync-btn" data-act="sync" ${S.syncing || S.updatingApp ? "disabled" : ""}
+          aria-label="${S.updatingApp ? "Comprobando si hay una versión nueva de MusicP3" : S.syncing ? "Sincronizando con Telegram" : "Actualizar MusicP3 y sincronizar con Telegram"}">${icon("sync")}</button>` : ""}
       </span>
     </header>
     <main id="main-view">${(views[S.view] || viewHome)()}</main>
@@ -6009,7 +6138,7 @@ function updateDownloadBadges() {
     let badge = row.querySelector(".dl-badge");
     if (downloaded && !badge) {
       badge = document.createElement("span");
-      badge.className = "dl-badge"; badge.title = "Descargada";
+      badge.className = "dl-badge downloaded"; badge.title = "Descargada"; badge.setAttribute("aria-label", "Descargada");
       badge.innerHTML = icon("downloaded");
       const dur = main.querySelector(".dur");
       if (dur) main.insertBefore(badge, dur); else main.appendChild(badge);
@@ -6425,7 +6554,7 @@ document.addEventListener("click", async (ev) => {
       setTimeout(() => { const f = $("#catalog-query"); if (f) f.focus(); }, 60);
       break;
     case "add-sync":
-      replaceRoute({ sheet: null }, { scroll: window.scrollY || 0 }); syncTelegram(true); break;
+      replaceRoute({ sheet: null }, { scroll: window.scrollY || 0 }); updateOrSync(); break;
     case "add-playlist":
       replaceRoute({ view: "playlists", sub: null, arg: null, cat: null, sheet: null,
         player: false, menu: null }, { scroll: 0 });
@@ -6514,7 +6643,7 @@ document.addEventListener("click", async (ev) => {
       replaceRoute({ menu: null }, { scroll: window.scrollY || 0 });
       renderMainView(); if (playerOpen) renderPlayerSlot();
       break; }
-    case "sync": syncTelegram(true); break;
+    case "sync": updateOrSync(); break;
     case "enrich": toast("Revisando artistas…"); enrichAll(); break;
     case "artist-photos": searchArtistPhotosAll(); break;
     case "artwork-reprocess": reprocessAllArtwork(); break;

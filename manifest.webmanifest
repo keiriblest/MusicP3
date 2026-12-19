@@ -1,1 +1,31 @@
-{"background_color":"#000000","description":"Tu biblioteca vive en tu canal privado de Telegram; tus datos, solo en tu dispositivo. Sin servidor.","display":"standalone","icons":[{"purpose":"any","sizes":"192x192","src":"icons/icon-192.png","type":"image/png"},{"purpose":"any","sizes":"512x512","src":"icons/icon-512.png","type":"image/png"},{"purpose":"maskable","sizes":"512x512","src":"icons/icon-512.png","type":"image/png"}],"lang":"es","name":"MusicP3 — tu música de Telegram","scope":"./","short_name":"MusicP3","start_url":"./","theme_color":"#000000"}
+{
+  "background_color": "#000000",
+  "description": "Tu biblioteca vive en tu canal privado de Telegram; tus datos, solo en tu dispositivo. Sin servidor.",
+  "display": "standalone",
+  "icons": [
+    {
+      "purpose": "any",
+      "sizes": "192x192",
+      "src": "icons/icon-192.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "any",
+      "sizes": "512x512",
+      "src": "icons/icon-512.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "maskable",
+      "sizes": "512x512",
+      "src": "icons/icon-maskable-512.png",
+      "type": "image/png"
+    }
+  ],
+  "lang": "es",
+  "name": "MusicP3 — tu música de Telegram",
+  "scope": "./",
+  "short_name": "MusicP3",
+  "start_url": "./",
+  "theme_color": "#000000"
+}

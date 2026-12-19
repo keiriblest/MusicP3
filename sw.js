@@ -1,4 +1,4 @@
-/* MusicP3 Pages service worker v28.
+/* MusicP3 Pages service worker v29.
    - App shell: red primero, copia guardada sin red.
    - Audio offline OPACO: Telegram no deja leer los bytes del archivo desde
      el navegador (CORS), aunque el <audio> sí lo reproduce en streaming.
@@ -7,10 +7,11 @@
      same-origin. La ruta ?musicp3_verify=1 responde SOLO desde caché o
      404, nunca desde red: verificar online prueba de verdad el offline.
      Claves viejas (otra ruta/index.html) se migran a la canónica. */
-const CACHE = "musicp3-pages-v28";
+const CACHE = "musicp3-pages-v29";
 const OFFLINE_CACHE = "musicp3-offline-audio-v1";
 const SHELL = ["./", "index.html", "styles.css", "logic.js", "app.js",
-  "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
+  "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png",
+  "icons/icon-maskable-512.png", "icons/apple-touch-icon.png", "icons/favicon-32.png"];
 const scopeUrl = () => (self.registration && self.registration.scope) ||
   new URL(".", self.location.href).href;
 const offlineKey = (id) => new URL("__offline_audio__/" + encodeURIComponent(String(id)), scopeUrl()).href;
@@ -65,6 +66,7 @@ self.addEventListener("activate", (e) => {
 
 self.addEventListener("message", (e) => {
   const data = e.data || {};
+  if (data.type === "SKIP_WAITING") { self.skipWaiting(); return; }
   const reply = (msg) => { if (e.ports && e.ports[0]) e.ports[0].postMessage(msg); };
   if (data.type === "CACHE_OPAQUE_AUDIO") {
     e.waitUntil((async () => {

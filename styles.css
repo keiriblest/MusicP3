@@ -1172,3 +1172,29 @@ input[type=url],select{
 @media (prefers-reduced-motion:reduce){
   .player .controls .ctl,.player .controls .big{transition:none}
 }
+
+/* Arreglo 28: actualizar/sincronizar, descarga clara, Listas con aire. */
+#sync-btn.is-busy .ic,[data-act="sync"].is-busy .ic,[data-act="add-sync"].is-busy .ic{
+  animation:musicp3-spin .85s linear infinite}
+@keyframes musicp3-spin{to{transform:rotate(360deg)}}
+.dl-badge{width:22px;height:22px;align-items:center;justify-content:center}
+.dl-badge .ic{width:21px;height:21px}
+.dl-badge.downloaded{color:var(--accent);filter:drop-shadow(0 3px 8px rgba(0,0,0,.38))}
+.dl-badge.downloading{color:var(--accent)}
+.dl-badge.downloading .ic{animation:musicp3-spin 1.15s linear infinite}
+.playlists-view .playlists-title{margin-top:8px;margin-bottom:16px}
+.playlists-view .new-list-card{margin:0 0 22px}
+.playlists-view .playlists-search{margin:0 0 26px}
+.playlists-view .playlists-search input{min-height:54px;font-size:17px}
+.playlists-view .playlists-results{padding-top:2px}
+.playlists-view .playlists-results .grid{gap:20px 16px}
+@media (min-width:1024px){
+  .playlists-view .new-list-card{margin-bottom:26px}
+  .playlists-view .playlists-search{margin-bottom:32px}
+  .playlists-view .playlists-results .grid{gap:24px 20px}
+}
+@media (prefers-reduced-motion:reduce){
+  #sync-btn.is-busy .ic,[data-act="sync"].is-busy .ic,
+  [data-act="add-sync"].is-busy .ic,.dl-badge.downloading .ic{animation:none}
+}
+
