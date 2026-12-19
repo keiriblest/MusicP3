@@ -1038,3 +1038,137 @@ input[type=url],select{
   .player-mode-normal .coverwrap{width:min(300px,62vh);margin:8px auto 2px}
   .player .player-heading h2,.player .player-heading .artist{text-align:center}
 }
+
+/* Arreglo 27: Inicio/Biblioteca más legibles, controles simétricos,
+   Mix compacto y Pendientes discreto antes de Más escuchadas. */
+.home-view .section,.library-view .section{margin-top:38px;margin-bottom:14px}
+.home-view .home-title,.library-view .library-title{margin-top:8px}
+.home-view .section h2,.library-view .section h2{
+  font-size:clamp(1.5rem,5.4vw,1.86rem);line-height:1.08}
+.home-view .home-title h2,.library-view .library-title h2{
+  font-size:clamp(1.72rem,6.4vw,2.12rem)}
+.home-view .section>span,.library-view .section>span{font-size:1rem}
+.home-view .card h2,.library-view .card h2{font-size:1.34rem;line-height:1.15}
+.home-view .tile .t,.library-view .tile .t{
+  font-size:1.03rem;line-height:1.25;margin-top:10px}
+.home-view .tile .s,.library-view .tile .s{
+  font-size:.95rem;line-height:1.3;margin-top:3px}
+.home-view .meta .t,.library-view .meta .t{font-size:1.05rem;line-height:1.28}
+.home-view .meta .s,.library-view .meta .s{font-size:.96rem;line-height:1.32}
+.home-view .track-main,.library-view .track-main{min-height:72px;gap:14px}
+.home-view .track-main .art,.library-view .track-main .art{
+  width:56px;height:56px;border-radius:11px}
+.home-view .dur,.library-view .dur{font-size:.94rem}
+.home-view .home-release .t{font-size:1.03rem;line-height:1.25}
+.home-view .home-release .s{font-size:.94rem;line-height:1.3}
+.library-view .searchbox input{font-size:17px;min-height:54px}
+.library-view .subtabs button{font-size:clamp(.94rem,3.9vw,1.03rem);min-height:48px}
+.library-view .chip{font-size:.98rem;padding:10px 16px}
+.library-view .library-tools label{font-size:.98rem}
+.library-view .btn.small{font-size:.96rem}
+
+/* Mix: cabecera clara, reproducir cerca y solo cuatro portadas de muestra.
+   En móvil se ven tres y asoma la cuarta; en PC caben las cuatro. */
+.mix-card{padding:20px}
+.mix-head{display:flex;align-items:center;gap:16px;min-width:0}
+.mix-copy{flex:1;min-width:0}
+.mix-copy h2{margin:0}
+.mix-copy p{margin:5px 0 0;color:var(--muted);font-size:1rem;line-height:1.35}
+.mix-play{flex:0 0 auto;min-height:52px;padding:12px 20px}
+.mix-carousel{gap:12px;margin:16px -2px 2px;padding:4px 2px 12px}
+.mix-carousel .tile{flex:0 0 calc((100% - 36px)/3.25);padding:4px}
+.mix-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px}
+.mix-action{
+  display:inline-flex;align-items:center;gap:7px;min-height:44px;
+  padding:9px 13px;border:0;border-radius:999px;
+  background:rgba(255,255,255,.055);color:var(--muted);
+  font-size:.94rem;font-weight:800;line-height:1.15}
+.mix-action .ic{width:19px;height:19px}
+.mix-action:hover{color:var(--text);background:rgba(255,255,255,.09)}
+
+/* Pendientes ya no abre Inicio: resumen sereno justo antes de
+   Más escuchadas, sin franja de acento ni tono de aviso. */
+.home-view .pending-summary{
+  margin:34px 0 2px;padding:15px 17px;min-height:62px;
+  background:rgba(255,255,255,.032);
+  border:1px solid rgba(255,255,255,.07);border-radius:20px;
+  box-shadow:none}
+.home-view .pending-summary strong{font-size:1.03rem;line-height:1.3}
+.home-view .pending-summary small{font-size:.95rem;line-height:1.35;margin-top:3px}
+.home-view .pending-go{
+  padding:8px 13px;border-radius:999px;
+  background:rgba(255,255,255,.07);color:var(--text);font-size:.94rem}
+
+/* Siete controles reales y emparejados: favorita/cola, aleatorio/
+   repetición y anterior/siguiente rodean el play central exacto.
+   Ya no hay una columna vacía entre aleatorio y anterior. */
+.player .controls{
+  grid-template-columns:48px 52px 56px 76px 56px 52px 48px;
+  column-gap:6px;margin-top:14px;margin-bottom:8px}
+.player .controls-minimal{
+  grid-template-columns:48px 56px 76px 56px 48px;column-gap:8px}
+.player .controls .ctl{
+  position:relative;display:inline-flex;align-items:center;justify-content:center;
+  justify-self:center;border-radius:999px;color:rgba(255,255,255,.68);
+  background:transparent;transition:transform .16s ease,background-color .16s ease,color .16s ease}
+.player .controls .ctl-outer{width:44px;height:44px}
+.player .controls .ctl-mode{width:48px;height:48px}
+.player .controls .ctl-step{width:54px;height:54px;color:#fff}
+.player .controls .ctl-outer .ic{width:22px;height:22px}
+.player .controls .ctl-mode .ic{width:24px;height:24px}
+.player .controls .ctl-step .ic{width:34px;height:34px}
+.player .controls .ctl:hover{background:rgba(255,255,255,.07);color:#fff;transform:translateY(-1px)}
+.player .controls .ctl:active,.player .controls .big:active{transform:scale(.96)}
+.player .controls .ctl.active{
+  color:var(--accent);background:rgba(255,255,255,.085);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.07)}
+.player .controls .ctl.active::after{
+  content:"";position:absolute;left:50%;bottom:5px;width:5px;height:5px;
+  border-radius:999px;background:var(--accent);transform:translateX(-50%)}
+.player .controls .big{
+  width:76px;height:76px;min-width:76px;
+  background:var(--accent);color:var(--on-accent);
+  box-shadow:0 18px 38px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.28);
+  transition:transform .16s ease,box-shadow .16s ease}
+.player .controls .big:hover{transform:translateY(-1px);box-shadow:0 21px 42px rgba(0,0,0,.56),inset 0 1px 0 rgba(255,255,255,.3)}
+.player .controls .big .ic{width:38px;height:38px}
+.player .controls .ctl-badge{top:2px;right:2px;z-index:1}
+@media (max-width:560px){
+  .home-view .section,.library-view .section{margin-top:34px}
+  .mix-card{padding:18px}
+  .mix-head{gap:12px}
+  .mix-play{padding:11px 16px}
+  .player .controls{
+    grid-template-columns:40px 44px 48px 66px 48px 44px 40px;column-gap:4px}
+  .player .controls-minimal{
+    grid-template-columns:42px 50px 66px 50px 42px;column-gap:6px}
+  .player .controls .ctl-outer{width:40px;height:44px}
+  .player .controls .ctl-mode{width:44px;height:46px}
+  .player .controls .ctl-step{width:48px;height:50px}
+  .player .controls .big{width:66px;height:66px;min-width:66px}
+  .player .controls .big .ic{width:34px;height:34px}
+}
+@media (max-width:380px){
+  .home-view .track-main,.library-view .track-main{gap:11px}
+  .home-view .track-main .art,.library-view .track-main .art{width:52px;height:52px}
+  .mix-head{align-items:flex-start}
+  .mix-play{padding:10px 14px}
+  .mix-play span{font-size:.94rem}
+  .player .controls{
+    grid-template-columns:36px 40px 44px 60px 44px 40px 36px;column-gap:0}
+  .player .controls-minimal{
+    grid-template-columns:38px 46px 60px 46px 38px;column-gap:2px}
+  .player .controls .ctl-outer{width:36px;height:46px}
+  .player .controls .ctl-mode{width:40px;height:46px}
+  .player .controls .ctl-step{width:44px;height:48px}
+  .player .controls .ctl-step .ic{width:31px;height:31px}
+  .player .controls .big{width:60px;height:60px;min-width:60px}
+  .player .controls .big .ic{width:32px;height:32px}
+}
+@media (min-width:1024px){
+  .home-view .section h2,.library-view .section h2{font-size:1.86rem}
+  .mix-carousel .tile{flex-basis:calc((100% - 36px)/4)}
+}
+@media (prefers-reduced-motion:reduce){
+  .player .controls .ctl,.player .controls .big{transition:none}
+}

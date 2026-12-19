@@ -3,8 +3,8 @@
    Sin servidor propio: el navegador habla directo con Telegram (CORS * verificado),
    iTunes Search y LRCLIB. Nada se envía a ningún otro sitio. */
 const L = window.MusicP3Logic;
-const APP_VERSION = "1.26.0";
-const SW_VERSION = "v27";
+const APP_VERSION = "1.27.0";
+const SW_VERSION = "v28";
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -4739,20 +4739,27 @@ function viewHome() {
   const recentQueueKey = registerViewQueue(recent.map((x) => x.id));
   const mixQueueKey = registerViewQueue(mix.map((x) => x.id));
   const favoritesQueueKey = registerViewQueue(favorites.map((x) => x.id));
-  return `<div class="wrap">
-    <div class="section"><h2>Inicio</h2></div>
+  return `<div class="wrap home-view">
+    <div class="section home-title"><h2>Inicio</h2></div>
     ${!S.online ? `<p class="pill">Sin conexión · suena lo descargado</p>` : ""}
     ${S.syncLimitReached ? `<p class="warn small">La última sincronización alcanzó el límite de ${L.SYNC_UPDATE_LIMIT.toLocaleString("es-ES")} novedades y puede quedar música por recoger. Pulsa Sincronizar otra vez para seguir.</p>` : ""}
     ${cur ? `<div class="card"><h2>Seguir escuchando</h2>${trackRow(cur, registerViewQueue(S.queue))}</div>` : ""}
-    ${pendingSummaryHtml()}
     ${homeReleasesHtml()}
-    ${mix.length ? `<div class="card"><h2>Mix del día</h2>
-      <p class="muted small">${mix.length} canciones de tu biblioteca, distintas cada día.</p>
-      <div class="row"><button class="btn" data-act="play-list" data-queue-key="${mixQueueKey}">${icon("play")}<span>Reproducir mix</span></button>
-      <button class="btn secondary" data-act="download-many" data-label="el Mix del día" data-queue-key="${mixQueueKey}">${icon("download")}<span>Descargar mix</span></button>
-      <button class="btn secondary" data-act="shuffle-all">${icon("shuffle")}<span>Aleatorio total</span></button></div>
-      <div class="carousel mix-carousel">${mix.slice(0, 12).map((t) =>
-        tile(t, mixQueueKey)).join("")}</div></div>` : ""}
+    ${mix.length ? `<section class="card mix-card" aria-label="Mix del día">
+      <div class="mix-head">
+        <div class="mix-copy"><h2>Mix del día</h2>
+          <p>${mix.length} canciones · cambia cada día</p></div>
+        <button class="btn mix-play" data-act="play-list" data-queue-key="${mixQueueKey}"
+          aria-label="Reproducir el Mix del día">${icon("play")}<span>Reproducir</span></button>
+      </div>
+      <div class="carousel mix-carousel" aria-label="Portadas del Mix del día">${mix.slice(0, 4).map((t) =>
+        tile(t, mixQueueKey)).join("")}</div>
+      <div class="mix-actions">
+        <button class="mix-action" data-act="download-many" data-label="el Mix del día" data-queue-key="${mixQueueKey}"
+          aria-label="Descargar el Mix del día">${icon("download")}<span>Descargar</span></button>
+        <button class="mix-action" data-act="shuffle-all"
+          aria-label="Reproducir toda la biblioteca en aleatorio">${icon("shuffle")}<span>Aleatorio total</span></button>
+      </div></section>` : ""}
     ${favorites.length ? `<div class="section"><h2>Favoritas</h2></div>
       <div class="carousel">${favorites.slice(0, 12).map((t) =>
         tile(t, favoritesQueueKey)).join("")}</div>` : ""}
@@ -4764,6 +4771,7 @@ function viewHome() {
     ${albs.length ? `<div class="section"><h2>Álbumes</h2></div><div class="carousel">
       ${albs.map((a) => `<button class="tile" data-act="open-album" data-id="${esc(a.key)}">${artImg(a.tracks[0])}
         <span class="t">${esc(a.name)}</span><span class="s">${esc(a.artist)}</span></button>`).join("")}</div>` : ""}
+    ${pendingSummaryHtml()}
     ${top.length ? `<div class="section"><h2>Más escuchadas</h2></div>${trackList(top)}` : ""}
     ${!S.tracks.length ? `<div class="card"><h2>Tu biblioteca está vacía</h2>
       <p class="muted">Conecta tu bot y reenvía tu música al canal, sube audios desde Archivos o prueba con la demo.</p>
@@ -4810,7 +4818,7 @@ function viewLibrary() {
     : S.tracks.length + " canciones";
   const body = sub === "albums" ? viewAlbumsBody()
     : sub === "artists" ? viewArtistsBody() : librarySongsHtml();
-  return `<div class="wrap"><div class="section"><h2>Biblioteca</h2><span class="muted">${count}</span></div>
+  return `<div class="wrap library-view"><div class="section library-title"><h2>Biblioteca</h2><span class="muted">${count}</span></div>
     ${libraryTabsHtml()}${body}</div>`;
 }
 function albumsResultsHtml() {
@@ -5547,18 +5555,25 @@ function miniPlayer() {
     <div class="bar" id="mini-bar"></div></div>`;
 }
 function playerControlsHtml(minimal) {
-  return `<div class="controls ${minimal ? "controls-minimal" : ""}">
-    ${minimal ? `<span class="ctl-spacer" aria-hidden="true"></span>`
-      : `<button class="ctl ${S.shuffle ? "active" : ""}" data-act="shuffle" aria-label="Aleatorio" aria-pressed="${S.shuffle}">${icon("shuffle")}</button><span class="ctl-spacer" aria-hidden="true"></span>`}
+  const t = current();
+  const favorite = t ? `<button class="ctl ctl-outer ctl-favorite ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}"
+      aria-label="${t.favorite ? "Quitar de favoritas" : "Añadir a favoritas"}"
+      aria-pressed="${!!t.favorite}">${icon(t.favorite ? "heartFill" : "heart")}</button>` : "";
+  const queue = `<button class="ctl ctl-outer queue-toggle ${playerMode === "queue" ? "active" : ""}" data-act="queue-toggle"
+      aria-label="${playerMode === "queue" ? "Ocultar la cola y volver a la portada" : "Ver la cola"}"
+      aria-pressed="${playerMode === "queue"}">${icon("queueLines")}</button>`;
+  const shuffle = `<button class="ctl ctl-mode ${S.shuffle ? "active" : ""}" data-act="shuffle" aria-label="Aleatorio" aria-pressed="${S.shuffle}">${icon("shuffle")}</button>`;
+  const repeat = `<button class="ctl ctl-mode ${S.repeat !== "off" ? "active" : ""}" data-act="repeat"
+      aria-label="Repetición: ${S.repeat === "one" ? "esta canción" : S.repeat === "all" ? "toda la cola" : "desactivada"}"
+      aria-pressed="${S.repeat !== "off"}">${icon("repeat")}${S.repeat === "one" ? '<span class="ctl-badge">1</span>' : ""}</button>`;
+  return `<div class="controls ${minimal ? "controls-minimal" : ""}" aria-label="Controles de reproducción">
+    ${favorite}
+    ${minimal ? "" : shuffle}
     <button class="ctl ctl-step" data-act="prev" aria-label="Canción anterior">${icon("prev")}</button>
     <button class="big" data-act="toggle" aria-label="${audio.paused ? "Reproducir" : "Pausar"}">${icon(audio.paused ? "play" : "pause")}</button>
     <button class="ctl ctl-step" data-act="next" aria-label="Canción siguiente">${icon("next")}</button>
-    ${minimal ? "" : `<button class="ctl ${S.repeat !== "off" ? "active" : ""}" data-act="repeat"
-      aria-label="Repetición: ${S.repeat === "one" ? "esta canción" : S.repeat === "all" ? "toda la cola" : "desactivada"}"
-      aria-pressed="${S.repeat !== "off"}">${icon("repeat")}${S.repeat === "one" ? '<span class="ctl-badge">1</span>' : ""}</button>`}
-    <button class="ctl queue-toggle ${playerMode === "queue" ? "active" : ""}" data-act="queue-toggle"
-      aria-label="${playerMode === "queue" ? "Ocultar la cola y volver a la portada" : "Ver la cola"}"
-      aria-pressed="${playerMode === "queue"}">${icon("queueLines")}</button>
+    ${minimal ? "" : repeat}
+    ${queue}
   </div>`;
 }
 function playerQueueHtml() {
@@ -5623,8 +5638,6 @@ function playerView() {
         ${icon("back")}<span>Volver</span></button>
       <span class="player-kicker">${mode === "queue" ? "Cola" : "Sonando ahora"}</span>
       <span class="player-head-actions">
-        <button class="iconbtn ${t.favorite ? "active" : ""}" data-act="fav" data-id="${esc(t.id)}"
-          aria-label="${t.favorite ? "Quitar de favoritas" : "Añadir a favoritas"}" aria-pressed="${!!t.favorite}">${icon(t.favorite ? "heartFill" : "heart")}</button>
         <button class="iconbtn player-menu-btn ${timerOn ? "has-timer" : ""}" data-act="menu" data-id="${esc(t.id)}"
           aria-label="Opciones de ${esc(t.title)}${timerOn ? ", temporizador activo: " + esc(sleepTimerLabel()) : ""}">${icon("dots")}${timerOn ? '<span class="timer-dot" aria-hidden="true"></span>' : ""}</button>
       </span>
